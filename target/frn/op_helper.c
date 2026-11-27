@@ -1600,6 +1600,11 @@ static inline void frn_badpc_check(CPUFRNState *e, uint32_t target, const char *
         "        r4=%08x r5=%08x r6=%08x r7=%08x r8=%08x\n",
         kind, target, e->pc, e->rp, e->regs[15],
         e->regs[4], e->regs[5], e->regs[6], e->regs[7], e->regs[8]);
+    if (fa_on == 1 && fa_sp > 0) {
+        fprintf(stderr, "        --- fa backtrace (ret @ sp) ---\n");
+        for (int k = fa_sp - 1; k >= 0 && k >= fa_sp - 14; k--)
+            fprintf(stderr, "        [%2d] ret=0x%08x  sp@call=0x%08x\n", k, fa_stack[k].ret, fa_stack[k].sp);
+    }
     fflush(NULL);
     if (cfg == 2) exit(0);
 }
@@ -2052,11 +2057,41 @@ static void frn_interp_one(CPUFRNState *env)
         for (int i = 0; i < fp_n; i++)
             if (pc == fp_pc[i]) r[fp_reg[i]] = fp_val[i];
     }
+    { /* FRN_SPWATCH=1: halt the instant sp goes wild (>=0xa0000000, above RAM), printing the LIVE pc
+       * + regs + the fa backtrace if available. Catches the exact instruction that corrupts sp. */
+      static int spw = -1; if (spw < 0) spw = getenv("FRN_SPWATCH") ? 1 : 0;
+      if (spw && r[15] >= 0xa0000000u) {
+        fprintf(stderr, "\n[SPWATCH] *** sp went wild: sp=0x%08x at LIVE pc=0x%08x rp=0x%08x ***\n"
+          "          r4=%08x r5=%08x r6=%08x r7=%08x r8=%08x r14=%08x\n",
+          r[15], pc, env->rp, r[4],r[5],r[6],r[7],r[8],r[14]);
+        if (fa_on == 1 && fa_sp > 0)
+          for (int k = fa_sp - 1; k >= 0 && k >= fa_sp - 14; k--)
+            fprintf(stderr, "          [%2d] ret=0x%08x sp@call=0x%08x\n", k, fa_stack[k].ret, fa_stack[k].sp);
+        fflush(NULL); exit(0);
+      }
+    }
     fa_step(pc, r);
     ft_step(env, pc);
     k10d_img_tick();                                  /* image-processor operation timing */
     k10d_cpucom_tick();                               /* timed companion-CPU messages */
     k10d_flash_tick();                                /* deferred flash image save */
+    { /* FRN_DUMP_REG: once at ic 120M, dump the companion response registry (0x80048318, 255 ptrs)
+       * so candidate vs stock can be diffed for a DROPPED handler registration. */
+      static int _rd=-1; if(_rd<0) _rd=getenv("FRN_DUMP_REG")?0:1;
+      if(_rd==0 && frn_ic>=120000000){ _rd=1;
+        fprintf(stderr,"[reg] companion response registry @0x80048318:\n");
+        for(uint32_t i=0;i<256;i++){ uint32_t v=cpu_ldl_be_data(env,0x80048318+i*4);
+          if(v) fprintf(stderr,"  [%3u/0x%02x%s] = 0x%08x\n", i, i, (i>=0x40&&i<=0x5a)?"=letter":"", v); }
+        fflush(NULL);
+      }
+    }
+    if (pc==0x107F7198u && env->regs[5]==0x16 && getenv("FRN_DUMP_NOTIFY")) {
+        uint32_t o=env->regs[4], base=o+0x1ac+0x16*16;
+        for(int j=0;j<2;j++){ uint32_t sl=cpu_ldl_be_data(env, base+j*4);
+            uint32_t vt=sl?cpu_ldl_be_data(env,sl):0, fn2=vt?cpu_ldl_be_data(env,vt+0x14):0, fn3=vt?cpu_ldl_be_data(env,vt+0x1c):0;
+            fprintf(stderr,"[notify] settingsobj=0x%08x slot%d(@0x%08x)=0x%08x vtbl=0x%08x vt[2].fn=0x%08x vt[3].fn=0x%08x\n",o,j,base+j*4,sl,vt,fn2,fn3); }
+        fflush(NULL);
+    }
     frn_hist_tick(pc);
     /* Full execution + memory trace (windowed). */
     frn_ft_init();
@@ -2141,25 +2176,30 @@ static void frn_interp_one(CPUFRNState *env)
      * ever passes (ret 0) and which term fails. FR is big-endian. */
     { static int lg = -1; if (lg < 0) lg = getenv("FRN_LOG_GATE") ? 1 : 0;
       if (lg && (pc == 0x1000e758u || pc == 0x1000d208u)) {
-        static int n;
-        if (n++ < 400) {
-            uint32_t ctxp = cpu_ldl_be_data(env, 0x6a003774u);
-            uint8_t d4d = 0, d4f = 0;
-            if (ctxp >= 0x6a000000u && ctxp < 0x6a100000u) {
-                d4d = cpu_ldub_data(env, ctxp + 0x4d);
-                d4f = cpu_ldub_data(env, ctxp + 0x4f);
-            } else if (ctxp >= 0x80000000u && ctxp < 0x90000000u) {
-                d4d = cpu_ldub_data(env, ctxp + 0x4d);
-                d4f = cpu_ldub_data(env, ctxp + 0x4f);
-            }
-            uint8_t aa8 = cpu_ldub_data(env, 0x6a003aa8u);
-            int d3a2 = (d4d == 0x1f && (d4f & 0x30) == 0x30) ? 0 : 1;
-            int gate = (d3a2 != 0 || aa8 != 0) ? 1 : 0;
-            fprintf(frn_tr_out ? frn_tr_out : stderr,
-                "[gate] %s ctx=0x%08x +0x4d=0x%02x +0x4f=0x%02x aa8=0x%02x d3a2=%d gate=%d %s from rp~0x%08x\n",
-                pc==0x1000e758u?"can_dispatch":"sched_start", ctxp, d4d, d4f, aa8, d3a2, gate,
-                gate? "IDLE":"SCHEDULE", env->rp);
+        /* log ONLY on state change (ctxp/d4d/d4f/aa8), with a repeat count, so the
+         * tight idle spin collapses to transitions. Cap distinct prints at 4000. */
+        static int np; static uint64_t lastkey = ~0ull; static long reps; static uint32_t lastpc;
+        uint32_t ctxp = cpu_ldl_be_data(env, 0x6a003774u);
+        uint8_t d4d = 0, d4f = 0;
+        if ((ctxp >= 0x6a000000u && ctxp < 0x6a100000u) ||
+            (ctxp >= 0x80000000u && ctxp < 0x90000000u) ||
+            (ctxp < 0x00100000u)) {          /* also low internal SRAM (0x870c lives here) */
+            d4d = cpu_ldub_data(env, ctxp + 0x4d);
+            d4f = cpu_ldub_data(env, ctxp + 0x4f);
         }
+        uint8_t aa8 = cpu_ldub_data(env, 0x6a003aa8u);
+        int d3a2 = (d4d == 0x1f && (d4f & 0x30) == 0x30) ? 0 : 1;
+        int gate = (d3a2 != 0 || aa8 != 0) ? 1 : 0;
+        uint64_t key = ((uint64_t)ctxp << 24) ^ ((uint64_t)d4d << 16) ^ ((uint64_t)d4f << 8) ^ aa8 ^ ((uint64_t)(pc & 0xffff) << 40);
+        if (key != lastkey) {
+            if (reps > 1) fprintf(frn_tr_out ? frn_tr_out : stderr, "[gate]   (x%ld repeats of prev)\n", reps);
+            lastkey = key; reps = 1; lastpc = pc;
+            if (np++ < 4000)
+                fprintf(frn_tr_out ? frn_tr_out : stderr,
+                    "[gate] %s ctx=0x%08x +0x4d=0x%02x +0x4f=0x%02x aa8=0x%02x d3a2=%d gate=%d %s from rp~0x%08x\n",
+                    pc==0x1000e758u?"can_dispatch":"sched_start", ctxp, d4d, d4f, aa8, d3a2, gate,
+                    gate? "IDLE":"SCHEDULE", env->rp);
+        } else { reps++; (void)lastpc; }
       } }
     /* FRN_SET38=1: at the task frame-builder FUN_1000d3fe(entry=r4, sp=r5), set the
      * task's TCB+0x38 (resume fn, which cre_tsk never sets) = its ENTRY (r4), so the
@@ -2233,6 +2273,42 @@ static void frn_interp_one(CPUFRNState *env)
     /* FRN_DUMP_SPI: at cpucom_spi_xfer 0x10465958 entry, dump the LIVE txn (r4) flag
      * objects so the exact completion-flag memory bit (addr+mask) is known. flag obj
      * layout: +0x10 = byte* to the flag memory, +0x1c = mask byte. */
+    /* FRN_DUMP_POLL: at spi_poll_complete entry (cand 0x107F8222 / stock 0x10466234),
+     * dump the channel obj (ctx+0x18), its vtable (+4), and vtable[10].fn (+0x50) so a
+     * mis-built vtable (dropped-arg ctor) shows as a different target across builds. */
+    if ((pc == 0x107F8222u || pc == 0x10466234u) && getenv("FRN_DUMP_POLL")) {
+        static int _pn=0; if (_pn++ < 8) {
+        uint32_t ctx = env->regs[4];
+        uint32_t ch  = cpu_ldl_be_data(env, ctx+0x18);
+        uint32_t vt  = ch?cpu_ldl_be_data(env, ch+4):0;
+        uint32_t fn10= vt?cpu_ldl_be_data(env, vt+0x50):0;
+        fprintf(frn_tr_out?frn_tr_out:stderr,
+          "[poll] ctx=0x%08x ch(+0x18)=0x%08x vt=0x%08x vt[10].fn=0x%08x\n", ctx, ch, vt, fn10);
+        } }
+    /* FRN_WATCHCALL=<hexpc>[,<hexpc>...] : log r4..r7 each time any listed pc is hit. */
+    { static int _wc_init=0; static uint32_t _wc[16]; static int _wcn=0;
+      if (!_wc_init){ _wc_init=1; const char*e=getenv("FRN_WATCHCALL");
+        while(e&&*e&&_wcn<16){ _wc[_wcn++]=(uint32_t)strtoul(e,0,16); const char*c=strchr(e,','); if(!c)break; e=c+1; } }
+      for(int _i=0;_i<_wcn;_i++) if(pc==_wc[_i]){
+        fprintf(frn_tr_out?frn_tr_out:stderr,"[wc] pc=0x%08x r4=0x%08x r5=0x%08x r6=0x%08x r7=0x%08x rp=0x%08x sp=0x%08x\n",
+          pc, env->regs[4],env->regs[5],env->regs[6],env->regs[7], env->rp, env->regs[15]); }
+    }
+    /* FRN_DUMP_MSG (d329): at cpucom_spi_xfer entry, dump the MESSAGE (r5=param_2):
+     * byte0(cmd), +8(size=wire out_size), +4(data ptr) and first 6 data bytes. Ground-truths
+     * why candidate out_size=0: is offset8 zero here, and which message object. */
+    { const char* _mp = getenv("FRN_DUMP_MSG");
+      uint32_t _mpc = (_mp && _mp[0]=='0' && (_mp[1]=='x'||_mp[1]=='X')) ? (uint32_t)strtoul(_mp,0,16) : 0x10465958u;
+    if (_mp && pc == _mpc) {
+        uint32_t m = env->regs[5];
+        uint32_t sz = cpu_ldl_be_data(env, m+8);
+        uint32_t dp = cpu_ldl_be_data(env, m+4);
+        uint8_t b0 = cpu_ldub_data(env, m);
+        fprintf(frn_tr_out ? frn_tr_out : stderr,
+            "[msg] obj=0x%08x cmd(byte0)=0x%02x size(+8)=0x%08x dataptr(+4)=0x%08x data=",
+            m, b0, sz, dp);
+        for (int i=0;i<6 && dp;i++) fprintf(frn_tr_out?frn_tr_out:stderr," %02x", cpu_ldub_data(env, dp+i));
+        fprintf(frn_tr_out?frn_tr_out:stderr,"\n");
+    } }
     if (pc == 0x10465958u && getenv("FRN_DUMP_SPI")) {
         uint32_t t = env->regs[4];
         uint32_t fa = cpu_ldl_be_data(env, t+0x10), fb = cpu_ldl_be_data(env, t+0x14);
@@ -2245,17 +2321,18 @@ static void frn_interp_one(CPUFRNState *env)
     /* FRN_DUMP_FLAG: at the per-byte DSP-ready waiter FUN_10465f24 (0x10465f24),
      * dump the flag object it polls (*(txn+0x14)): active(+0x10c), byte-addr(+0x10),
      * mask(+0x1c), and the live byte value - so the handshake flag is known exactly. */
-    if (pc == 0x10465f24u && getenv("FRN_DUMP_FLAG")) {
+    if ((pc == 0x10465f24u || pc == 0x107F8290u) && getenv("FRN_DUMP_FLAG")) {
+        static int _fn=0; if (_fn++>=6) { /* cap */ } else {
         uint32_t t = env->regs[4];
         uint32_t fb = cpu_ldl_be_data(env, t+0x14);
         uint32_t active = fb?cpu_ldl_be_data(env, fb+0x10c):0;
-        uint32_t ba = fb?cpu_ldl_be_data(env, fb+0x10):0;
-        uint32_t mask = fb?cpu_ldub_data(env, fb+0x1c):0;
+        uint32_t ba = active?cpu_ldl_be_data(env, active+0x10):0;   /* byteaddr is on the SYNC obj */
+        uint32_t mask = active?cpu_ldub_data(env, active+0x1c):0;
         uint32_t val = ba?cpu_ldub_data(env, ba):0;
         fprintf(frn_tr_out ? frn_tr_out : stderr,
             "[flag] txn=0x%08x flagB=0x%08x active(+0x10c)=0x%08x byteaddr(+0x10)=0x%08x mask=0x%02x val@addr=0x%02x\n",
             t, fb, active, ba, mask, val);
-    }
+    } }
     /* FRN_DUMP_TF: at test_flag_clear/set (0x104398ac/0x104398c0), log the EXACT
      * dereference the firmware does - obj(r4), the byte-pointer *(obj+0x10), the
      * mask *(obj+0x1c), and the live byte - so the handshake flag's real binding is
