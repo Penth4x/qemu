@@ -2029,13 +2029,20 @@ static void frn_interp_one(CPUFRNState *env)
         frn_poke_tick(env);        /* diagnostic: one-shot/periodic memory writes from idle */
         /* FRN_TCB_DUMP=<file>: once settled in the idle task, dump the uITRON TCB array
          * (0x6a001be8, stride 0x44) so stock-vs-cand task states can be diffed to find a deadlock. */
-        { static int td=0; static long tc=0; const char *tf;
-          if (!td && (tf=getenv("FRN_TCB_DUMP")) && (env->pc==0x10491512u || env->pc==0x1000f530u)) {
-            if (tc++ > 3000) { td=1;
+        { static int td=0; static long tc=0; const char *tf; static long ic_gate=-1;
+          if (ic_gate<0) { const char *g=getenv("FRN_TCB_DUMP_IC"); ic_gate = g?strtol(g,NULL,0):0; }
+          /* if FRN_TCB_DUMP_IC is set: fire at ic>=gate at ANY pc (system may be stuck
+           * spinning outside the idle task). Else: old idle-pc + tc>3000 behavior. */
+          int at_idle = (env->pc==0x10491512u || env->pc==0x1000f530u);
+          int fire = (ic_gate>0) ? ((uint64_t)frn_ic >= (uint64_t)ic_gate)
+                                 : (at_idle && (tc++ > 3000));
+          if (!td && (tf=getenv("FRN_TCB_DUMP")) && fire) { td=1;
               FILE *tfp=fopen(tf,"wb");
-              if (tfp){ for (uint32_t a=0x6a001be8u; a<0x6a001be8u+0x3100u; a+=4){ uint32_t v=rd32(env,a); uint8_t b[4]={v>>24,v>>16,v>>8,v}; fwrite(b,1,4,tfp);} fclose(tfp);
-                fprintf(stderr,"[tcb] dumped TCB array to %s\n", tf); }
-              fflush(NULL); exit(0); } } }
+              /* dump from the flag-CB region (0x6a000fb0) through the TCB array so flag CBs
+               * AND TCBs are captured in one snapshot. */
+              if (tfp){ for (uint32_t a=0x6a000fb0u; a<0x6a001be8u+0x3100u; a+=4){ uint32_t v=rd32(env,a); uint8_t b[4]={v>>24,v>>16,v>>8,v}; fwrite(b,1,4,tfp);} fclose(tfp);
+                fprintf(stderr,"[tcb] dumped flagCB+TCB (base 0x6a000fb0) to %s at ic=%lld pc=%08x\n", tf, (long long)frn_ic, env->pc); }
+              fflush(NULL); exit(0); } }
     }
     frn_snapshot(env);
     uint32_t pc = env->pc;
@@ -2070,6 +2077,44 @@ static void frn_interp_one(CPUFRNState *env)
         fflush(NULL); exit(0);
       }
     }
+    /* FRN_JMPIN=lo-hi (hex): catch the control transfer that first enters [lo,hi) from
+     * outside it — the wild-jump source. Logs prev pc/rp/regs + the fa backtrace, then exits. */
+    { static long ji=-1; static uint32_t jlo,jhi,prev; static uint32_t last_ivar3;
+      if (ji<0){ const char *s=getenv("FRN_JMPIN"); if(s){ unsigned long a,b; if(sscanf(s,"%lx-%lx",&a,&b)==2){jlo=a;jhi=b;ji=1;} else ji=0;} else ji=0; }
+      /* FRN_IVAR3PC=hex: track r4 (=cls_105b7994_new return / iVar3) at this pc each time */
+      { static long ip=-1; static uint32_t ipc; if(ip<0){const char*s=getenv("FRN_IVAR3PC"); ipc=s?strtoul(s,NULL,16):0; ip=ipc?1:0;}
+        if(ip==1 && pc==ipc) last_ivar3=r[4]; }
+      if (ji==1){
+        int in = (pc>=jlo && pc<jhi), pin = (prev>=jlo && prev<jhi);
+        int nonadj = (prev > pc ? prev-pc : pc-prev) > 16;  /* real jump, not linear fall-through */
+        if (in && !pin && prev!=0 && nonadj){
+          fprintf(stderr,"\n[JMPIN] *** entered [%08x,%08x): from prev pc=0x%08x -> pc=0x%08x rp=0x%08x ***\n"
+            "   r0=%08x r1=%08x r2=%08x r4=%08x r5=%08x r8=%08x r12=%08x r13=%08x r14=%08x r15=%08x\n",
+            jlo,jhi,prev,pc,env->rp,r[0],r[1],r[2],r[4],r[5],r[8],r[12],r[13],r[14],r[15]);
+          if (fa_on==1 && fa_sp>0) for(int k=fa_sp-1;k>=0 && k>=fa_sp-16;k--)
+            fprintf(stderr,"   [%2d] ret=0x%08x sp@call=0x%08x\n",k,fa_stack[k].ret,fa_stack[k].sp);
+          /* dump 0x40 bytes of stack at sp (r15) to recover caller locals like iVar3 */
+          { uint32_t sp0=env->regs[15]; fprintf(stderr,"   stack@sp:");
+            for(int w=0; w<16; w++){ uint32_t a=sp0+w*4;
+              if(a>=0x80000000u && a<0x90000000u) fprintf(stderr," [%02x]=%08x", w*4, cpu_ldl_be_data(env,a)); }
+            fprintf(stderr,"\n"); }
+          /* report tracked iVar3 (cls_105b7994_new return) and its vtable field */
+          /* dump pool-4 free-block header at 0x80200000 (free-list head): [0]next [4]? [8]idx [c]SIZE */
+          { uint32_t fb=0x80200000u; fprintf(stderr,"   pool4 freeblk@0x%08x:", fb);
+            for(int w=0; w<6; w++) fprintf(stderr," [%x]=%08x", w*4, cpu_ldl_be_data(env,fb+w*4));
+            uint32_t head=cpu_ldl_be_data(env,0x6a0004acu);
+            fprintf(stderr,"  ctrl:head=0x%08x size@head+0xc=0x%08x\n", head,
+              (head>=0x80000000u&&head<0x90000000u)?cpu_ldl_be_data(env,head+0xc):0); }
+          { uint32_t iv=last_ivar3; fprintf(stderr,"   iVar3=0x%08x", iv);
+            if(iv>=0x80000000u && iv<0x90000000u){ uint32_t vt=cpu_ldl_be_data(env,iv+0x10);
+              fprintf(stderr,"  *(iVar3+0x10)[vtable]=0x%08x", vt);
+              if(vt>=0x10000000u && vt<0x10900000u) fprintf(stderr,"  vtable[3].fn=*(vt+0x1c)=0x%08x", cpu_ldl_be_data(env,vt+0x1c)); }
+            else fprintf(stderr,"  (NULL or non-SDRAM -> cls_105b7994_new returned bad)");
+            fprintf(stderr,"\n"); }
+          fflush(NULL); exit(0);
+        }
+        prev = pc;
+      } }
     fa_step(pc, r);
     ft_step(env, pc);
     k10d_img_tick();                                  /* image-processor operation timing */
@@ -2437,6 +2482,11 @@ static void frn_interp_one(CPUFRNState *env)
             fprintf(frn_tr_out ? frn_tr_out : stderr,
                 "[dis] pc=%08x w=%04x op=%02x ri=%x(%08x) rj=%x(%08x) td=%02x\n",
                 pc, w, op, ri, env->regs[ri], rj, env->regs[rj], td);
+            /* FRN_DISAS_REGS=1: also dump the full r0-r15 file (to read a store's base reg etc.) */
+            { static int dr=-1; if(dr<0) dr=getenv("FRN_DISAS_REGS")?1:0;
+              if(dr){ fprintf(frn_tr_out?frn_tr_out:stderr,"      regs:");
+                for(int _i=0;_i<16;_i++) fprintf(frn_tr_out?frn_tr_out:stderr," r%d=%08x",_i,env->regs[_i]);
+                fprintf(frn_tr_out?frn_tr_out:stderr,"\n"); } }
         }
     }
 
