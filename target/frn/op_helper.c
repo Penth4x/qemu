@@ -470,6 +470,11 @@ static uint64_t fa_n = 0, fa_every = 1000000;
 static uint32_t fa_pending = 0xffffffffu, fa_pending_ret;
 static FaFrame fa_stack[FA_DEPTH];
 static uint32_t *fa_regs;
+/* FRN_ARGS_TRACE=<path>: stream ONE line per call (not a once-per-function sample), so a
+ * specific call (e.g. a value that only shows up on the 7th invocation) is recoverable.
+ * FRN_ARGS_TRACE_VA=<hex> restricts it to one callee; FRN_ARGS_TRACE_MAX caps the lines. */
+static FILE *fa_trace_fp = NULL; static uint32_t fa_trace_va = 0;
+static long fa_trace_max = 2000000, fa_trace_n = 0;
 
 static int fa_class(uint32_t v)
 {
@@ -509,6 +514,13 @@ static int fa_init(void)
     fa_on = (fa_path && fa_path[0]) ? 1 : 0;
     if (fa_on) {
         const char *s = getenv("FRN_ARGS_EVERY"); if (s) fa_every = strtoull(s, NULL, 0);
+        const char *tp = getenv("FRN_ARGS_TRACE");
+        if (tp && tp[0]) {
+            fa_trace_fp = fopen(tp, "w");
+            if (fa_trace_fp) setvbuf(fa_trace_fp, NULL, _IONBF, 0);  /* unbuffered: survive SIGTERM (timeout) */
+            const char *tv = getenv("FRN_ARGS_TRACE_VA"); if (tv) fa_trace_va = (uint32_t)strtoul(tv, NULL, 16);
+            const char *tm = getenv("FRN_ARGS_TRACE_MAX"); if (tm) fa_trace_max = strtol(tm, NULL, 0);
+        }
         fa_tab = calloc(fa_cap, sizeof(FaEnt));
         if (!fa_tab) fa_on = 0; else atexit(fa_dump);
     }
@@ -555,6 +567,12 @@ static inline void fa_step(uint32_t pc, uint32_t *r)
         e->cls[st][a][fa_class(v)]++;
         if (fa_class(v) >= 3) e->sample[st][a] = v;
         else if (!e->sample[st][a]) e->sample[st][a] = v;
+    }
+    if (fa_trace_fp && (fa_trace_va == 0 || pc == fa_trace_va) && fa_trace_n < fa_trace_max) {
+        fa_trace_n++;
+        fprintf(fa_trace_fp, "%08x ret=%08x a=%08x,%08x,%08x,%08x\n",
+                pc, fa_pending_ret, fr->a[0], fr->a[1], fr->a[2], fr->a[3]);
+        if ((fa_trace_n & 0x3ff) == 0) fflush(fa_trace_fp);
     }
     if (++fa_n % fa_every == 0) fa_dump();
 }
@@ -1848,6 +1866,7 @@ static void frn_deliver(CPUFRNState *e)
         push32(e, e->pc);
         e->ilm = lev[i];
         e->pc = handler;
+        if (frn_ft_active && frn_ft_fp) fprintf(frn_ft_fp, "[FTIRQ] vec%u ->0x%08x\n", vec[i], handler);
         if (frn_tr_irq) {
             fprintf(frn_tr_out, "[irq] vec%-2u %-9s -> 0x%08x  ilm->%-2u  "
                     "from 0x%08x\n", vec[i],
@@ -2162,8 +2181,8 @@ static void frn_interp_one(CPUFRNState *env)
                 fprintf(frn_ft_fp, "%ld PC=0x%08x r0=%08x r1=%08x r2=%08x r3=%08x r4=%08x r5=%08x r6=%08x r7=%08x r8=%08x r9=%08x r10=%08x r11=%08x r12=%08x r13=%08x r14=%08x r15=%08x\n",
                         frn_ic, pc, r[0],r[1],r[2],r[3],r[4],r[5],r[6],r[7],r[8],r[9],r[10],r[11],r[12],r[13],r[14],r[15]);
             else
-                fprintf(frn_ft_fp, "%ld PC=0x%08x r4=%08x r5=%08x r8=%08x r13=%08x\n",
-                        frn_ic, pc, r[4], r[5], r[8], r[13]);
+                fprintf(frn_ft_fp, "%ld PC=0x%08x r4=%08x r5=%08x r8=%08x r13=%08x r15=%08x ilm=%u\n",
+                        frn_ic, pc, r[4], r[5], r[8], r[13], r[15], env->ilm);  /* r15=SP: lets wdiff filter stack writes; ilm for dispatch-mask diag */
         }
     }
     /* FRN_LOG_USER: holistic handover map — log every transition of the live S-flag
@@ -2478,7 +2497,10 @@ static void frn_interp_one(CPUFRNState *env)
         static int di = 0; static uint32_t dlo = 0, dhi = 0;
         if (!di) { di = 1; const char *l = getenv("FRN_DISAS_LO"); const char *h = getenv("FRN_DISAS_HI");
             if (l) dlo = (uint32_t)strtoul(l, NULL, 16); if (h) dhi = (uint32_t)strtoul(h, NULL, 16); }
-        if (dlo && pc >= dlo && pc < dhi) {
+        static int dw=-1; static uint32_t dwval;
+        if(dw<0){ const char*s=getenv("FRN_DISAS_WHEN"); dwval=s?strtoul(s,NULL,16):0; dw=dwval?1:0; }
+        int dw_ok = !dwval; if(dwval){ for(int _i=0;_i<16;_i++) if(env->regs[_i]==dwval){dw_ok=1;break;} }
+        if (dlo && pc >= dlo && pc < dhi && dw_ok) {
             fprintf(frn_tr_out ? frn_tr_out : stderr,
                 "[dis] pc=%08x w=%04x op=%02x ri=%x(%08x) rj=%x(%08x) td=%02x\n",
                 pc, w, op, ri, env->regs[ri], rj, env->regs[rj], td);
@@ -2488,6 +2510,30 @@ static void frn_interp_one(CPUFRNState *env)
                 for(int _i=0;_i<16;_i++) fprintf(frn_tr_out?frn_tr_out:stderr," r%d=%08x",_i,env->regs[_i]);
                 fprintf(frn_tr_out?frn_tr_out:stderr,"\n"); } }
         }
+    }
+
+    /* FRN_GUARD_LO/HI=hex: trap when execution ENTERS the stock (unpacked-original) code range.
+     * Every edge from OUTSIDE the range to INSIDE it is a leak: a vector / rodata fnptr / call site
+     * still pointing at the un-relocated original instead of its packed symbol. Firing on the edge
+     * (not every in-range instruction) catches ALL mechanisms — call, jmp, reti, fall-through — and
+     * names the source PC (and rp) so the offending reference is identifiable. Logs each distinct
+     * destination once. FRN_GUARD_ABORT=1 aborts on the first, giving a clean one-leak-per-run
+     * worklist for the flat-link migration (goal: zero stock-exec). crt0 & any gen asm LOCATEd at an
+     * original address execute in-range by design — filter those by dst when reading the log. */
+    {
+        static int gi = 0; static uint32_t glo = 0, ghi = 0; static int gabort = 0;
+        static uint32_t gprev = 0; static uint32_t gseen[1024]; static int gseen_n = 0;
+        if (!gi) { gi = 1; const char *l = getenv("FRN_GUARD_LO"); const char *h = getenv("FRN_GUARD_HI");
+            if (l) glo = (uint32_t)strtoul(l, NULL, 16); if (h) ghi = (uint32_t)strtoul(h, NULL, 16);
+            gabort = getenv("FRN_GUARD_ABORT") ? 1 : 0; }
+        if (glo && pc >= glo && pc < ghi && !(gprev >= glo && gprev < ghi)) {
+            int f = 0; for (int k = 0; k < gseen_n; k++) if (gseen[k] == pc) { f = 1; break; }
+            if (!f) { if (gseen_n < 1024) gseen[gseen_n++] = pc;
+                fprintf(frn_tr_out ? frn_tr_out : stderr,
+                    "[guard] STOCK-EXEC pc=%08x <- src=%08x rp=%08x\n", pc, gprev, env->rp);
+                if (gabort) { fprintf(stderr, "[guard] abort on first stock-exec leak (pc=%08x src=%08x)\n", pc, gprev); abort(); } }
+        }
+        gprev = pc;
     }
 
     do {
@@ -2501,6 +2547,7 @@ static void frn_interp_one(CPUFRNState *env)
         uint32_t ptr = rd32(env, r[15]); r[15] += 4;
         uint32_t ps = rd32(env, r[15]); r[15] += 4;
         frn_badpc_check(env, ptr, "reti");
+        if (frn_ft_active && frn_ft_fp) fprintf(frn_ft_fp, "[FTRETI] ->0x%08x\n", ptr);
         unpack_ps(env, ps); env->pc = ptr; break;
     }
     if (w == 0x9FA0) { break; }                                    /* nop */
