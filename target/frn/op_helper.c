@@ -985,6 +985,177 @@ static inline void frn_ui_check(CPUFRNState *e, uint32_t a, int sz){
                     "[uninit] read %d@0x%08x pc=0x%08x rp=0x%08x\n", sz, a, e->pc, e->rp);
                 frn_ui_map[o>>3] |= (uint8_t)(1u << (o & 7)); } } }   /* report once */
 }
+
+/* FRN_ETRACE=<file>: compact binary EFFECT trace. Instruction-level traces are useless across
+ * compilers (stock = Pentax compiler, candidate = fcc), so record only what code DOES:
+ * every load + store (all of them, no filtering), every call (target, return address, r4-r7 as
+ * seen on ARRIVAL at the target so call:d delay-slot args are included), every return (r4 as seen
+ * on arrival at the return address, so ret:d delay-slot results are included), reti, hardware
+ * interrupt entry and int #u8. Raw addresses are recorded; the offline differ maps packed code
+ * addresses back to original function addresses so stock and candidate runs compare directly.
+ * Records (little-endian, byte-packed; first byte = type):
+ *   0x01/02/04 LOAD  w=1/2/4  u32 addr u32 val          (9 B)
+ *   0x11/12/14 STORE w=1/2/4  u32 addr u32 val          (9 B)
+ *   0x20 CALL  u32 target u32 ret u32 r4 r5 r6 r7       (25 B)
+ *   0x21 RET   u32 to u32 r4                            (9 B)
+ *   0x22 RETI  u32 to                                   (5 B)
+ *   0x23 IRQ   u8 vec u32 handler                       (6 B)
+ *   0x24 INT   u8 num u32 r12                           (6 B)
+ *   0x30 SPPG  u32 sp & ~0x3fff  (emitted when it changes) (5 B)  -- stack page, informational
+ *   0x32 TASK  u16 RTOS current-task id (emitted when the kernel's current-task variable
+ *              changes; FRN_ETRACE_TASKVAR=addr[:bytes], default 0x6a003758:2 = REALOS
+ *              current task id, identified d-current from get_task_state_or_current + the
+ *              stock trace: ids 0..39, one store per dispatch; several tasks share a stack
+ *              page, so the SPPG record is NOT a task identity)  (3 B)
+ *   0x31 ICNT  u64 instruction count (every 2^16 insns)  (9 B)
+ * Header "ETR1". Instruction-stream immediates (ldi:20/32, fetch) are not loads and are excluded.
+ * FRN_ETRACE_MAXINSN=n exits (flushing) after n instructions. */
+static int      etr_on = -1, etr_nest = 0;
+static FILE    *etr_fp;
+static uint8_t *etr_buf; static size_t etr_len;
+static uint32_t etr_task = 0xffffffffu;
+static int      etr_pkind; static uint32_t etr_ptgt, etr_pret;
+static long     etr_maxinsn;
+static uint32_t etr_tv = 0x6a003758u, etr_tvsz = 2, etr_tvcur = 0xffffffffu;
+#define ETR_CAP (64u << 20)
+static void etr_flush(void) { if (etr_fp && etr_len) { fwrite(etr_buf, 1, etr_len, etr_fp); etr_len = 0; } if (etr_fp) fflush(etr_fp); }
+static void etr_sig(int sig) { etr_flush(); signal(sig, SIG_DFL); raise(sig); }
+static void etr_init(void) {
+    const char *f = getenv("FRN_ETRACE");
+    etr_on = 0;
+    if (!f || !f[0]) return;
+    etr_fp = fopen(f, "wb"); if (!etr_fp) { perror("FRN_ETRACE"); return; }
+    etr_buf = malloc(ETR_CAP); if (!etr_buf) { fclose(etr_fp); etr_fp = NULL; return; }
+    fwrite("ETR1", 1, 4, etr_fp);
+    const char *m = getenv("FRN_ETRACE_MAXINSN"); etr_maxinsn = m ? strtol(m, NULL, 0) : 0;
+    const char *tv = getenv("FRN_ETRACE_TASKVAR");
+    if (tv && tv[0]) { char *e2; etr_tv = strtoul(tv, &e2, 0); if (*e2 == ':') etr_tvsz = strtoul(e2 + 1, NULL, 0); }
+    atexit(etr_flush); signal(SIGTERM, etr_sig); signal(SIGINT, etr_sig);
+    etr_on = 1;
+}
+static inline uint8_t *etr_room(size_t n) { if (etr_len + n > ETR_CAP) { fwrite(etr_buf, 1, etr_len, etr_fp); etr_len = 0; }
+    uint8_t *q = etr_buf + etr_len; etr_len += n; return q; }
+static inline void etr_u32(uint8_t *q, uint32_t v) { memcpy(q, &v, 4); }
+static inline void etr_tsk(CPUFRNState *e) {
+    uint32_t t = e->regs[15] & ~0x3fffu;
+    if (t != etr_task) { etr_task = t; uint8_t *q = etr_room(5); q[0] = 0x30; etr_u32(q + 1, t); }
+}
+static inline void etr_mem(CPUFRNState *e, int store, int w, uint32_t a, uint32_t v) {
+    etr_tsk(e); uint8_t *q = etr_room(9); q[0] = (store ? 0x10 : 0) | w; etr_u32(q + 1, a); etr_u32(q + 5, v);
+}
+static inline void etr_ev5(CPUFRNState *e, uint8_t t, uint32_t a) { etr_tsk(e); uint8_t *q = etr_room(5); q[0] = t; etr_u32(q + 1, a); }
+static inline void etr_ev6(CPUFRNState *e, uint8_t t, uint8_t b, uint32_t a) { etr_tsk(e); uint8_t *q = etr_room(6); q[0] = t; q[1] = b; etr_u32(q + 2, a); }
+/* called at the top of every instruction: resolve a pending CALL/RET once control ARRIVES */
+static inline void etr_step(CPUFRNState *e) {
+    if (etr_pkind && e->pc == etr_ptgt) {
+        etr_tsk(e);
+        if (etr_pkind == 1) { uint8_t *q = etr_room(25); q[0] = 0x20; etr_u32(q + 1, etr_ptgt); etr_u32(q + 5, etr_pret);
+            for (int k = 0; k < 4; k++) etr_u32(q + 9 + 4 * k, e->regs[4 + k]); }
+        else { uint8_t *q = etr_room(9); q[0] = 0x21; etr_u32(q + 1, etr_ptgt); etr_u32(q + 5, e->regs[4]); }
+        etr_pkind = 0;
+    }
+    static long etr_lastic = -1;
+    if (((uint32_t)frn_ic & 0xffffu) == 0 && frn_ic != etr_lastic) { etr_lastic = frn_ic; uint8_t *q = etr_room(9); q[0] = 0x31; uint64_t c = frn_ic; memcpy(q + 1, &c, 8);
+        if (etr_maxinsn && frn_ic >= etr_maxinsn) { etr_flush(); fprintf(stderr, "[etrace] max insns reached\n"); exit(0); } }
+}
+static inline void etr_pend(int kind, uint32_t tgt, uint32_t ret) { if (etr_on > 0) { etr_pkind = kind; etr_ptgt = tgt; etr_pret = ret; } }
+
+/* ---- FRN_ARITY=<file> (with FRN_ETRACE): observed argument arity of every executed function ----
+ * Each call frame keeps `pend`: which of r4..r7 still hold the value they had when the frame was
+ * entered. Any WRITE of rK clears K in every frame (down to an interrupt barrier); a READ of rK marks K
+ * as an argument of every frame where it is still pending -- so a register forwarded untouched into a
+ * nested (e.g. virtual) call counts for the forwarder too. Frame stacks are kept per 16K stack page
+ * (tasks, system stack); interrupt entry pushes a barrier (ISRs save/restore registers), RETI pops it.
+ * At exit:  <va> <arity> <used mask r4..r7> <calls>  per function. */
+typedef struct { uint32_t va; uint8_t pend; } ar_frame_t;
+#define AR_PAGES 64
+#define AR_DEPTH 512
+#define AR_HASH (1u << 16)
+typedef struct { uint32_t page; int sp; ar_frame_t f[AR_DEPTH]; } ar_stack_t;
+static ar_stack_t ar_stk[AR_PAGES];
+static struct { uint32_t va; uint8_t used; uint32_t calls; } ar_tab[AR_HASH];
+static int ar_on = -1;
+static FILE *ar_out;
+static void ar_dump(void) {
+    if (!ar_out) return;
+    for (unsigned i = 0; i < AR_HASH; i++) if (ar_tab[i].va) {
+        int a = 0; for (int k = 0; k < 4; k++) if (ar_tab[i].used & (1 << k)) a = k + 1;
+        fprintf(ar_out, "%08x %d %x %u\n", ar_tab[i].va, a, ar_tab[i].used, ar_tab[i].calls);
+    }
+    fclose(ar_out); ar_out = NULL;
+}
+static void ar_init(void) {
+    const char *f = getenv("FRN_ARITY"); ar_on = 0;
+    if (!f || !f[0]) return;
+    ar_out = fopen(f, "w"); if (!ar_out) { perror("FRN_ARITY"); return; }
+    atexit(ar_dump); ar_on = 1;
+}
+static inline int ar_slot(uint32_t va) {
+    uint32_t h = (va * 2654435761u) >> 16;
+    for (unsigned n = 0; n < AR_HASH; n++, h = (h + 1) & (AR_HASH - 1))
+        if (ar_tab[h].va == va || ar_tab[h].va == 0) { ar_tab[h].va = va; return h; }
+    return -1;
+}
+static inline ar_stack_t *ar_cur(CPUFRNState *e) {
+    uint32_t pg = e->regs[15] & ~0x3fffu;
+    for (int i = 0; i < AR_PAGES; i++) if (ar_stk[i].page == pg) return &ar_stk[i];
+    for (int i = 0; i < AR_PAGES; i++) if (ar_stk[i].page == 0) { ar_stk[i].page = pg; ar_stk[i].sp = 0; return &ar_stk[i]; }
+    return NULL;
+}
+static inline void ar_push(CPUFRNState *e, uint32_t va) {      /* va == 0: interrupt barrier */
+    ar_stack_t *s = ar_cur(e); if (!s || s->sp >= AR_DEPTH) return;
+    s->f[s->sp].va = va; s->f[s->sp].pend = va ? 0xf : 0; s->sp++;
+    if (va) { int h = ar_slot(va); if (h >= 0) ar_tab[h].calls++; }
+}
+static inline void ar_pop(CPUFRNState *e, int to_barrier) {
+    ar_stack_t *s = ar_cur(e); if (!s) return;
+    while (s->sp > 0) { uint32_t va = s->f[--s->sp].va; if (!to_barrier || va == 0) break; }
+}
+static void ar_read(CPUFRNState *e, int k) {
+    ar_stack_t *s = ar_cur(e); if (!s) return;
+    uint8_t b = 1u << (k - 4);
+    for (int i = s->sp - 1; i >= 0 && s->f[i].va; i--) {
+        if (!(s->f[i].pend & b)) break;
+        int h = ar_slot(s->f[i].va); if (h >= 0) ar_tab[h].used |= b;
+    }
+}
+static void ar_write(CPUFRNState *e, int k) {
+    ar_stack_t *s = ar_cur(e); if (!s) return;
+    uint8_t b = 1u << (k - 4);
+    for (int i = s->sp - 1; i >= 0 && s->f[i].va; i--) s->f[i].pend &= ~b;
+}
+static inline uint32_t ar_rd(CPUFRNState *e, int k) {
+    if (unlikely(ar_on > 0) && (unsigned)(k - 4) < 4) ar_read(e, k);
+    return e->regs[k];
+}
+static inline void ar_wr(CPUFRNState *e, int k, uint32_t v) {
+    if (unlikely(ar_on > 0) && (unsigned)(k - 4) < 4) ar_write(e, k);
+    e->regs[k] = v;
+}
+#define AR_R(k) ar_rd(env, (k))
+#define AR_W(k, v) ar_wr(env, (k), (v))
+static inline uint32_t rd8_raw(CPUFRNState *e, uint32_t a);
+static inline uint32_t rd16_raw(CPUFRNState *e, uint32_t a);
+static inline uint32_t rd32_raw(CPUFRNState *e, uint32_t a);
+static inline void wr8_raw(CPUFRNState *e, uint32_t a, uint32_t v);
+static inline void wr16_raw(CPUFRNState *e, uint32_t a, uint32_t v);
+static inline void wr32_raw(CPUFRNState *e, uint32_t a, uint32_t v);
+#define ETR_RD(W) static inline uint32_t rd##W(CPUFRNState *e, uint32_t a) { \
+    etr_nest++; uint32_t v = rd##W##_raw(e, a); etr_nest--; \
+    if (unlikely(etr_on > 0) && !etr_nest) etr_mem(e, 0, W / 8, a, v); return v; }
+static void etr_taskvar(CPUFRNState *e) {
+    uint32_t cur = etr_tvsz == 1 ? cpu_ldub_data(e, etr_tv) : etr_tvsz == 2 ? cpu_lduw_be_data(e, etr_tv)
+                                                            : cpu_ldl_be_data(e, etr_tv);
+    if (cur == etr_tvcur) return;
+    etr_tvcur = cur; uint8_t *q = etr_room(3); q[0] = 0x32; uint16_t c16 = cur; memcpy(q + 1, &c16, 2);
+}
+#define ETR_WR(W) static inline void wr##W(CPUFRNState *e, uint32_t a, uint32_t v) { \
+    if (unlikely(etr_on > 0) && !etr_nest) etr_mem(e, 1, W / 8, a, W == 32 ? v : v & ((1u << W) - 1)); \
+    etr_nest++; wr##W##_raw(e, a, v); etr_nest--; \
+    if (unlikely(etr_on > 0) && !etr_nest && a < etr_tv + etr_tvsz && a + W / 8 > etr_tv) etr_taskvar(e); }
+ETR_RD(8) ETR_RD(16) ETR_RD(32) ETR_WR(8) ETR_WR(16) ETR_WR(32)
+/* instruction-stream reads: not effects */
+#define IFETCH(expr) ({ etr_nest++; uint32_t _v = (expr); etr_nest--; _v; })
 static inline void frn_ft_mem(char kind, uint32_t a, uint32_t v, int sz)
 {
     fa_mem(a);
@@ -1071,7 +1242,7 @@ static int frn_tmr_irq(CPUFRNState *e)
     return any;
 }
 
-static inline uint32_t rd8(CPUFRNState *e, uint32_t a)
+static inline uint32_t rd8_raw(CPUFRNState *e, uint32_t a)
 {
     if (a == 0x5c004023u || a == 0x5c004024u) return 0xffu;      /* serial channel 2 RX (idle bus) */
     if (a == 0x5c004003u || a == 0x5c004004u) return 0xffu;      /* SR actuator SPI RX (idle) */
@@ -1228,7 +1399,7 @@ static inline void frn_wr_watch(CPUFRNState *e, uint32_t a, uint32_t v)
     }
 }
 
-static inline void wr8(CPUFRNState *e, uint32_t a, uint32_t v)
+static inline void wr8_raw(CPUFRNState *e, uint32_t a, uint32_t v)
 {
     if ((a == 0x5c004023u || a == 0x5c004024u)) { static int lg = -1, n; if (lg < 0) lg = getenv("FRN_CH2_LOG") ? 1 : 0;
         if (lg && n++ < 400) fprintf(stderr, "[ch2] tx 0x%02x (reg %x) pc~0x%08x\n", v & 0xff, a & 0xff, e->pc); }
@@ -1274,7 +1445,7 @@ static inline void wr8(CPUFRNState *e, uint32_t a, uint32_t v)
                      fflush(frn_tr_out ? frn_tr_out : stderr); }
     }
 }
-static inline uint32_t rd16(CPUFRNState *e, uint32_t a)
+static inline uint32_t rd16_raw(CPUFRNState *e, uint32_t a)
 {
     /* Serial channel 2 at 0x5c004020 (same layout as the companion link at 0x5c004040:
      * +0 control/status, bit 0x100 start, bit 0x800 transfer done; data +3). The capture
@@ -1328,7 +1499,7 @@ static inline uint32_t rd16(CPUFRNState *e, uint32_t a)
             return b; } }
     { uint32_t r = frn_ld16(e, a); frn_rbw_check(e, a, 2, r); return r; }
 }
-static inline uint32_t rd32(CPUFRNState *e, uint32_t a)
+static inline uint32_t rd32_raw(CPUFRNState *e, uint32_t a)
 {
     if (a < 0x50) return (rd8(e, a) << 24) | (rd8(e, a + 1) << 16)
                        | (rd8(e, a + 2) << 8) | rd8(e, a + 3);
@@ -1343,8 +1514,6 @@ static inline uint32_t rd32(CPUFRNState *e, uint32_t a)
       if (frn_ft_active) fprintf(frn_ft_fp, "  R4 @0x%08x =0x%08x\n", a, r);
       return r; }
 }
-static inline uint32_t rd32(CPUFRNState *e, uint32_t a);
-static inline void wr32(CPUFRNState *e, uint32_t a, uint32_t v);
 /* DMA channel at 0xd60 (the SD driver's block mover, class vtable 0x105c1218, start
  * 0x104e6920): +0 config (0x813), +2 status (bit 15 busy, bit 8 done, 0x800/0x1000
  * error), +4 control (bit 15 start), +8 source, +0xc destination, +0x18 byte count.
@@ -1422,7 +1591,7 @@ static void frn_dma_d60_start(CPUFRNState *e)
     }
     frn_dma_d60_xfer(e, src, dst, n);
 }
-static inline void wr16(CPUFRNState *e, uint32_t a, uint32_t v)
+static inline void wr16_raw(CPUFRNState *e, uint32_t a, uint32_t v)
 {
     if ((a >> 24) == 0x10 && k10d_flash_write(e, a, v, 2)) { frn_wr_watch(e, a, v); return; }
     if (a < 0x50) { wr8(e, a, v >> 8); wr8(e, a + 1, v); return; }
@@ -1453,7 +1622,7 @@ static inline void wr16(CPUFRNState *e, uint32_t a, uint32_t v)
 }
 uint64_t frn_lcd_writes;      /* debug: count of LCD-reg writes */
 uint32_t frn_lcd_scanout;     /* debug: scanout base once programmed */
-static inline void wr32(CPUFRNState *e, uint32_t a, uint32_t v)
+static inline void wr32_raw(CPUFRNState *e, uint32_t a, uint32_t v)
 {
     if ((a >> 24) == 0x10 && k10d_flash_enabled()) {
         k10d_flash_write(e, a, v >> 16, 2); k10d_flash_write(e, a + 2, v & 0xffff, 2); frn_wr_watch(e, a, v); return; }
@@ -1632,7 +1801,7 @@ static inline void go(CPUFRNState *e, uint32_t target, int delayed) {
 }
 static inline void do_call(CPUFRNState *e, uint32_t target, uint32_t ret, int delayed) {
     frn_badpc_check(e, target, "call");
-    e->rp = ret; fa_call(target, ret); go(e, target, delayed);
+    e->rp = ret; fa_call(target, ret); etr_pend(1, target, ret); go(e, target, delayed);
 }
 
 /* FRN_INPLACE: a jump/call FROM recompiled (packed, >=0x10622400) code INTO the original
@@ -1866,6 +2035,7 @@ static void frn_deliver(CPUFRNState *e)
         push32(e, e->pc);
         e->ilm = lev[i];
         e->pc = handler;
+        if (etr_on > 0) { etr_ev6(e, 0x23, vec[i], handler); if (ar_on > 0) ar_push(e, 0); }
         if (frn_ft_active && frn_ft_fp) fprintf(frn_ft_fp, "[FTIRQ] vec%u ->0x%08x\n", vec[i], handler);
         if (frn_tr_irq) {
             fprintf(frn_tr_out, "[irq] vec%-2u %-9s -> 0x%08x  ilm->%-2u  "
@@ -1988,6 +2158,11 @@ static void frn_poke_tick(CPUFRNState *e)
 static void frn_interp_one(CPUFRNState *env)
 {
     uint32_t *r = env->regs;
+    if (unlikely(etr_on != 0)) { if (etr_on < 0) etr_init();
+        if (etr_on > 0) {
+            if (unlikely(ar_on < 0)) ar_init();
+            if (ar_on > 0 && etr_pkind && env->pc == etr_ptgt) { if (etr_pkind == 1) ar_push(env, etr_ptgt); else ar_pop(env, 0); }
+            etr_step(env); } }
     /* A wild jump = execution leaving the firmware flash image [0x10000000, 0x10900000). The
      * firmware is XIP from flash (original code + packed code + kernel); it never executes from
      * SDRAM (0x8xxxxxxx is data) or anywhere else, so ANY pc outside that window is a derail — a
@@ -2004,7 +2179,7 @@ static void frn_interp_one(CPUFRNState *env)
            * The reset vector is in-range, so the range check alone silently loops the reboot
            * forever; trap it so a single-cycle trace stops AT the first reboot and the ring shows
            * what triggered it. frn_ic > 64 skips the ONE legitimate reset entry at power-on. */
-          int oor = (env->pc < 0x10000000 || env->pc >= 0x10900000);
+          int oor = (env->pc < FW_BASE || env->pc >= FW_END);
           int reboot = (env->pc == 0x10008000 && frn_ic > 64);
           if ((oor || reboot) && !dumped) { dumped = 1;
               const char *why = reboot ? "reboot (reset-vector re-entry)" : "derail";
@@ -2459,7 +2634,7 @@ static void frn_interp_one(CPUFRNState *env)
             fprintf(frn_tr_out, "\n");
         }
     }
-    uint32_t w = frn_host(pc, 2) ? frn_ld16(env, pc) : rd16(env, pc);   /* fetch: RAM fast path */
+    uint32_t w = frn_host(pc, 2) ? frn_ld16(env, pc) : IFETCH(rd16(env, pc));   /* fetch: RAM fast path */
     uint32_t pending = env->delay_armed ? env->delay_pc : 0xffffffffu;
     int had_pending = env->delay_armed;
     env->delay_armed = 0;
@@ -2475,7 +2650,7 @@ static void frn_interp_one(CPUFRNState *env)
 
     env->pc = pc + 2;   /* default advance; overridden by transfers */
 
-    /* FRN_ICALL_LO/HI=hex: log indirect calls (op 0x97 = call @r[ri]) over a PC
+    /* FRN_ICALL_LO/HI=hex: log indirect calls (op 0x97 = call @AR_R(ri)) over a PC
      * window, flagging targets that are null/garbage/non-ROM — a broken vtable
      * dispatch (object field uninitialized in the emulator) is the likely gate. */
     if (op == 0x97) {
@@ -2518,15 +2693,38 @@ static void frn_interp_one(CPUFRNState *env)
      * (not every in-range instruction) catches ALL mechanisms — call, jmp, reti, fall-through — and
      * names the source PC (and rp) so the offending reference is identifiable. Logs each distinct
      * destination once. FRN_GUARD_ABORT=1 aborts on the first, giving a clean one-leak-per-run
-     * worklist for the flat-link migration (goal: zero stock-exec). crt0 & any gen asm LOCATEd at an
-     * original address execute in-range by design — filter those by dst when reading the log. */
+     * worklist for the flat-link migration (goal: zero stock-exec).
+     * FRN_GUARD_EXCLUDE=lo:hi[,lo:hi...] : recompiled code LOCATEd at its original address (crt0, the
+     * loader entry) is NOT stock — excluded from the range.
+     * Edges alone are blind to a run that STARTS in stock (reset entry) and stays there: that shows as
+     * one edge however much stock code runs. So every in-range instruction is also COUNTED, and a
+     * running total is printed every 2^20 in-range instructions ("[guard] stock-insns=N"), plus each
+     * distinct 256-byte stock block the first time it executes ("[guard] STOCK-BLOCK"). */
     {
         static int gi = 0; static uint32_t glo = 0, ghi = 0; static int gabort = 0;
         static uint32_t gprev = 0; static uint32_t gseen[1024]; static int gseen_n = 0;
+        static uint32_t gx_lo[16], gx_hi[16]; static int gx_n = 0;
+        static uint64_t gcount = 0; static uint8_t *gblk = NULL;
         if (!gi) { gi = 1; const char *l = getenv("FRN_GUARD_LO"); const char *h = getenv("FRN_GUARD_HI");
             if (l) glo = (uint32_t)strtoul(l, NULL, 16); if (h) ghi = (uint32_t)strtoul(h, NULL, 16);
-            gabort = getenv("FRN_GUARD_ABORT") ? 1 : 0; }
-        if (glo && pc >= glo && pc < ghi && !(gprev >= glo && gprev < ghi)) {
+            gabort = getenv("FRN_GUARD_ABORT") ? 1 : 0;
+            const char *x = getenv("FRN_GUARD_EXCLUDE");
+            while (x && *x && gx_n < 16) { char *e; gx_lo[gx_n] = strtoul(x, &e, 16);
+                if (*e != ':') break; gx_hi[gx_n] = strtoul(e + 1, &e, 16); gx_n++;
+                if (*e != ',') break; x = e + 1; }
+            if (glo && ghi > glo) gblk = calloc(((ghi - glo) >> 8) + 1, 1); }
+        int in = glo && pc >= glo && pc < ghi, pin = glo && gprev >= glo && gprev < ghi;
+        for (int k = 0; k < gx_n; k++) { if (pc >= gx_lo[k] && pc < gx_hi[k]) in = 0;
+                                         if (gprev >= gx_lo[k] && gprev < gx_hi[k]) pin = 0; }
+        if (in) {
+            gcount++;
+            if ((gcount & 0xfffff) == 0)
+                fprintf(frn_tr_out ? frn_tr_out : stderr, "[guard] stock-insns=%llu\n", (unsigned long long)gcount);
+            if (gblk) { uint32_t b = (pc - glo) >> 8;
+                if (!gblk[b]) { gblk[b] = 1; fprintf(frn_tr_out ? frn_tr_out : stderr,
+                    "[guard] STOCK-BLOCK %08x (first pc=%08x)\n", glo + (b << 8), pc); } }
+        }
+        if (in && !pin) {
             int f = 0; for (int k = 0; k < gseen_n; k++) if (gseen[k] == pc) { f = 1; break; }
             if (!f) { if (gseen_n < 1024) gseen[gseen_n++] = pc;
                 fprintf(frn_tr_out ? frn_tr_out : stderr,
@@ -2538,57 +2736,58 @@ static void frn_interp_one(CPUFRNState *env)
 
     do {
     /* ---- full-word opcodes ---- */
-    if (w == 0x9720) { frn_badpc_check(env, env->rp, "ret"); frn_cc_check(env, env->rp, "ret"); env->pc = env->rp; break; }                 /* ret */
-    if (w == 0x9F20) { frn_badpc_check(env, env->rp, "ret:d"); frn_cc_check(env, env->rp, "ret:d"); go(env, env->rp, 1); break; }             /* ret:D */
+    if (w == 0x9720) { frn_badpc_check(env, env->rp, "ret"); frn_cc_check(env, env->rp, "ret"); etr_pend(2, env->rp, 0); env->pc = env->rp; break; }                 /* ret */
+    if (w == 0x9F20) { frn_badpc_check(env, env->rp, "ret:d"); frn_cc_check(env, env->rp, "ret:d"); etr_pend(2, env->rp, 0); go(env, env->rp, 1); break; }             /* ret:D */
     if (w == 0x9730) {                                             /* reti */
         /* no codecheck: reti returns to the INTERRUPTED pc (an arbitrary instruction boundary
          * mid-function), which is neither a function entry nor a return site. But a reti to a
          * NULL/wild ptr (corrupted interrupt frame) IS a defect — frn_badpc_check catches it. */
-        uint32_t ptr = rd32(env, r[15]); r[15] += 4;
-        uint32_t ps = rd32(env, r[15]); r[15] += 4;
+        uint32_t ptr = rd32(env, AR_R(15)); AR_W(15, AR_R(15) + (4));
+        uint32_t ps = rd32(env, AR_R(15)); AR_W(15, AR_R(15) + (4));
         frn_badpc_check(env, ptr, "reti");
+        if (etr_on > 0) { etr_ev5(env, 0x22, ptr); if (ar_on > 0) ar_pop(env, 1); }
         if (frn_ft_active && frn_ft_fp) fprintf(frn_ft_fp, "[FTRETI] ->0x%08x\n", ptr);
         unpack_ps(env, ps); env->pc = ptr; break;
     }
     if (w == 0x9FA0) { break; }                                    /* nop */
-    if (w == 0x9F90) { r[15] = r[14] + 4; r[14] = rd32(env, r[15] - 4); break; } /* leave */
-    if (w == 0x0790) { unpack_ps(env, rd32(env, r[15])); r[15] += 4; break; }    /* ld @r15+,ps */
+    if (w == 0x9F90) { AR_W(15, AR_R(14) + 4); AR_W(14, rd32(env, AR_R(15) - 4)); break; } /* leave */
+    if (w == 0x0790) { unpack_ps(env, rd32(env, AR_R(15))); AR_W(15, AR_R(15) + (4)); break; }    /* ld @r15+,ps */
     if (w == 0x1790) { push32(env, pack_ps(env)); break; }         /* st ps,@-r15 */
     if (w == 0x9F60 || w == 0x9F70 || w == 0x9F30) { break; }      /* div3/div4s/u_inte nop */
 
     /* ---- 12-bit opcodes ---- */
-    if (t12 == 0x9F8) { r[ri] = rd32(env, pc + 2); env->pc = pc + 6; break; }    /* ldi:32 */
-    if (hi8 == 0x9B) { uint32_t xl = rd16(env, pc + 2); r[ri] = ((xc << 16) | xl) & 0xfffff; env->pc = pc + 4; break; } /* ldi:20 */
+    if (t12 == 0x9F8) { AR_W(ri, IFETCH(rd32(env, pc + 2))); env->pc = pc + 6; break; }    /* ldi:32 */
+    if (hi8 == 0x9B) { uint32_t xl = IFETCH(rd16(env, pc + 2)); AR_W(ri, ((xc << 16) | xl) & 0xfffff); env->pc = pc + 4; break; } /* ldi:20 */
     /* no codecheck on jmp @ri: it is a tail-call (function entry) OR a jump-table dispatch (a case
      * target inside the function, not an entry/return-site) — ambiguous without the jump tables. */
-    if (t12 == 0x970) { frn_badpc_check(env, r[ri], "jmp");   frn_inplace_check(env, pc, r[ri], "jmp");   env->pc = r[ri]; break; }  /* jmp @ri */
-    if (t12 == 0x9F0) { frn_badpc_check(env, r[ri], "jmp:d"); frn_inplace_check(env, pc, r[ri], "jmp:d"); go(env, r[ri], 1); break; }/* jmp:D @ri */
+    if (t12 == 0x970) { frn_badpc_check(env, AR_R(ri), "jmp");   frn_inplace_check(env, pc, AR_R(ri), "jmp");   env->pc = AR_R(ri); break; }  /* jmp @ri */
+    if (t12 == 0x9F0) { frn_badpc_check(env, AR_R(ri), "jmp:d"); frn_inplace_check(env, pc, AR_R(ri), "jmp:d"); go(env, AR_R(ri), 1); break; }/* jmp:D @ri */
     if (t12 == 0x971) {
         if (pc >= 0x10439674 && pc <= 0x104396d0) {
             static uint32_t _vs[16]; static int _vn;
-            int f = 0; for (int k = 0; k < _vn; k++) if (_vs[k] == r[ri]) f = 1;
-            if (frn_tr_irq && !f && _vn < 16) { _vs[_vn++] = r[ri];
-                fprintf(frn_tr_out ? frn_tr_out : stderr, "[task1-vtable] pc=%08x -> method=%08x (obj r4=%08x)\n", pc, r[ri], r[4]); }
+            int f = 0; for (int k = 0; k < _vn; k++) if (_vs[k] == AR_R(ri)) f = 1;
+            if (frn_tr_irq && !f && _vn < 16) { _vs[_vn++] = AR_R(ri);
+                fprintf(frn_tr_out ? frn_tr_out : stderr, "[task1-vtable] pc=%08x -> method=%08x (obj r4=%08x)\n", pc, AR_R(ri), AR_R(4)); }
         }
-        frn_inplace_check(env, pc, r[ri], "call");
-        frn_cc_check(env, r[ri], "call"); do_call(env, frn_steer_call(pc, r[ri]), pc + 2, 0); break;
+        frn_inplace_check(env, pc, AR_R(ri), "call");
+        frn_cc_check(env, AR_R(ri), "call"); do_call(env, frn_steer_call(pc, AR_R(ri)), pc + 2, 0); break;
     }   /* call @ri */
-    if (t12 == 0x9F1) { frn_inplace_check(env, pc, r[ri], "call:d"); frn_cc_check(env, r[ri], "call:d"); do_call(env, frn_steer_call(pc, r[ri]), pc + 4, 1); break; }   /* call:D @ri */
-    if (t12 == 0x070) { r[ri] = rd32(env, r[15]); if (ri != 15) r[15] += 4; break; } /* ld @r15+,ri */
-    if (t12 == 0x078) { set_sr(env, ri, rd32(env, r[15])); r[15] += 4; break; }  /* ld @r15+,Rs */
-    if (t12 == 0x170) { push32(env, r[ri]); break; }               /* st ri,@-r15 */
+    if (t12 == 0x9F1) { frn_inplace_check(env, pc, AR_R(ri), "call:d"); frn_cc_check(env, AR_R(ri), "call:d"); do_call(env, frn_steer_call(pc, AR_R(ri)), pc + 4, 1); break; }   /* call:D @ri */
+    if (t12 == 0x070) { AR_W(ri, rd32(env, AR_R(15))); if (ri != 15) AR_W(15, AR_R(15) + (4)); break; } /* ld @r15+,ri */
+    if (t12 == 0x078) { set_sr(env, ri, rd32(env, AR_R(15))); AR_W(15, AR_R(15) + (4)); break; }  /* ld @r15+,Rs */
+    if (t12 == 0x170) { push32(env, AR_R(ri)); break; }               /* st ri,@-r15 */
     if (t12 == 0x178) { push32(env, get_sr(env, ri)); break; }     /* st Rs,@-r15 */
-    if (t12 == 0x171) { r[ri] = pack_ps(env); break; }             /* mov ps,ri */
-    if (t12 == 0x071) { unpack_ps(env, r[ri]); break; }            /* mov ri,ps */
-    if (t12 == 0x974) { int32_t num = s32(env->mdl), d = s32(r[ri]); if (d) { env->mdl = num / d; env->mdh = num % d; } break; } /* div0s */
-    if (t12 == 0x975) { uint32_t num = env->mdl, d = r[ri]; if (d) { env->mdl = num / d; env->mdh = num % d; } break; } /* div0u */
+    if (t12 == 0x171) { AR_W(ri, pack_ps(env)); break; }             /* mov ps,ri */
+    if (t12 == 0x071) { unpack_ps(env, AR_R(ri)); break; }            /* mov ri,ps */
+    if (t12 == 0x974) { int32_t num = s32(env->mdl), d = s32(AR_R(ri)); if (d) { env->mdl = num / d; env->mdh = num % d; } break; } /* div0s */
+    if (t12 == 0x975) { uint32_t num = env->mdl, d = AR_R(ri); if (d) { env->mdl = num / d; env->mdh = num % d; } break; } /* div0u */
     if (t12 == 0x976 || t12 == 0x977) { break; }                   /* div1/div2 nop */
-    if (t12 == 0x978) { r[ri] = sext(r[ri], 8); break; }           /* extsb */
-    if (t12 == 0x979) { r[ri] = r[ri] & 0xff; break; }             /* extub */
-    if (t12 == 0x97A) { r[ri] = sext(r[ri], 16); break; }          /* extsh */
-    if (t12 == 0x97B) { r[ri] = r[ri] & 0xffff; break; }           /* extuh */
-    if (t12 == 0x97C) { int i; uint32_t v = r[ri]; r[ri] = 32; for (i = 0; i < 32; i++) if (!(v & (0x80000000u >> i))) { r[ri] = i; break; } break; } /* srch0 */
-    if (t12 == 0x97D) { int i; uint32_t v = r[ri]; r[ri] = 32; for (i = 0; i < 32; i++) if (v & (0x80000000u >> i)) { r[ri] = i; break; } break; }  /* srch1 */
+    if (t12 == 0x978) { AR_W(ri, sext(AR_R(ri), 8)); break; }           /* extsb */
+    if (t12 == 0x979) { AR_W(ri, AR_R(ri) & 0xff); break; }             /* extub */
+    if (t12 == 0x97A) { AR_W(ri, sext(AR_R(ri), 16)); break; }          /* extsh */
+    if (t12 == 0x97B) { AR_W(ri, AR_R(ri) & 0xffff); break; }           /* extuh */
+    if (t12 == 0x97C) { int i; uint32_t v = AR_R(ri); AR_W(ri, 32); for (i = 0; i < 32; i++) if (!(v & (0x80000000u >> i))) { AR_W(ri, i); break; } break; } /* srch0 */
+    if (t12 == 0x97D) { int i; uint32_t v = AR_R(ri); AR_W(ri, 32); for (i = 0; i < 32; i++) if (v & (0x80000000u >> i)) { AR_W(ri, i); break; } break; }  /* srch1 */
 
     /* ---- branch family (hi4 E/F) ---- */
     if (hi4 == 0xE || hi4 == 0xF) {
@@ -2605,92 +2804,92 @@ static void frn_interp_one(CPUFRNState *env)
     }
 
     /* ---- arithmetic (hi8) ---- */
-    if (op == 0xA6) { uint32_t a = r[ri], b = r[rj]; env->cc_c = carry32(a, b); env->cc_v = scarry32(a, b); r[ri] = a + b; resflags(env, r[ri], 32); break; }
-    if (op == 0xA4) { uint32_t a = r[ri]; env->cc_c = carry32(a, xc); env->cc_v = scarry32(a, xc); r[ri] = a + xc; resflags(env, r[ri], 32); break; }
-    if (op == 0xA5) { uint32_t nx = (uint32_t)(-16 + (int)xc); uint32_t a = r[ri]; env->cc_c = carry32(a, nx); env->cc_v = scarry32(a, nx); r[ri] = a + nx; resflags(env, r[ri], 32); break; }
-    if (op == 0xA7) { r[ri] = addc_op(env, r[ri], r[rj]); resflags(env, r[ri], 32); break; }
-    if (op == 0xA2) { r[ri] = r[ri] + r[rj]; break; }
-    if (op == 0xA0) { r[ri] = r[ri] + xc; break; }
-    if (op == 0xA1) { r[ri] = r[ri] + (uint32_t)(-16 + (int)xc); break; }
-    if (op == 0xAC) { uint32_t a = r[ri], b = r[rj]; env->cc_c = (a < b); env->cc_v = sborrow32(a, b); r[ri] = a - b; resflags(env, r[ri], 32); break; }
-    if (op == 0xAD) { r[ri] = subc_op(env, r[ri], r[rj]); resflags(env, r[ri], 32); break; }
-    if (op == 0xAE) { r[ri] = r[ri] - r[rj]; break; }
-    if (op == 0xAA) { uint32_t a = r[ri], b = r[rj]; env->cc_c = (a < b); env->cc_v = sborrow32(a, b); resflags(env, a - b, 32); break; }
-    if (op == 0xA8) { uint32_t a = r[ri]; env->cc_c = (a < xc); env->cc_v = sborrow32(a, xc); resflags(env, a - xc, 32); break; }
-    if (op == 0xA9) { uint32_t nx = (uint32_t)(-16 + (int)xc), a = r[ri]; env->cc_c = (a < nx); env->cc_v = sborrow32(a, nx); resflags(env, a - nx, 32); break; }
+    if (op == 0xA6) { uint32_t a = AR_R(ri), b = AR_R(rj); env->cc_c = carry32(a, b); env->cc_v = scarry32(a, b); AR_W(ri, a + b); resflags(env, AR_R(ri), 32); break; }
+    if (op == 0xA4) { uint32_t a = AR_R(ri); env->cc_c = carry32(a, xc); env->cc_v = scarry32(a, xc); AR_W(ri, a + xc); resflags(env, AR_R(ri), 32); break; }
+    if (op == 0xA5) { uint32_t nx = (uint32_t)(-16 + (int)xc); uint32_t a = AR_R(ri); env->cc_c = carry32(a, nx); env->cc_v = scarry32(a, nx); AR_W(ri, a + nx); resflags(env, AR_R(ri), 32); break; }
+    if (op == 0xA7) { AR_W(ri, addc_op(env, AR_R(ri), AR_R(rj))); resflags(env, AR_R(ri), 32); break; }
+    if (op == 0xA2) { AR_W(ri, AR_R(ri) + AR_R(rj)); break; }
+    if (op == 0xA0) { AR_W(ri, AR_R(ri) + xc); break; }
+    if (op == 0xA1) { AR_W(ri, AR_R(ri) + (uint32_t)(-16 + (int)xc)); break; }
+    if (op == 0xAC) { uint32_t a = AR_R(ri), b = AR_R(rj); env->cc_c = (a < b); env->cc_v = sborrow32(a, b); AR_W(ri, a - b); resflags(env, AR_R(ri), 32); break; }
+    if (op == 0xAD) { AR_W(ri, subc_op(env, AR_R(ri), AR_R(rj))); resflags(env, AR_R(ri), 32); break; }
+    if (op == 0xAE) { AR_W(ri, AR_R(ri) - AR_R(rj)); break; }
+    if (op == 0xAA) { uint32_t a = AR_R(ri), b = AR_R(rj); env->cc_c = (a < b); env->cc_v = sborrow32(a, b); resflags(env, a - b, 32); break; }
+    if (op == 0xA8) { uint32_t a = AR_R(ri); env->cc_c = (a < xc); env->cc_v = sborrow32(a, xc); resflags(env, a - xc, 32); break; }
+    if (op == 0xA9) { uint32_t nx = (uint32_t)(-16 + (int)xc), a = AR_R(ri); env->cc_c = (a < nx); env->cc_v = sborrow32(a, nx); resflags(env, a - nx, 32); break; }
 
     /* ---- logic ---- */
-    if (op == 0x82) { r[ri] = r[ri] & r[rj]; resflags(env, r[ri], 32); break; }
-    if (op == 0x84) { uint32_t v = rd32(env, r[ri]) & r[rj]; wr32(env, r[ri], v); resflags(env, v, 32); break; }
-    if (op == 0x85) { uint32_t v = (rd16(env, r[ri]) & r[rj]) & 0xffff; wr16(env, r[ri], v); resflags(env, v, 16); break; }
-    if (op == 0x86) { uint32_t v = (rd8(env, r[ri]) & r[rj]) & 0xff; wr8(env, r[ri], v); resflags(env, v, 8); break; }
-    if (op == 0x92) { r[ri] = r[ri] | r[rj]; resflags(env, r[ri], 32); break; }
-    if (op == 0x94) { uint32_t v = rd32(env, r[ri]) | r[rj]; wr32(env, r[ri], v); resflags(env, v, 32); break; }
-    if (op == 0x95) { uint32_t v = (rd16(env, r[ri]) | r[rj]) & 0xffff; wr16(env, r[ri], v); resflags(env, v, 16); break; }
-    if (op == 0x96) { uint32_t v = (rd8(env, r[ri]) | r[rj]) & 0xff; wr8(env, r[ri], v); resflags(env, v, 8); break; }
-    if (op == 0x9A) { r[ri] = r[ri] ^ r[rj]; resflags(env, r[ri], 32); break; }
-    if (op == 0x9C) { uint32_t v = rd32(env, r[ri]) ^ r[rj]; wr32(env, r[ri], v); resflags(env, v, 32); break; }
-    if (op == 0x9D) { uint32_t v = (rd16(env, r[ri]) ^ r[rj]) & 0xffff; wr16(env, r[ri], v); resflags(env, v, 16); break; }
-    if (op == 0x9E) { uint32_t v = (rd8(env, r[ri]) ^ r[rj]) & 0xff; wr8(env, r[ri], v); resflags(env, v, 8); break; }
+    if (op == 0x82) { AR_W(ri, AR_R(ri) & AR_R(rj)); resflags(env, AR_R(ri), 32); break; }
+    if (op == 0x84) { uint32_t v = rd32(env, AR_R(ri)) & AR_R(rj); wr32(env, AR_R(ri), v); resflags(env, v, 32); break; }
+    if (op == 0x85) { uint32_t v = (rd16(env, AR_R(ri)) & AR_R(rj)) & 0xffff; wr16(env, AR_R(ri), v); resflags(env, v, 16); break; }
+    if (op == 0x86) { uint32_t v = (rd8(env, AR_R(ri)) & AR_R(rj)) & 0xff; wr8(env, AR_R(ri), v); resflags(env, v, 8); break; }
+    if (op == 0x92) { AR_W(ri, AR_R(ri) | AR_R(rj)); resflags(env, AR_R(ri), 32); break; }
+    if (op == 0x94) { uint32_t v = rd32(env, AR_R(ri)) | AR_R(rj); wr32(env, AR_R(ri), v); resflags(env, v, 32); break; }
+    if (op == 0x95) { uint32_t v = (rd16(env, AR_R(ri)) | AR_R(rj)) & 0xffff; wr16(env, AR_R(ri), v); resflags(env, v, 16); break; }
+    if (op == 0x96) { uint32_t v = (rd8(env, AR_R(ri)) | AR_R(rj)) & 0xff; wr8(env, AR_R(ri), v); resflags(env, v, 8); break; }
+    if (op == 0x9A) { AR_W(ri, AR_R(ri) ^ AR_R(rj)); resflags(env, AR_R(ri), 32); break; }
+    if (op == 0x9C) { uint32_t v = rd32(env, AR_R(ri)) ^ AR_R(rj); wr32(env, AR_R(ri), v); resflags(env, v, 32); break; }
+    if (op == 0x9D) { uint32_t v = (rd16(env, AR_R(ri)) ^ AR_R(rj)) & 0xffff; wr16(env, AR_R(ri), v); resflags(env, v, 16); break; }
+    if (op == 0x9E) { uint32_t v = (rd8(env, AR_R(ri)) ^ AR_R(rj)) & 0xff; wr8(env, AR_R(ri), v); resflags(env, v, 8); break; }
 
     /* ---- bit ops on memory ---- */
-    if (op == 0x80) { uint32_t t = rd8(env, r[ri]); wr8(env, r[ri], t & (xc + 0xf0)); break; }
-    if (op == 0x81) { uint32_t t = rd8(env, r[ri]); wr8(env, r[ri], t & ((xc << 4) + 0x0f)); break; }
-    if (op == 0x90) { uint32_t t = rd8(env, r[ri]); wr8(env, r[ri], t | (xc & 0x0f)); break; }
-    if (op == 0x91) { uint32_t t = rd8(env, r[ri]); wr8(env, r[ri], t | ((xc << 4) & 0xf0)); break; }
-    if (op == 0x98) { uint32_t t = rd8(env, r[ri]); wr8(env, r[ri], (xc ^ t) & 0xff); break; }
-    if (op == 0x99) { uint32_t t = rd8(env, r[ri]); wr8(env, r[ri], ((xc << 4) ^ t) & 0xff); break; }
-    if (op == 0x88) { uint32_t t = rd8(env, r[ri]); resflags(env, (xc & t) & 0x0f, 8); break; }
-    if (op == 0x89) { uint32_t t = rd8(env, r[ri]); resflags(env, ((xc << 4) & t) & 0xffff, 16); break; }
+    if (op == 0x80) { uint32_t t = rd8(env, AR_R(ri)); wr8(env, AR_R(ri), t & (xc + 0xf0)); break; }
+    if (op == 0x81) { uint32_t t = rd8(env, AR_R(ri)); wr8(env, AR_R(ri), t & ((xc << 4) + 0x0f)); break; }
+    if (op == 0x90) { uint32_t t = rd8(env, AR_R(ri)); wr8(env, AR_R(ri), t | (xc & 0x0f)); break; }
+    if (op == 0x91) { uint32_t t = rd8(env, AR_R(ri)); wr8(env, AR_R(ri), t | ((xc << 4) & 0xf0)); break; }
+    if (op == 0x98) { uint32_t t = rd8(env, AR_R(ri)); wr8(env, AR_R(ri), (xc ^ t) & 0xff); break; }
+    if (op == 0x99) { uint32_t t = rd8(env, AR_R(ri)); wr8(env, AR_R(ri), ((xc << 4) ^ t) & 0xff); break; }
+    if (op == 0x88) { uint32_t t = rd8(env, AR_R(ri)); resflags(env, (xc & t) & 0x0f, 8); break; }
+    if (op == 0x89) { uint32_t t = rd8(env, AR_R(ri)); resflags(env, ((xc << 4) & t) & 0xffff, 16); break; }
 
     /* ---- mul ---- */
-    if (op == 0xAF) { int64_t res = (int64_t)s32(r[ri]) * (int64_t)s32(r[rj]); uint64_t u = (uint64_t)res; resflags(env, u, 64); env->mdl = u & M32; env->mdh = (u >> 32) & M32; env->cc_v = (env->mdh != 0 && env->mdh != M32); break; }
-    if (op == 0xAB) { uint64_t res = (uint64_t)r[ri] * (uint64_t)r[rj]; resflags(env, res, 64); env->mdl = res & M32; env->mdh = (res >> 32) & M32; env->cc_v = (env->mdh != 0); break; }
-    if (op == 0xBF) { uint32_t res = (uint32_t)(sext(r[ri], 16) * sext(r[rj], 16)); resflags(env, res, 32); env->mdl = res; break; }
-    if (op == 0xBB) { uint32_t res = (r[ri] & 0xffff) * (r[rj] & 0xffff); resflags(env, res, 32); env->mdl = res; break; }
+    if (op == 0xAF) { int64_t res = (int64_t)s32(AR_R(ri)) * (int64_t)s32(AR_R(rj)); uint64_t u = (uint64_t)res; resflags(env, u, 64); env->mdl = u & M32; env->mdh = (u >> 32) & M32; env->cc_v = (env->mdh != 0 && env->mdh != M32); break; }
+    if (op == 0xAB) { uint64_t res = (uint64_t)AR_R(ri) * (uint64_t)AR_R(rj); resflags(env, res, 64); env->mdl = res & M32; env->mdh = (res >> 32) & M32; env->cc_v = (env->mdh != 0); break; }
+    if (op == 0xBF) { uint32_t res = (uint32_t)(sext(AR_R(ri), 16) * sext(AR_R(rj), 16)); resflags(env, res, 32); env->mdl = res; break; }
+    if (op == 0xBB) { uint32_t res = (AR_R(ri) & 0xffff) * (AR_R(rj) & 0xffff); resflags(env, res, 32); env->mdl = res; break; }
 
     /* ---- shifts ---- */
-    if (op == 0xB6) { int sh = r[rj] & 0xf; env->cc_c = (((uint64_t)0x100000000ULL >> sh) & r[ri]) != 0; r[ri] = (sh >= 32) ? 0 : (r[ri] << sh); resflags(env, r[ri], 32); break; }
-    if (op == 0xB4) { int sh = xc; env->cc_c = (((uint64_t)0x100000000ULL >> sh) & r[ri]) != 0; r[ri] = (sh >= 32) ? 0 : (r[ri] << sh); resflags(env, r[ri], 32); break; }
-    if (op == 0xB5) { int sh = xc + 16; env->cc_c = (((uint64_t)0x100000000ULL >> sh) & r[ri]) != 0; r[ri] = (sh >= 32) ? 0 : (r[ri] << sh); resflags(env, r[ri], 32); break; }
-    if (op == 0xB2) { r[ri] = lsr_op(env, r[ri], r[rj] & 0x1f); break; }
-    if (op == 0xB0) { r[ri] = lsr_op(env, r[ri], xc & 0x1f); break; }
-    if (op == 0xB1) { r[ri] = lsr_op(env, r[ri], (xc + 16) & 0x1f); break; }
-    if (op == 0xBA) { r[ri] = asr_op(env, r[ri], r[rj] & 0x1f); break; }
-    if (op == 0xB8) { r[ri] = asr_op(env, r[ri], xc & 0x1f); break; }
-    if (op == 0xB9) { r[ri] = asr_op(env, r[ri], (xc + 16) & 0x1f); break; }
+    if (op == 0xB6) { int sh = AR_R(rj) & 0xf; env->cc_c = (((uint64_t)0x100000000ULL >> sh) & AR_R(ri)) != 0; AR_W(ri, (sh >= 32) ? 0 : (AR_R(ri) << sh)); resflags(env, AR_R(ri), 32); break; }
+    if (op == 0xB4) { int sh = xc; env->cc_c = (((uint64_t)0x100000000ULL >> sh) & AR_R(ri)) != 0; AR_W(ri, (sh >= 32) ? 0 : (AR_R(ri) << sh)); resflags(env, AR_R(ri), 32); break; }
+    if (op == 0xB5) { int sh = xc + 16; env->cc_c = (((uint64_t)0x100000000ULL >> sh) & AR_R(ri)) != 0; AR_W(ri, (sh >= 32) ? 0 : (AR_R(ri) << sh)); resflags(env, AR_R(ri), 32); break; }
+    if (op == 0xB2) { AR_W(ri, lsr_op(env, AR_R(ri), AR_R(rj) & 0x1f)); break; }
+    if (op == 0xB0) { AR_W(ri, lsr_op(env, AR_R(ri), xc & 0x1f)); break; }
+    if (op == 0xB1) { AR_W(ri, lsr_op(env, AR_R(ri), (xc + 16) & 0x1f)); break; }
+    if (op == 0xBA) { AR_W(ri, asr_op(env, AR_R(ri), AR_R(rj) & 0x1f)); break; }
+    if (op == 0xB8) { AR_W(ri, asr_op(env, AR_R(ri), xc & 0x1f)); break; }
+    if (op == 0xB9) { AR_W(ri, asr_op(env, AR_R(ri), (xc + 16) & 0x1f)); break; }
 
     /* ---- ldi:8 ---- */
-    if (hi4 == 0xC) { r[ri] = (w >> 4) & 0xff; break; }
+    if (hi4 == 0xC) { AR_W(ri, (w >> 4) & 0xff); break; }
 
     /* ---- loads ---- */
-    if (op == 0x04) { r[ri] = rd32(env, r[rj]); break; }
-    if (op == 0x00) { r[ri] = rd32(env, r[13] + r[rj]); break; }
-    if (hi4 == 0x2) { r[ri] = rd32(env, r[14] + sx8((w >> 4) & 0xff) * 4); break; }
-    if (op == 0x03) { r[ri] = rd32(env, r[15] + xc * 4); break; }
-    if (op == 0x05) { r[ri] = rd16(env, r[rj]) & 0xffff; break; }
-    if (op == 0x01) { r[ri] = rd16(env, r[13] + r[rj]) & 0xffff; break; }
-    if (hi4 == 0x4) { r[ri] = rd16(env, r[14] + sx8((w >> 4) & 0xff) * 2) & 0xffff; break; }
-    if (op == 0x06) { r[ri] = rd8(env, r[rj]) & 0xff; break; }
-    if (op == 0x02) { r[ri] = rd8(env, r[13] + r[rj]) & 0xff; break; }
-    if (hi4 == 0x6) { r[ri] = rd8(env, r[14] + sx8((w >> 4) & 0xff)) & 0xff; break; }
+    if (op == 0x04) { AR_W(ri, rd32(env, AR_R(rj))); break; }
+    if (op == 0x00) { AR_W(ri, rd32(env, AR_R(13) + AR_R(rj))); break; }
+    if (hi4 == 0x2) { AR_W(ri, rd32(env, AR_R(14) + sx8((w >> 4) & 0xff) * 4)); break; }
+    if (op == 0x03) { AR_W(ri, rd32(env, AR_R(15) + xc * 4)); break; }
+    if (op == 0x05) { AR_W(ri, rd16(env, AR_R(rj)) & 0xffff); break; }
+    if (op == 0x01) { AR_W(ri, rd16(env, AR_R(13) + AR_R(rj)) & 0xffff); break; }
+    if (hi4 == 0x4) { AR_W(ri, rd16(env, AR_R(14) + sx8((w >> 4) & 0xff) * 2) & 0xffff); break; }
+    if (op == 0x06) { AR_W(ri, rd8(env, AR_R(rj)) & 0xff); break; }
+    if (op == 0x02) { AR_W(ri, rd8(env, AR_R(13) + AR_R(rj)) & 0xff); break; }
+    if (hi4 == 0x6) { AR_W(ri, rd8(env, AR_R(14) + sx8((w >> 4) & 0xff)) & 0xff); break; }
 
     /* ---- stores ---- */
-    if (op == 0x14) { wr32(env, r[rj], r[ri]); break; }
-    if (op == 0x10) { wr32(env, r[13] + r[rj], r[ri]); break; }
-    if (hi4 == 0x3) { wr32(env, r[14] + sx8((w >> 4) & 0xff) * 4, r[ri]); break; }
-    if (op == 0x13) { wr32(env, r[15] + xc * 4, r[ri]); break; }
-    if (op == 0x15) { wr16(env, r[rj], r[ri]); break; }
-    if (op == 0x11) { wr16(env, r[13] + r[rj], r[ri]); break; }
-    if (hi4 == 0x5) { wr16(env, r[14] + sx8((w >> 4) & 0xff) * 2, r[ri]); break; }
-    if (op == 0x16) { wr8(env, r[rj], r[ri]); break; }
-    if (op == 0x12) { wr8(env, r[13] + r[rj], r[ri]); break; }
-    if (hi4 == 0x7) { wr8(env, r[14] + sx8((w >> 4) & 0xff), r[ri]); break; }
+    if (op == 0x14) { wr32(env, AR_R(rj), AR_R(ri)); break; }
+    if (op == 0x10) { wr32(env, AR_R(13) + AR_R(rj), AR_R(ri)); break; }
+    if (hi4 == 0x3) { wr32(env, AR_R(14) + sx8((w >> 4) & 0xff) * 4, AR_R(ri)); break; }
+    if (op == 0x13) { wr32(env, AR_R(15) + xc * 4, AR_R(ri)); break; }
+    if (op == 0x15) { wr16(env, AR_R(rj), AR_R(ri)); break; }
+    if (op == 0x11) { wr16(env, AR_R(13) + AR_R(rj), AR_R(ri)); break; }
+    if (hi4 == 0x5) { wr16(env, AR_R(14) + sx8((w >> 4) & 0xff) * 2, AR_R(ri)); break; }
+    if (op == 0x16) { wr8(env, AR_R(rj), AR_R(ri)); break; }
+    if (op == 0x12) { wr8(env, AR_R(13) + AR_R(rj), AR_R(ri)); break; }
+    if (hi4 == 0x7) { wr8(env, AR_R(14) + sx8((w >> 4) & 0xff), AR_R(ri)); break; }
 
     /* ---- moves ---- */
-    if (op == 0x8B) { r[ri] = r[rj]; break; }
-    if (op == 0xB7) { r[ri] = get_sr(env, rj); break; }
-    if (op == 0xB3) { set_sr(env, rj, r[ri]); break; }
+    if (op == 0x8B) { AR_W(ri, AR_R(rj)); break; }
+    if (op == 0xB7) { AR_W(ri, get_sr(env, rj)); break; }
+    if (op == 0xB3) { set_sr(env, rj, AR_R(ri)); break; }
 
     /* ---- call direct ---- */
     if ((w >> 11) == 0x1A) { int32_t d = w & 0x7ff; if (d & 0x400) d -= 0x800; do_call(env, pc + 2 + d * 2, pc + 2, 0); break; }
@@ -2698,6 +2897,7 @@ static void frn_interp_one(CPUFRNState *env)
 
     /* ---- int #u8 ---- */
     if (op == 0x1F) {
+        if (etr_on > 0) etr_ev6(env, 0x24, td, env->regs[12]);
         if (td == 0x40) {   /* DEBUG: log distinct REALOS service routines (r12) */
             static uint32_t _seen[128]; static int _ns;
             uint32_t svc = env->regs[12];
@@ -2728,7 +2928,7 @@ static void frn_interp_one(CPUFRNState *env)
              * advances past the deadlock, set_flg_obj is the load-bearing cause (not a benign div). */
             if (td == 0x40 && env->regs[12] == 0x10010984u && env->regs[5] == 0) {
                 static int fix = -1; if (fix < 0) fix = getenv("FRN_FIX_SETFLG") ? 1 : 0;
-                if (fix) env->regs[5] = 0xffffffffu;
+                if (fix) ar_wr(env, 5, 0xffffffffu);
             }
         }
         /* FRN_CPUCOM_ACK=<code hex>: EXPERIMENT. The CPUCOM task blocks in
@@ -2756,7 +2956,7 @@ static void frn_interp_one(CPUFRNState *env)
                 wr32(env, msg + 0xc, 0);
                 wr32(env, msg + 0x10, 0);
                 wr32(env, env->regs[5], msg);     /* *param_2 = msgptr */
-                env->regs[4] = 0;                 /* ercd = E_OK */
+                ar_wr(env, 4, 0);                 /* ercd = E_OK */
                 if (frn_tr_irq || getenv("FRN_CPUCOM_ACK_LOG"))
                     fprintf(frn_tr_out ? frn_tr_out : stderr,
                         "[cpucom-ack #%ld] rcv_mbx(%d) -> synth msg 0x%08x code=0x%08x  pc=%08x\n",
@@ -2783,39 +2983,39 @@ static void frn_interp_one(CPUFRNState *env)
     }
 
     /* ---- dmov (implicit r13) ---- */
-    if (op == 0x08) { r[13] = rd32(env, td * 4); break; }
-    if (op == 0x18) { wr32(env, td * 4, r[13]); break; }
-    if (op == 0x0C) { wr32(env, r[13], rd32(env, td * 4)); r[13] += 4; break; }
-    if (op == 0x1C) { wr32(env, td * 4, rd32(env, r[13])); r[13] += 4; break; }
-    if (op == 0x0B) { r[15] -= 4; wr32(env, r[15], rd32(env, td * 4)); break; }
-    if (op == 0x1B) { wr32(env, td * 4, rd32(env, r[15])); r[15] += 4; break; }
-    if (op == 0x09) { r[13] = rd16(env, td * 2); break; }
-    if (op == 0x19) { wr16(env, td * 2, r[13]); break; }
-    if (op == 0x0D) { wr16(env, r[13], rd16(env, td * 2)); r[13] += 2; break; }
-    if (op == 0x1D) { wr16(env, td * 2, rd16(env, r[13])); r[13] += 2; break; }
-    if (op == 0x0A) { r[13] = rd8(env, td); break; }
-    if (op == 0x1A) { wr8(env, td, r[13]); break; }
-    if (op == 0x0E) { wr8(env, r[13], rd8(env, td)); r[13] += 1; break; }
-    if (op == 0x1E) { wr8(env, td, rd8(env, r[13])); r[13] += 1; break; }
+    if (op == 0x08) { AR_W(13, rd32(env, td * 4)); break; }
+    if (op == 0x18) { wr32(env, td * 4, AR_R(13)); break; }
+    if (op == 0x0C) { wr32(env, AR_R(13), rd32(env, td * 4)); AR_W(13, AR_R(13) + (4)); break; }
+    if (op == 0x1C) { wr32(env, td * 4, rd32(env, AR_R(13))); AR_W(13, AR_R(13) + (4)); break; }
+    if (op == 0x0B) { AR_W(15, AR_R(15) - (4)); wr32(env, AR_R(15), rd32(env, td * 4)); break; }
+    if (op == 0x1B) { wr32(env, td * 4, rd32(env, AR_R(15))); AR_W(15, AR_R(15) + (4)); break; }
+    if (op == 0x09) { AR_W(13, rd16(env, td * 2)); break; }
+    if (op == 0x19) { wr16(env, td * 2, AR_R(13)); break; }
+    if (op == 0x0D) { wr16(env, AR_R(13), rd16(env, td * 2)); AR_W(13, AR_R(13) + (2)); break; }
+    if (op == 0x1D) { wr16(env, td * 2, rd16(env, AR_R(13))); AR_W(13, AR_R(13) + (2)); break; }
+    if (op == 0x0A) { AR_W(13, rd8(env, td)); break; }
+    if (op == 0x1A) { wr8(env, td, AR_R(13)); break; }
+    if (op == 0x0E) { wr8(env, AR_R(13), rd8(env, td)); AR_W(13, AR_R(13) + (1)); break; }
+    if (op == 0x1E) { wr8(env, td, rd8(env, AR_R(13))); AR_W(13, AR_R(13) + (1)); break; }
 
     /* ---- misc ---- */
     if (op == 0x83) { unpack_ccr(env, pack_ccr(env) & td); break; }
     if (op == 0x93) { unpack_ccr(env, pack_ccr(env) | td); break; }
     if (op == 0x87) { env->ilm = td & 0x1f; break; }
-    if (op == 0xA3) { r[15] = r[15] + sx8(td) * 4; break; }
-    if (op == 0x8A) { uint32_t tmp = r[ri] & 0xff; r[ri] = rd8(env, r[rj]) & 0xff; wr8(env, r[rj], tmp); break; }
+    if (op == 0xA3) { AR_W(15, AR_R(15) + sx8(td) * 4); break; }
+    if (op == 0x8A) { uint32_t tmp = AR_R(ri) & 0xff; AR_W(ri, rd8(env, AR_R(rj)) & 0xff); wr8(env, AR_R(rj), tmp); break; }
 
     /* ---- ldm/stm/enter ---- */
-    if (op == 0x8C) { for (int reg = 0; reg < 8; reg++) if (td & (1 << reg)) { r[reg] = rd32(env, r[15]); r[15] += 4; } break; }
-    if (op == 0x8D) { for (int reg = 8; reg < 16; reg++) if (td & (1 << (reg - 8))) { r[reg] = rd32(env, r[15]); r[15] += 4; } break; }
-    if (op == 0x8E) { for (int reg = 7; reg >= 0; reg--) if (td & (1 << (7 - reg))) { r[15] -= 4; wr32(env, r[15], r[reg]); } break; }
-    if (op == 0x8F) { for (int reg = 15; reg > 7; reg--) if (td & (1 << (15 - reg))) { r[15] -= 4; wr32(env, r[15], r[reg]); } break; }
-    if (op == 0x0F) { uint32_t ea = r[15] - 4; wr32(env, ea, r[14]); r[14] = ea; r[15] = r[15] - td * 4; break; }
+    if (op == 0x8C) { for (int reg = 0; reg < 8; reg++) if (td & (1 << reg)) { AR_W(reg, rd32(env, AR_R(15))); AR_W(15, AR_R(15) + (4)); } break; }
+    if (op == 0x8D) { for (int reg = 8; reg < 16; reg++) if (td & (1 << (reg - 8))) { AR_W(reg, rd32(env, AR_R(15))); AR_W(15, AR_R(15) + (4)); } break; }
+    if (op == 0x8E) { for (int reg = 7; reg >= 0; reg--) if (td & (1 << (7 - reg))) { AR_W(15, AR_R(15) - (4)); wr32(env, AR_R(15), AR_R(reg)); } break; }
+    if (op == 0x8F) { for (int reg = 15; reg > 7; reg--) if (td & (1 << (15 - reg))) { AR_W(15, AR_R(15) - (4)); wr32(env, AR_R(15), AR_R(reg)); } break; }
+    if (op == 0x0F) { uint32_t ea = AR_R(15) - 4; wr32(env, ea, AR_R(14)); AR_W(14, ea); AR_W(15, AR_R(15) - td * 4); break; }
 
     /* ---- unknown: leave pc advanced by 2 (skeleton tolerance) ---- */
     { static int lu=-1; static long ucnt=0;
       if(lu<0) lu=getenv("FRN_LOG_UNK")?1:0;
-      if(lu){ uint32_t uw=rd16(env,pc);
+      if(lu){ uint32_t uw=IFETCH(rd16(env,pc));
         /* only log in the kernel/scheduler/activation range to cut noise; set FRN_LOG_UNK=all for everything */
         static int all=-1; if(all<0) all=getenv("FRN_LOG_UNK_ALL")?1:0;
         if(all || (pc>=0x1000c000u && pc<=0x10012000u))
