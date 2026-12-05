@@ -28,6 +28,8 @@
 #include "qemu/osdep.h"
 #include "ui/console.h"
 #include "ui/input.h"
+#include "qapi/util.h"
+#include "qapi/qapi-types-ui.h"
 #include "system/address-spaces.h"
 #include "system/memory.h"
 #include "k10d_display.h"
@@ -103,10 +105,10 @@ static const GraphicHwOps k10d_display_ops = {
 
 static uint8_t rec[9] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
 
-static void k10d_key_event(DeviceState *dev, QemuConsole *src, QemuInputEvent *evt)
+/* one rear-button change (qcode, down/up) -> the companion-CPU key record. Shared by the live
+ * window and the FRN_INPUT script (op_helper.c). */
+static void k10d_key_apply(int q, bool down)
 {
-    int q = qemu_input_linux_to_qcode(evt->key.key);
-    bool down = evt->key.down;
     int byte; uint8_t bit;
     switch (q) {
     case Q_KEY_CODE_RIGHT: byte = 3; bit = 0x01; break;
@@ -146,6 +148,21 @@ static void k10d_key_event(DeviceState *dev, QemuConsole *src, QemuInputEvent *e
     if (nb == rec[byte]) return;                  /* key repeat */
     rec[byte] = nb;
     k10d_cpucom_post_key_record(rec);
+}
+
+static void k10d_key_event(DeviceState *dev, QemuConsole *src, QemuInputEvent *evt)
+{
+    k10d_key_apply(qemu_input_linux_to_qcode(evt->key.key), evt->key.down);
+}
+
+/* FRN_INPUT: press (down) or release a key by its QEMU qcode name ("down", "ret", "m", ...).
+ * Returns false for an unknown name. */
+bool k10d_key_inject(const char *name, bool down)
+{
+    int q = qapi_enum_parse(&QKeyCode_lookup, name, -1, NULL);
+    if (q < 0) return false;
+    k10d_key_apply(q, down);
+    return true;
 }
 
 static const QemuInputHandler k10d_key_handler = {

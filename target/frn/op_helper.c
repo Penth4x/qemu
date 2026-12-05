@@ -18,6 +18,7 @@
 #include "k10d_cpucom.h"
 #include "k10d_flash.h"
 #include "k10d_imgproc.h"
+#include "system/runstate.h"
 
 /* Direct host access to the board's plain-RAM regions (hw/frn/k10d.c sets these). The
  * interpreter runs every guest instruction through helpers, and QEMU's softmmu lookup for
@@ -2155,6 +2156,81 @@ static void frn_poke_tick(CPUFRNState *e)
             fires,n,sz,pa[0],pv[0]);
 }
 
+/* ---- FRN_INPUT: rear-button input driven by FIRMWARE STATE ----
+ * Never wall clock and never a fixed instruction count: the recompiled firmware executes more
+ * instructions than stock (register spills) to reach the same point, so only a state trigger
+ * presses the key at the same point in both.
+ *   FRN_INPUT=<step>;<step>;...      step = <trigger>:<action>, run in order
+ *   trigger  idle=N          the RTOS current-task variable has not changed for N instructions
+ *                            (the firmware has settled), counted from the previous step
+ *            pc=0xADDR[*K]   execution arrives at ADDR for the K-th time (default 1) after the
+ *                            previous step (a function entry: the Nth call)
+ *   action   key=NAME        press, then release, a rear button by qcode name (up down left right
+ *                            ret m s a e g w c d z u r x i v f delete); the companion-CPU model spaces
+ *                            the press and release by FRN_KEY_GAP
+ *            pause           stop the VM (QMP STOP event): screendump, then `cont`
+ *            exit            flush the effect trace and exit
+ *            mark            log only
+ * Every step logs "[input] step <i> <trigger>:<action> ic=<n>" on stderr.
+ * FRN_INPUT_TASKVAR=addr (default 0x6a003758, halfword) is the variable idle= watches. */
+bool k10d_key_inject(const char *name, bool down);       /* hw/frn/k10d_display.c */
+typedef struct { int pc_trig; uint32_t pc; long n; char trig[40], act[32]; } FrnInStep;
+static FrnInStep frn_in[64];
+static int frn_in_n = -1, frn_in_i;
+static long frn_in_hits, frn_in_since;
+static uint32_t frn_in_tv = 0x6a003758u, frn_in_tvlast = 0xffffffffu;
+
+static void frn_input_init(void)
+{
+    frn_in_n = 0;
+    const char *s = getenv("FRN_INPUT"); if (!s) return;
+    const char *tv = getenv("FRN_INPUT_TASKVAR"); if (tv) frn_in_tv = strtoul(tv, NULL, 0);
+    char *buf = g_strdup(s), *save = NULL;
+    for (char *st = strtok_r(buf, ";", &save); st && frn_in_n < 64; st = strtok_r(NULL, ";", &save)) {
+        FrnInStep *x = &frn_in[frn_in_n];
+        char *c = strchr(st, ':');
+        if (!c) { fprintf(stderr, "[input] bad step '%s' (want trigger:action)\n", st); exit(2); }
+        *c = 0; g_strlcpy(x->trig, st, sizeof x->trig); g_strlcpy(x->act, c + 1, sizeof x->act);
+        if (!strncmp(st, "idle=", 5)) { x->pc_trig = 0; x->n = strtol(st + 5, NULL, 0); }
+        else if (!strncmp(st, "pc=", 3)) {
+            char *k = strchr(st, '*'); x->pc_trig = 1; x->pc = strtoul(st + 3, NULL, 0);
+            x->n = k ? strtol(k + 1, NULL, 0) : 1;
+        } else { fprintf(stderr, "[input] bad trigger '%s'\n", st); exit(2); }
+        if (strncmp(x->act, "key=", 4) && strcmp(x->act, "pause") && strcmp(x->act, "exit")
+            && strcmp(x->act, "mark")) { fprintf(stderr, "[input] bad action '%s'\n", x->act); exit(2); }
+        frn_in_n++;
+    }
+    g_free(buf);
+    fprintf(stderr, "[input] %d step(s)\n", frn_in_n);
+}
+
+static inline void frn_input_step(CPUFRNState *env, uint32_t pc)
+{
+    if (likely(frn_in_n == 0)) return;
+    if (unlikely(frn_in_n < 0)) { frn_input_init(); frn_in_since = frn_ic; if (!frn_in_n) return; }
+    if (frn_in_i >= frn_in_n) return;
+    FrnInStep *x = &frn_in[frn_in_i];
+    if (x->pc_trig) {
+        if (pc != x->pc || ++frn_in_hits < x->n) return;
+    } else {
+        if ((frn_ic & 0xfff) != 0) return;
+        uint32_t v = cpu_lduw_be_data(env, frn_in_tv);
+        if (v != frn_in_tvlast) { frn_in_tvlast = v; frn_in_since = frn_ic; return; }
+        if (frn_ic - frn_in_since < x->n) return;
+    }
+    fprintf(stderr, "[input] step %d %s:%s ic=%ld\n", frn_in_i, x->trig, x->act, frn_ic);
+    frn_in_i++; frn_in_hits = 0; frn_in_since = frn_ic;
+    if (!strncmp(x->act, "key=", 4)) {
+        if (!k10d_key_inject(x->act + 4, true) || !k10d_key_inject(x->act + 4, false)) {
+            fprintf(stderr, "[input] unknown key '%s'\n", x->act + 4); exit(2);
+        }
+    } else if (!strcmp(x->act, "pause")) {
+        qemu_system_vmstop_request_prepare(); qemu_system_vmstop_request(RUN_STATE_PAUSED);
+    } else if (!strcmp(x->act, "exit")) {
+        etr_flush(); fflush(NULL); exit(0);
+    }
+}
+
 static void frn_interp_one(CPUFRNState *env)
 {
     uint32_t *r = env->regs;
@@ -2313,6 +2389,7 @@ static void frn_interp_one(CPUFRNState *env)
     ft_step(env, pc);
     k10d_img_tick();                                  /* image-processor operation timing */
     k10d_cpucom_tick();                               /* timed companion-CPU messages */
+    frn_input_step(env, pc);                          /* FRN_INPUT: state-triggered keys */
     k10d_flash_tick();                                /* deferred flash image save */
     { /* FRN_DUMP_REG: once at ic 120M, dump the companion response registry (0x80048318, 255 ptrs)
        * so candidate vs stock can be diffed for a DROPPED handler registration. */
