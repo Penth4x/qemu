@@ -2165,19 +2165,27 @@ static void frn_poke_tick(CPUFRNState *e)
  *                            (the firmware has settled), counted from the previous step
  *            pc=0xADDR[*K]   execution arrives at ADDR for the K-th time (default 1) after the
  *                            previous step (a function entry: the Nth call)
+ *            insns=N         N instructions after the previous step (a hold time: relative to a
+ *                            firmware state, never an absolute point)
  *   action   key=NAME        press, then release, a rear button by qcode name (up down left right
- *                            ret m s a e g w c d z u r x i v f delete); the companion-CPU model spaces
- *                            the press and release by FRN_KEY_GAP
+ *                            ret m s a e g w c d z u r x i v f delete)
+ *            down=NAME       press and hold
+ *            up=NAME         release
+ *                            The companion-CPU model sends button records at least FRN_KEY_GAP
+ *                            (default 6M) instructions apart: a shorter hold is stretched to that.
  *            pause           stop the VM (QMP STOP event): screendump, then `cont`
  *            exit            flush the effect trace and exit
  *            mark            log only
+ * Deadline: a step whose trigger has not happened within FRN_INPUT_TIMEOUT instructions (default
+ * 1e9) of the previous step FAILS the run: "[input] FAIL step <i> ..." and exit status 3. A
+ * trigger suffix ~N sets that step's own limit (fn=x~200000000:pause).
  * Every step logs "[input] step <i> <trigger>:<action> ic=<n>" on stderr.
  * FRN_INPUT_TASKVAR=addr (default 0x6a003758, halfword) is the variable idle= watches. */
 bool k10d_key_inject(const char *name, bool down);       /* hw/frn/k10d_display.c */
-typedef struct { int pc_trig; uint32_t pc; long n; char trig[40], act[32]; } FrnInStep;
+typedef struct { int pc_trig; uint32_t pc; long n, limit; char trig[48], act[32]; } FrnInStep;
 static FrnInStep frn_in[64];
 static int frn_in_n = -1, frn_in_i;
-static long frn_in_hits, frn_in_since;
+static long frn_in_hits, frn_in_since, frn_in_start;
 static uint32_t frn_in_tv = 0x6a003758u, frn_in_tvlast = 0xffffffffu;
 
 static void frn_input_init(void)
@@ -2185,18 +2193,22 @@ static void frn_input_init(void)
     frn_in_n = 0;
     const char *s = getenv("FRN_INPUT"); if (!s) return;
     const char *tv = getenv("FRN_INPUT_TASKVAR"); if (tv) frn_in_tv = strtoul(tv, NULL, 0);
+    const char *to = getenv("FRN_INPUT_TIMEOUT"); long deflimit = to ? strtol(to, NULL, 0) : 1000000000L;
     char *buf = g_strdup(s), *save = NULL;
     for (char *st = strtok_r(buf, ";", &save); st && frn_in_n < 64; st = strtok_r(NULL, ";", &save)) {
         FrnInStep *x = &frn_in[frn_in_n];
         char *c = strchr(st, ':');
         if (!c) { fprintf(stderr, "[input] bad step '%s' (want trigger:action)\n", st); exit(2); }
         *c = 0; g_strlcpy(x->trig, st, sizeof x->trig); g_strlcpy(x->act, c + 1, sizeof x->act);
+        char *tl = strchr(st, '~'); x->limit = tl ? strtol(tl + 1, NULL, 0) : deflimit;
         if (!strncmp(st, "idle=", 5)) { x->pc_trig = 0; x->n = strtol(st + 5, NULL, 0); }
+        else if (!strncmp(st, "insns=", 6)) { x->pc_trig = 2; x->n = strtol(st + 6, NULL, 0); }
         else if (!strncmp(st, "pc=", 3)) {
             char *k = strchr(st, '*'); x->pc_trig = 1; x->pc = strtoul(st + 3, NULL, 0);
             x->n = k ? strtol(k + 1, NULL, 0) : 1;
         } else { fprintf(stderr, "[input] bad trigger '%s'\n", st); exit(2); }
-        if (strncmp(x->act, "key=", 4) && strcmp(x->act, "pause") && strcmp(x->act, "exit")
+        if (strncmp(x->act, "key=", 4) && strncmp(x->act, "down=", 5) && strncmp(x->act, "up=", 3)
+            && strcmp(x->act, "pause") && strcmp(x->act, "exit")
             && strcmp(x->act, "mark")) { fprintf(stderr, "[input] bad action '%s'\n", x->act); exit(2); }
         frn_in_n++;
     }
@@ -2207,11 +2219,18 @@ static void frn_input_init(void)
 static inline void frn_input_step(CPUFRNState *env, uint32_t pc)
 {
     if (likely(frn_in_n == 0)) return;
-    if (unlikely(frn_in_n < 0)) { frn_input_init(); frn_in_since = frn_ic; if (!frn_in_n) return; }
+    if (unlikely(frn_in_n < 0)) { frn_input_init(); frn_in_since = frn_in_start = frn_ic; if (!frn_in_n) return; }
     if (frn_in_i >= frn_in_n) return;
     FrnInStep *x = &frn_in[frn_in_i];
-    if (x->pc_trig) {
+    if (unlikely(frn_ic - frn_in_start > x->limit)) {
+        fprintf(stderr, "[input] FAIL step %d %s:%s not reached within %ld instructions ic=%ld\n",
+                frn_in_i, x->trig, x->act, x->limit, frn_ic);
+        etr_flush(); fflush(NULL); exit(3);
+    }
+    if (x->pc_trig == 1) {
         if (pc != x->pc || ++frn_in_hits < x->n) return;
+    } else if (x->pc_trig == 2) {
+        if (frn_ic - frn_in_since < x->n) return;
     } else {
         if ((frn_ic & 0xfff) != 0) return;
         uint32_t v = cpu_lduw_be_data(env, frn_in_tv);
@@ -2219,11 +2238,14 @@ static inline void frn_input_step(CPUFRNState *env, uint32_t pc)
         if (frn_ic - frn_in_since < x->n) return;
     }
     fprintf(stderr, "[input] step %d %s:%s ic=%ld\n", frn_in_i, x->trig, x->act, frn_ic);
-    frn_in_i++; frn_in_hits = 0; frn_in_since = frn_ic;
+    frn_in_i++; frn_in_hits = 0; frn_in_since = frn_in_start = frn_ic;
     if (!strncmp(x->act, "key=", 4)) {
         if (!k10d_key_inject(x->act + 4, true) || !k10d_key_inject(x->act + 4, false)) {
             fprintf(stderr, "[input] unknown key '%s'\n", x->act + 4); exit(2);
         }
+    } else if (!strncmp(x->act, "down=", 5) || !strncmp(x->act, "up=", 3)) {
+        bool dn = x->act[0] == 'd'; const char *k = strchr(x->act, '=') + 1;
+        if (!k10d_key_inject(k, dn)) { fprintf(stderr, "[input] unknown key '%s'\n", k); exit(2); }
     } else if (!strcmp(x->act, "pause")) {
         qemu_system_vmstop_request_prepare(); qemu_system_vmstop_request(RUN_STATE_PAUSED);
     } else if (!strcmp(x->act, "exit")) {
