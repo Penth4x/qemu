@@ -2773,9 +2773,9 @@ static void frn_interp_one(CPUFRNState *env)
         frn_cc_check(env, AR_R(ri), "call"); do_call(env, frn_steer_call(pc, AR_R(ri)), pc + 2, 0); break;
     }   /* call @ri */
     if (t12 == 0x9F1) { frn_inplace_check(env, pc, AR_R(ri), "call:d"); frn_cc_check(env, AR_R(ri), "call:d"); do_call(env, frn_steer_call(pc, AR_R(ri)), pc + 4, 1); break; }   /* call:D @ri */
-    if (t12 == 0x070) { AR_W(ri, rd32(env, AR_R(15))); if (ri != 15) AR_W(15, AR_R(15) + (4)); break; } /* ld @r15+,ri */
+    if (t12 == 0x070) { env->regs[ri] = rd32(env, AR_R(15)); if (ri != 15) AR_W(15, AR_R(15) + (4)); break; }   /* restore */ /* ld @r15+,ri */
     if (t12 == 0x078) { set_sr(env, ri, rd32(env, AR_R(15))); AR_W(15, AR_R(15) + (4)); break; }  /* ld @r15+,Rs */
-    if (t12 == 0x170) { push32(env, AR_R(ri)); break; }               /* st ri,@-r15 */
+    if (t12 == 0x170) { push32(env, env->regs[ri]); break; }   /* save: not an argument use */               /* st ri,@-r15 */
     if (t12 == 0x178) { push32(env, get_sr(env, ri)); break; }     /* st Rs,@-r15 */
     if (t12 == 0x171) { AR_W(ri, pack_ps(env)); break; }             /* mov ps,ri */
     if (t12 == 0x071) { unpack_ps(env, AR_R(ri)); break; }            /* mov ri,ps */
@@ -3006,9 +3006,9 @@ static void frn_interp_one(CPUFRNState *env)
     if (op == 0x8A) { uint32_t tmp = AR_R(ri) & 0xff; AR_W(ri, rd8(env, AR_R(rj)) & 0xff); wr8(env, AR_R(rj), tmp); break; }
 
     /* ---- ldm/stm/enter ---- */
-    if (op == 0x8C) { for (int reg = 0; reg < 8; reg++) if (td & (1 << reg)) { AR_W(reg, rd32(env, AR_R(15))); AR_W(15, AR_R(15) + (4)); } break; }
+    if (op == 0x8C) { for (int reg = 0; reg < 8; reg++) if (td & (1 << reg)) { env->regs[reg] = rd32(env, AR_R(15)); AR_W(15, AR_R(15) + (4)); } break; }   /* ldm0: restore */
     if (op == 0x8D) { for (int reg = 8; reg < 16; reg++) if (td & (1 << (reg - 8))) { AR_W(reg, rd32(env, AR_R(15))); AR_W(15, AR_R(15) + (4)); } break; }
-    if (op == 0x8E) { for (int reg = 7; reg >= 0; reg--) if (td & (1 << (7 - reg))) { AR_W(15, AR_R(15) - (4)); wr32(env, AR_R(15), AR_R(reg)); } break; }
+    if (op == 0x8E) { for (int reg = 7; reg >= 0; reg--) if (td & (1 << (7 - reg))) { AR_W(15, AR_R(15) - (4)); wr32(env, AR_R(15), env->regs[reg]); } break; }   /* stm0: save */
     if (op == 0x8F) { for (int reg = 15; reg > 7; reg--) if (td & (1 << (15 - reg))) { AR_W(15, AR_R(15) - (4)); wr32(env, AR_R(15), AR_R(reg)); } break; }
     if (op == 0x0F) { uint32_t ea = AR_R(15) - 4; wr32(env, ea, AR_R(14)); AR_W(14, ea); AR_W(15, AR_R(15) - td * 4); break; }
 
