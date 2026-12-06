@@ -49,10 +49,11 @@ static inline uint32_t frn_icr(CPUFRNState *e, uint32_t a)
 {
     return k10d_host_lowram ? k10d_host_lowram[a] : cpu_ldub_data(e, a);
 }
+void frn_etr_hw(int w, uint32_t a, uint32_t v);      /* FRN_ETRACE hardware store (below) */
 static CPUFRNState *k10d_img_env;
 static uint32_t k10d_img_ram16(uint32_t a) { return cpu_lduw_be_data(k10d_img_env, a); }
 static uint32_t k10d_img_ram32(uint32_t a) { return cpu_ldl_be_data(k10d_img_env, a); }
-static void k10d_img_st8(uint32_t a, uint8_t v) { cpu_stb_data(k10d_img_env, a, v); }
+static void k10d_img_st8(uint32_t a, uint8_t v) { cpu_stb_data(k10d_img_env, a, v); frn_etr_hw(1, a, v); }
 static uint8_t k10d_img_ld8(uint32_t a) { const uint8_t *h = frn_host(a, 1); return h ? *h : cpu_ldub_data(k10d_img_env, a); }
 
 #define M32 0xffffffffu
@@ -1021,6 +1022,9 @@ static inline void frn_ui_check(CPUFRNState *e, uint32_t a, int sz){
  *              stock trace: ids 0..39, one store per dispatch; several tasks share a stack
  *              page, so the SPPG record is NOT a task identity)  (3 B)
  *   0x31 ICNT  u64 instruction count (every 2^16 insns)  (9 B)
+ *   0x26 HWST  u8 width u32 addr u32 val -- a store made by HARDWARE (DMA, image processor, flash
+ *              program/erase, diagnostic poke), not by an instruction: with these the trace's stores
+ *              reconstruct RAM exactly  (10 B)
  *   0x25 REGS  u32 r8 r9 r10 r11 -- with FRN_ETRACE_REGS=1, right after every CALL record (on arrival at
  *              the callee) and every RET record (on arrival back at the caller): the callee-saved
  *              registers, so a call that returns with one of them changed is visible  (17 B)
@@ -1057,6 +1061,10 @@ static inline void etr_u32(uint8_t *q, uint32_t v) { memcpy(q, &v, 4); }
 static inline void etr_tsk(CPUFRNState *e) {
     uint32_t t = e->regs[15] & ~0x3fffu;
     if (t != etr_task) { etr_task = t; uint8_t *q = etr_room(5); q[0] = 0x30; etr_u32(q + 1, t); }
+}
+void frn_etr_hw(int w, uint32_t a, uint32_t v) {
+    if (etr_on <= 0) return;
+    uint8_t *q = etr_room(10); q[0] = 0x26; q[1] = (uint8_t)w; etr_u32(q + 2, a); etr_u32(q + 6, v);
 }
 static inline void etr_mem(CPUFRNState *e, int store, int w, uint32_t a, uint32_t v) {
     etr_tsk(e); uint8_t *q = etr_room(9); q[0] = (store ? 0x10 : 0) | w; etr_u32(q + 1, a); etr_u32(q + 5, v);
@@ -1559,9 +1567,12 @@ static void frn_dma_d60_xfer(CPUFRNState *e, uint32_t src, uint32_t dst, uint32_
           }
           fprintf(stderr, "\n"); } }
     if (n > 0x1000000) n = 0;
-    for (uint32_t i = 0; i < n; i += 4)
-        wr32(e, dfix ? dst : dst + i, rd32(e, sfix ? src : src + i));
-    cpu_stw_be_data(e, 0xd62, 0x0100);
+    for (uint32_t i = 0; i < n; i += 4) {      /* the DMA's own reads/writes: hardware, not the running task */
+        uint32_t da = dfix ? dst : dst + i;
+        etr_nest++; uint32_t v = rd32(e, sfix ? src : src + i); wr32(e, da, v); etr_nest--;
+        frn_etr_hw(4, da, v);
+    }
+    cpu_stw_be_data(e, 0xd62, 0x0100); frn_etr_hw(2, 0xd62, 0x0100);
 }
 
 /* Run a DMA that was deferred until the card was positioned by its command. Called from the
@@ -2171,6 +2182,7 @@ static void frn_poke_tick(CPUFRNState *e)
         if (sz==1) cpu_stb_data(e,pa[i],(uint8_t)pv[i]);
         else if (sz==2) cpu_stw_be_data(e,pa[i],(uint16_t)pv[i]);
         else cpu_stl_be_data(e,pa[i],pv[i]);
+        frn_etr_hw(sz, pa[i], sz==1 ? (uint8_t)pv[i] : sz==2 ? (uint16_t)pv[i] : pv[i]);
     }
     fprintf(frn_tr_out?frn_tr_out:stderr,"[poke] fire %ld: wrote %d pair(s) sz%d (e.g. 0x%08x=0x%08x)\n",
             fires,n,sz,pa[0],pv[0]);

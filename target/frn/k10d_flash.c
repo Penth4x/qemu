@@ -23,6 +23,7 @@
 #include "cpu.h"
 #include "accel/tcg/cpu-ldst.h"
 #include "k10d_flash.h"
+void frn_etr_hw(int w, uint32_t a, uint32_t v);      /* op_helper.c: FRN_ETRACE hardware store */
 #include "hw/frn/frn_env.h"   /* last: caches every getenv */
 
 #define FL_BASE  0x10000000u
@@ -89,15 +90,15 @@ int k10d_flash_write(CPUFRNState *e, uint32_t a, uint32_t v, int size)
     case 5:
         if ((d & 0xff) == 0x30) {                                    /* sector erase */
             uint32_t len, s = sector_of(a, &len);
-            for (uint32_t i = 0; i < len; i++) cpu_stb_data(e, s + i, 0xff);
+            for (uint32_t i = 0; i < len; i++) { cpu_stb_data(e, s + i, 0xff); frn_etr_hw(1, s + i, 0xff); }
             dirty = 1; flog("sector erase", s, len);
         } else if (off == 0xaaa && (d & 0xff) == 0x10) {
             flog("chip erase REFUSED", a, d);
         }
         state = 0; break;
     case 10:                                                         /* program word */
-        if (size == 1) cpu_stb_data(e, a, cpu_ldub_data(e, a) & d);
-        else cpu_stw_be_data(e, a, cpu_lduw_be_data(e, a) & d);
+        if (size == 1) { uint8_t v = cpu_ldub_data(e, a) & d; cpu_stb_data(e, a, v); frn_etr_hw(1, a, v); }
+        else { uint16_t v = cpu_lduw_be_data(e, a) & d; cpu_stw_be_data(e, a, v); frn_etr_hw(2, a, v); }
         dirty = 1; flog("program", a, d);
         state = 0; break;
     default: state = 0;
