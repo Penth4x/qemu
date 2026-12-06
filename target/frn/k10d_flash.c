@@ -23,6 +23,7 @@
 #include "cpu.h"
 #include "accel/tcg/cpu-ldst.h"
 #include "k10d_flash.h"
+#include "hw/frn/frn_env.h"   /* last: caches every getenv */
 
 #define FL_BASE  0x10000000u
 #define FL_END   0x10800000u

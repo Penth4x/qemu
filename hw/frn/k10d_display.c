@@ -33,6 +33,7 @@
 #include "system/address-spaces.h"
 #include "system/memory.h"
 #include "k10d_display.h"
+#include "hw/frn/frn_env.h"   /* last: caches every getenv */
 
 void k10d_cpucom_post_key_record(const uint8_t *payload9);   /* target/frn/k10d_cpucom.c */
 

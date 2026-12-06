@@ -20,6 +20,7 @@
 #include "cpu.h"
 #include "k10d_display.h"
 #include "k10d_sd.h"
+#include "hw/frn/frn_env.h"   /* last: caches every getenv */
 uint8_t *k10d_host_lowram, *k10d_host_rom, *k10d_host_sdram, *k10d_host_wram;
 
 /*

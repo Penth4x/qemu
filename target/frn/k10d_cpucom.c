@@ -53,6 +53,7 @@
  */
 #include "qemu/osdep.h"
 #include "k10d_cpucom.h"
+#include "hw/frn/frn_env.h"   /* last: caches every getenv */
 
 #define MAXMSG 80
 
@@ -99,7 +100,7 @@ static void build_status(char c, Msg *m)
      * null pointer and the camera restarts. 0 = P (shown as "Progrm Automatic Exposure"). */
     if (c == 'B' && n > 0) m->b[2] = 0x00;
     char var[16]; snprintf(var, sizeof var, "FRN_DSP_%c", c);
-    const char *s = getenv(var); int k = 0;
+    const char *s = frn_getenv_named(var); int k = 0;
     while (s && *s && k < n) {
         while (*s == ' ' || *s == ',') s++;
         char hb[3] = {0}; int j = 0;

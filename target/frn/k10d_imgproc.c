@@ -28,6 +28,7 @@
  */
 #include "qemu/osdep.h"
 #include "k10d_imgproc.h"
+#include "hw/frn/frn_env.h"   /* last: caches every getenv */
 
 #define IMG_BASE   0x40060000u
 #define IMG_IEN    0x40060030u

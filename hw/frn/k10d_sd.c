@@ -16,6 +16,7 @@
  */
 #include "qemu/osdep.h"
 #include "k10d_sd.h"
+#include "hw/frn/frn_env.h"   /* last: caches every getenv */
 
 static int fd = -2;
 static uint64_t img_size;

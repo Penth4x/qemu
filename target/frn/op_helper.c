@@ -19,6 +19,7 @@
 #include "k10d_flash.h"
 #include "k10d_imgproc.h"
 #include "system/runstate.h"
+#include "hw/frn/frn_env.h"   /* last: caches every getenv */
 
 /* Direct host access to the board's plain-RAM regions (hw/frn/k10d.c sets these). The
  * interpreter runs every guest instruction through helpers, and QEMU's softmmu lookup for
