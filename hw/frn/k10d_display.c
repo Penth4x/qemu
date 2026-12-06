@@ -64,9 +64,9 @@ static inline uint32_t yuv2rgb(int y, int u, int v)
     return (r << 16) | (g << 8) | b;
 }
 
-static bool k10d_display_update(void *opaque)
+/* compose the visible screen (layer A, layer B blended by its alpha plane) into rows of 0x00RRGGBB */
+static void k10d_compose(uint8_t *dst, int stride)
 {
-    DisplaySurface *s = qemu_console_surface(con);
     uint32_t base_a = rd32(0x40040308) & 0x3ffffff0, base_b = rd32(0x40040328) & 0x3ffffff0;
     { static int _d=0; if(getenv("FRN_LCD_DBG") && (_d++ & 0x3f)==0) fprintf(stderr,"[lcd] 308=%08x(base_a=%08x) 328=%08x(base_b=%08x) 334=%08x\n",rd32(0x40040308),base_a,rd32(0x40040328),base_b,rd32(0x40040334)); }
     if (base_a) address_space_read(&address_space_memory, 0x80000000u | base_a, MEMTXATTRS_UNSPECIFIED, frame_a, FRAME);
@@ -75,8 +75,6 @@ static bool k10d_display_update(void *opaque)
     if (base_b && base_al)
         address_space_read(&address_space_memory, 0x80000000u | base_al, MEMTXATTRS_UNSPECIFIED, alpha_b, sizeof alpha_b);
     else memset(alpha_b, base_b ? 0xff : 0, sizeof alpha_b);
-    uint8_t *dst = surface_data(s);
-    int stride = surface_stride(s);
     for (int y = 0; y < H; y++) {
         uint32_t *row = (uint32_t *)(dst + y * stride);
         for (int x = 0; x < W; x++) {
@@ -96,8 +94,72 @@ static bool k10d_display_update(void *opaque)
             row[x] = px;
         }
     }
+}
+
+static bool k10d_display_update(void *opaque)
+{
+    DisplaySurface *s = qemu_console_surface(con);
+    k10d_compose(surface_data(s), surface_stride(s));
     qemu_console_update_full(con);
     return true;
+}
+
+/* FRN_FRAMES=<dir>: every screen the firmware shows, captured in GUEST time (op_helper calls this every
+ * 2^20 instructions, so the frames and their instruction counts are the same on every run, independent
+ * of host speed and of the host display refresh). A frame is saved when the composed screen differs
+ * from the last saved one AND is unchanged since the previous check -- a screen still being drawn is
+ * skipped. Writes <dir>/frame_NNNN.ppm and a line "NNNN <icount> <hash> a=<layer A> b=<layer B> alpha=<B's
+ * alpha plane>" (SDRAM addresses) to <dir>/frames.txt.
+ * Returns the new frame's number (for the trace's FRAME record), else -1. */
+static uint8_t cap_rgb[W * H * 4];
+int k10d_frames_tick(long ic, uint64_t *hash_out)
+{
+    static int on = -1, n = 0;
+    static char dir[512];
+    static FILE *idx;
+    static uint64_t prev_h, saved_h;
+    if (on < 0) {
+        const char *d = getenv("FRN_FRAMES");
+        on = d && d[0];
+        if (on) {
+            snprintf(dir, sizeof dir, "%s", d);
+            g_mkdir_with_parents(dir, 0755);
+            char p[600]; snprintf(p, sizeof p, "%s/frames.txt", dir);
+            idx = fopen(p, "w");
+            if (!idx) { perror("FRN_FRAMES"); on = 0; }
+        }
+    }
+    if (!on) return -1;
+    k10d_compose(cap_rgb, W * 4);
+    uint64_t h = 0xcbf29ce484222325ull;                       /* FNV-1a over the RGB bytes */
+    const uint32_t *px = (const uint32_t *)cap_rgb;
+    for (int i = 0; i < W * H; i++) { h ^= px[i] & 0xffffff; h *= 0x100000001b3ull; }
+    int stable = h == prev_h;
+    prev_h = h;
+    if (!stable || (n && h == saved_h)) return -1;
+    saved_h = h;
+    char p[600]; snprintf(p, sizeof p, "%s/frame_%04d.ppm", dir, n);
+    FILE *f = fopen(p, "wb");
+    if (f) {
+        fprintf(f, "P6\n%d %d\n255\n", W, H);
+        static uint8_t rgb[W * 3];
+        for (int y = 0; y < H; y++) {
+            for (int x = 0; x < W; x++) {
+                uint32_t v = px[y * W + x];
+                rgb[3 * x] = v >> 16; rgb[3 * x + 1] = v >> 8; rgb[3 * x + 2] = v;
+            }
+            fwrite(rgb, 1, sizeof rgb, f);
+        }
+        fclose(f);
+    }
+    /* the layer registers too: a differing pixel maps to its framebuffer bytes (Y at base + y*640 + x,
+     * alpha nibble at base_alpha + y*320 + x/2), whose last writer in a trace is the code that drew it */
+    fprintf(idx, "%04d %ld %016" PRIx64 " a=%08x b=%08x alpha=%08x\n", n, ic, h,
+            0x80000000u | (rd32(0x40040308) & 0x3ffffff0), 0x80000000u | (rd32(0x40040328) & 0x3ffffff0),
+            0x80000000u | (rd32(0x40040334) & 0x3ffffff0));
+    fflush(idx);
+    if (hash_out) *hash_out = h;
+    return n++;
 }
 
 static const GraphicHwOps k10d_display_ops = {
