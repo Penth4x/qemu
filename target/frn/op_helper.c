@@ -1021,6 +1021,9 @@ static inline void frn_ui_check(CPUFRNState *e, uint32_t a, int sz){
  *              stock trace: ids 0..39, one store per dispatch; several tasks share a stack
  *              page, so the SPPG record is NOT a task identity)  (3 B)
  *   0x31 ICNT  u64 instruction count (every 2^16 insns)  (9 B)
+ *   0x25 REGS  u32 r8 r9 r10 r11 -- with FRN_ETRACE_REGS=1, right after every CALL record (on arrival at
+ *              the callee) and every RET record (on arrival back at the caller): the callee-saved
+ *              registers, so a call that returns with one of them changed is visible  (17 B)
  * Header "ETR1". Instruction-stream immediates (ldi:20/32, fetch) are not loads and are excluded.
  * FRN_ETRACE_MAXINSN=n exits (flushing) after n instructions. */
 static int      etr_on = -1, etr_nest = 0;
@@ -1030,6 +1033,7 @@ static uint32_t etr_task = 0xffffffffu;
 static int      etr_pkind; static uint32_t etr_ptgt, etr_pret;
 static long     etr_maxinsn;
 static uint32_t etr_tv = 0x6a003758u, etr_tvsz = 2, etr_tvcur = 0xffffffffu;
+static int      etr_regs;
 #define ETR_CAP (64u << 20)
 static void etr_flush(void) { if (etr_fp && etr_len) { fwrite(etr_buf, 1, etr_len, etr_fp); etr_len = 0; } if (etr_fp) fflush(etr_fp); }
 static void etr_sig(int sig) { etr_flush(); signal(sig, SIG_DFL); raise(sig); }
@@ -1041,6 +1045,7 @@ static void etr_init(void) {
     etr_buf = malloc(ETR_CAP); if (!etr_buf) { fclose(etr_fp); etr_fp = NULL; return; }
     fwrite("ETR1", 1, 4, etr_fp);
     const char *m = getenv("FRN_ETRACE_MAXINSN"); etr_maxinsn = m ? strtol(m, NULL, 0) : 0;
+    const char *rg = getenv("FRN_ETRACE_REGS"); etr_regs = rg && rg[0] && rg[0] != '0';
     const char *tv = getenv("FRN_ETRACE_TASKVAR");
     if (tv && tv[0]) { char *e2; etr_tv = strtoul(tv, &e2, 0); if (*e2 == ':') etr_tvsz = strtoul(e2 + 1, NULL, 0); }
     atexit(etr_flush); signal(SIGTERM, etr_sig); signal(SIGINT, etr_sig);
@@ -1065,6 +1070,8 @@ static inline void etr_step(CPUFRNState *e) {
         if (etr_pkind == 1) { uint8_t *q = etr_room(25); q[0] = 0x20; etr_u32(q + 1, etr_ptgt); etr_u32(q + 5, etr_pret);
             for (int k = 0; k < 4; k++) etr_u32(q + 9 + 4 * k, e->regs[4 + k]); }
         else { uint8_t *q = etr_room(9); q[0] = 0x21; etr_u32(q + 1, etr_ptgt); etr_u32(q + 5, e->regs[4]); }
+        if (etr_regs) { uint8_t *q = etr_room(17); q[0] = 0x25;
+            for (int k = 0; k < 4; k++) etr_u32(q + 1 + 4 * k, e->regs[8 + k]); }
         etr_pkind = 0;
     }
     static long etr_lastic = -1;
