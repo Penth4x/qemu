@@ -866,6 +866,17 @@ static void frn_spi_init(void)
  * memory access within the window: "  R/W sz@0x.. =0x..". This is the full path +
  * RAM/MMIO access log to pinpoint exactly where boot diverges. */
 static long     frn_ic = 0;              /* global instruction counter */
+/* FRN_INPUT quiet=N: N instructions since a function was called for the FIRST time (any context).
+ * A booted / settled firmware only re-runs code it has run before; one bit per halfword of the
+ * firmware window records every call target seen. */
+#define FRN_NEW_LO 0x10000000u
+#define FRN_NEW_HI 0x10c00000u
+static uint8_t  frn_new_seen[(FRN_NEW_HI - FRN_NEW_LO) / 16];
+static long     frn_last_new_fn;
+static inline void frn_new_fn(uint32_t a) {
+    if (a < FRN_NEW_LO || a >= FRN_NEW_HI) return;
+    uint32_t k = (a - FRN_NEW_LO) >> 1; uint8_t b = 1u << (k & 7);
+    if (!(frn_new_seen[k >> 3] & b)) { frn_new_seen[k >> 3] |= b; frn_last_new_fn = frn_ic; } }
 static int      frn_ft_on = -1, frn_ft_active = 0;
 static long     frn_ft_from = 0, frn_ft_to = 0, frn_ft_win = 200000, frn_ft_pcstart = 0, frn_ft_started = 0;
 static int      frn_ft_fullregs = 0;     /* FRN_FT_FULLREGS=1: log all 16 regs per line */
@@ -1804,6 +1815,7 @@ static inline void go(CPUFRNState *e, uint32_t target, int delayed) {
 static inline void do_call(CPUFRNState *e, uint32_t target, uint32_t ret, int delayed) {
     frn_badpc_check(e, target, "call");
     e->rp = ret; fa_call(target, ret); etr_pend(1, target, ret); go(e, target, delayed);
+    frn_new_fn(target);
 }
 
 /* FRN_INPLACE: a jump/call FROM recompiled (packed, >=0x10622400) code INTO the original
@@ -2166,6 +2178,10 @@ static void frn_poke_tick(CPUFRNState *e)
  *                            (the firmware has settled), counted from the previous step
  *            pc=0xADDR[*K]   execution arrives at ADDR for the K-th time (default 1) after the
  *                            previous step (a function entry: the Nth call)
+ *            quiet=N         no function has been called for the FIRST time in N instructions:
+ *                            the firmware only re-runs code it has run before (booted / settled).
+ *                            Must exceed the longest boot sleep (K10D stock: three timed waits of
+ *                            33M instructions each). Counted from the previous step.
  *            insns=N         N instructions after the previous step (a hold time: relative to a
  *                            firmware state, never an absolute point)
  *   action   key=NAME        press, then release, a rear button by qcode name (up down left right
@@ -2204,6 +2220,7 @@ static void frn_input_init(void)
         char *tl = strchr(st, '~'); x->limit = tl ? strtol(tl + 1, NULL, 0) : deflimit;
         if (!strncmp(st, "idle=", 5)) { x->pc_trig = 0; x->n = strtol(st + 5, NULL, 0); }
         else if (!strncmp(st, "insns=", 6)) { x->pc_trig = 2; x->n = strtol(st + 6, NULL, 0); }
+        else if (!strncmp(st, "quiet=", 6)) { x->pc_trig = 3; x->n = strtol(st + 6, NULL, 0); }
         else if (!strncmp(st, "pc=", 3)) {
             char *k = strchr(st, '*'); x->pc_trig = 1; x->pc = strtoul(st + 3, NULL, 0);
             x->n = k ? strtol(k + 1, NULL, 0) : 1;
@@ -2232,6 +2249,9 @@ static inline void frn_input_step(CPUFRNState *env, uint32_t pc)
         if (pc != x->pc || ++frn_in_hits < x->n) return;
     } else if (x->pc_trig == 2) {
         if (frn_ic - frn_in_since < x->n) return;
+    } else if (x->pc_trig == 3) {
+        long q = frn_last_new_fn > frn_in_since ? frn_last_new_fn : frn_in_since;
+        if (frn_ic - q < x->n) return;
     } else {
         if ((frn_ic & 0xfff) != 0) return;
         uint32_t v = cpu_lduw_be_data(env, frn_in_tv);
