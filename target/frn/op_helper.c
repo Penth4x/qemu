@@ -50,6 +50,8 @@ static inline uint32_t frn_icr(CPUFRNState *e, uint32_t a)
     return k10d_host_lowram ? k10d_host_lowram[a] : cpu_ldub_data(e, a);
 }
 void frn_etr_hw(int w, uint32_t a, uint32_t v);      /* FRN_ETRACE hardware store (below) */
+void frn_etr_frame(int n, uint32_t h);               /* FRN_ETRACE FRAME record (below) */
+int k10d_frames_tick(long ic, uint64_t *hash_out);   /* hw/frn/k10d_display.c (FRN_FRAMES) */
 static CPUFRNState *k10d_img_env;
 static uint32_t k10d_img_ram16(uint32_t a) { return cpu_lduw_be_data(k10d_img_env, a); }
 static uint32_t k10d_img_ram32(uint32_t a) { return cpu_ldl_be_data(k10d_img_env, a); }
@@ -1022,6 +1024,8 @@ static inline void frn_ui_check(CPUFRNState *e, uint32_t a, int sz){
  *              stock trace: ids 0..39, one store per dispatch; several tasks share a stack
  *              page, so the SPPG record is NOT a task identity)  (3 B)
  *   0x31 ICNT  u64 instruction count (every 2^16 insns)  (9 B)
+ *   0x27 FRAME u32 frame number u32 low half of its hash -- with FRN_FRAMES, a new screen was captured
+ *              here (k10d_display.c: <dir>/frame_NNNN.ppm)  (9 B)
  *   0x26 HWST  u8 width u32 addr u32 val -- a store made by HARDWARE (DMA, image processor, flash
  *              program/erase, diagnostic poke), not by an instruction: with these the trace's stores
  *              reconstruct RAM exactly  (10 B)
@@ -1061,6 +1065,10 @@ static inline void etr_u32(uint8_t *q, uint32_t v) { memcpy(q, &v, 4); }
 static inline void etr_tsk(CPUFRNState *e) {
     uint32_t t = e->regs[15] & ~0x3fffu;
     if (t != etr_task) { etr_task = t; uint8_t *q = etr_room(5); q[0] = 0x30; etr_u32(q + 1, t); }
+}
+void frn_etr_frame(int n, uint32_t h) {
+    if (etr_on <= 0) return;
+    uint8_t *q = etr_room(9); q[0] = 0x27; etr_u32(q + 1, (uint32_t)n); etr_u32(q + 5, h);
 }
 void frn_etr_hw(int w, uint32_t a, uint32_t v) {
     if (etr_on <= 0) return;
@@ -2474,6 +2482,10 @@ static void frn_interp_one(CPUFRNState *env)
     /* Full execution + memory trace (windowed). */
     frn_ft_init();
     frn_ic++;   /* always: also the reload-timer time base (frn_tmr_*); was counted only under FRN_FT */
+    if (unlikely((frn_ic & 0xfffff) == 0)) {                 /* FRN_FRAMES: screens in guest time */
+        uint64_t fh; int fn = k10d_frames_tick(frn_ic, &fh);
+        if (fn >= 0) frn_etr_frame(fn, (uint32_t)fh);
+    }
     if (frn_ft_on) {
         if (frn_ft_pcstart && !frn_ft_started && pc == frn_ft_pcstart) {
             frn_ft_started = 1; frn_ft_from = frn_ic; frn_ft_to = frn_ic + frn_ft_win;
