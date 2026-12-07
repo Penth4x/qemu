@@ -93,12 +93,21 @@ typedef struct {
     int      ccom_tmo_armed;
     int      ccom_tmo_cnt;
 
+    /* SAFOX VIII AF/metering sensor (Port 2.3 reset, ASIC[0x0e] trigger, Port 5.7 active-low ready) */
+    int      safox_cnt;
+    int      safox_done;
+
+    /* Electromechanical mirror & shutter-charge cam wheel (Port 5.3/5.4 H-bridge / PPG -> ASIC[3] bits 5 & 7) */
+    int      cam_pos;          /* 0..359: 0=rest/charged, 0..180=mirror-up, 180..360=mirror-down+charge */
+    int      cam_div;
+
     /* CPUCOM wire bridge */
     uint8_t  main_gpio106;     /* last byte written by main CPU to 0x50000106 */
-    int      main_req;         /* main->sub CPUCOM req (0x50000106.6 -> Port 5 bit 0) */
-    int      main_pwr;         /* main->sub power/hs   (0x50000106.5 -> Port 5 bit 1) */
-    int      sub_busy;         /* sub->main CPUCOM busy (Port A bit 6 -> 0x50000106.1) */
-    int      sub_pwr_ack;      /* sub->main power/hs    (Port A bit 7 -> 0x50000106.0) */
+    int      main_req;         /* main->sub CPUCOM req     (0x50000106.6 -> Port 5 bit 0) */
+    int      main_pwr;         /* main->sub power/sync     (0x50000106.5 -> Port 5 bit 1) */
+    int      main_busy;        /* main->sub release-inhibit(0x50000106.7 -> Port 5 bit 2) */
+    int      sub_busy;         /* sub->main CPUCOM busy    (Port A bit 6 -> 0x50000106.1) */
+    int      sub_pwr_ack;      /* sub->main power/sync ack (Port A bit 7 -> 0x50000106.0) */
     uint8_t  main_tx_byte;     /* byte written by main into SPI_DATA (0x5c004043) */
     int      main_tx_loaded;
     uint8_t  sub_tx_byte;      /* byte loaded by sub into 0xC1 */
@@ -211,6 +220,11 @@ static void sub_port0_write(K10dSubCpu *s, uint8_t val)
             } else {
                 s->asic[r] = (uint8_t)((s->asic[r] & 0xf0u) | nib);
             }
+            if (r == 0x0eu) {
+                /* ASIC[0x0e] write (0x000d073e): start SAFOX VIII integration -> drops Port 5.7 low */
+                s->safox_done = 0;
+                s->safox_cnt = 40;
+            }
         }
     }
     s->p0_prev = val;
@@ -257,9 +271,11 @@ static uint8_t sub_io_rd8(K10dSubCpu *s, uint32_t a)
     }
     if (a == 0x0005) {
         uint8_t ddr = s->io[0x405];
-        uint8_t v = (uint8_t)(((s->io[0x05] & ddr) | (s->port_in[0x05] & ~ddr)) & 0xfcu);
-        if (s->main_req) v |= 0x01u;
-        if (s->main_pwr) v |= 0x02u;
+        uint8_t v = (uint8_t)(((s->io[0x05] & ddr) | (s->port_in[0x05] & ~ddr)) & 0xf8u);
+        if (s->main_req)  v |= 0x01u;
+        if (s->main_pwr)  v |= 0x02u;
+        if (s->main_busy) v |= 0x04u;
+        if (!(ddr & 0x80u) && s->safox_done) v &= ~0x80u;
         return v;
     }
     if (a == 0x000a) {
@@ -336,11 +352,17 @@ static void sub_io_wr8(K10dSubCpu *s, uint32_t a, uint8_t v)
         } else if (was_cs && !now_cs) {
             s->ee_state = 0;
         }
+        if ((s->io[0x02] & 0x08u) && !(v & 0x08u)) {
+            /* Port 2 bit 3 falling edge (0x000d05b8): SAFOX VIII command/reset -> Port 5.7 high */
+            s->safox_done = 0;
+            s->safox_cnt = 0;
+        }
         s->io[0x02] = v;
         return;
     }
     if (a == 0x000a) {
         int old_busy = s->sub_busy;
+        int old_pack = s->sub_pwr_ack;
         int new_busy = (v & 0x40) != 0;
         int new_pack = (v & 0x80) != 0;
         if (s->log_on && (new_busy != s->sub_busy || new_pack != s->sub_pwr_ack)) {
@@ -357,7 +379,17 @@ static void sub_io_wr8(K10dSubCpu *s, uint32_t a, uint8_t v)
              * Mid-packet byte handshakes (in_txn==1) are masked by main's cpucom_spi_xfer. */
             s->irq31_edge = 1;
         }
+        if (!old_pack && new_pack) {
+            /* Sub-CPU capture/release sync pulse: rising edge on P0A.7 -> main vec 30. */
+            s->irq30_edge = 1;
+        }
         sub_try_spi_shift(s);
+        return;
+    }
+    if (a == 0x004f || a == 0x0057 || a == 0x005f || a == 0x00cf) {
+        int k = (a == 0x004f) ? 0 : (a == 0x0057) ? 1 : (a == 0x005f) ? 2 : 3;
+        if (v & 0x01u) s->rt_div[k] = 0;
+        s->io[a] = v;
         return;
     }
     if (a == 0x0061 || a == 0x0071) {
@@ -393,6 +425,21 @@ static void sub_io_wr8(K10dSubCpu *s, uint32_t a, uint8_t v)
     if (a == 0x00d0) {
         /* EIRR: writing 0 clears pending bits */
         s->io[0xd0] &= v;
+        return;
+    }
+    if (a == 0x00d8) {
+        s->frt_val = (uint16_t)((s->frt_val & 0x00ffu) | ((uint16_t)v << 8));
+        s->io[0xd8] = v;
+        return;
+    }
+    if (a == 0x00d9) {
+        s->frt_val = (uint16_t)((s->frt_val & 0xff00u) | v);
+        s->io[0xd9] = v;
+        return;
+    }
+    if (a == 0x00ed) {
+        /* MB91F36x OCS0: bits 7:6 (IOP1/IOP0) are write-0-to-clear; bits 5:0 are R/W */
+        s->io[0xed] = (uint8_t)((s->io[0xed] & (v & 0xc0u)) | (v & 0x3fu));
         return;
     }
     if (a == 0x0147) {
@@ -692,6 +739,14 @@ static void sub_deliver_irqs(K10dSubCpu *s)
             best_vec = 54;
         }
     }
+    /* vec 62: OCU1 compare match (IOP1=0x80 & IOE1=0x20 in OCS0 @ 0x00ed), ICR @ 0x46e */
+    if ((s->io[0xed] & 0x80u) && (s->io[0xed] & 0x20u)) {
+        uint32_t lev = s->io[0x46e] & 0x1fu;
+        if (lev < s->ilm && lev < best_lev) {
+            best_lev = lev;
+            best_vec = 62;
+        }
+    }
 
     if (!best_vec) return;
     uint32_t handler = sub_rd32(s, s->tbr + 0x3fc - best_vec * 4);
@@ -714,16 +769,30 @@ static void sub_step_one(K10dSubCpu *s)
         static const uint16_t rt_addr[4] = { 0x04f, 0x057, 0x05f, 0x0cf };
         for (int k = 0; k < 4; k++) {
             if (s->io[rt_addr[k]] & 0x03u) {
-                int lim = (k == 3) ? 8000 : 64;
+                int lim = (k == 3) ? 8000 : 500;
                 if (++s->rt_div[k] >= lim) {
                     s->rt_div[k] = 0;
                     s->io[rt_addr[k]] |= 0x04u;
                 }
             }
         }
-        /* 16-bit free-running timer @ 0x00d8..0x00d9 (wraps at 0x7d00 = 32000) */
-        if ((s->ic & 3u) == 0) {
-            if (++s->frt_val >= 0x7d00u) s->frt_val = 0;
+        /* 16-bit free-running timer @ 0x00d8..0x00d9 + OCU0/OCU1 @ 0x00e8..0x00ed */
+        if (!(s->io[0xdb] & 0x10u) && (s->ic & 15u) == 0) {
+            uint16_t occp0 = ((uint16_t)s->io[0xea] << 8) | s->io[0xeb];
+            uint16_t occp1 = ((uint16_t)s->io[0xe8] << 8) | s->io[0xe9];
+            uint8_t  ocs0  = s->io[0xed];
+            s->frt_val++;
+            /* Compare 0 (OCCP0 @ 0x00ea, CST0=0x01, IOP0=0x40; TCCS.MODE=0x08 clears FRT) */
+            if ((ocs0 & 0x01u) && s->frt_val == occp0) {
+                s->io[0xed] |= 0x40u;
+                if (s->io[0xdb] & 0x08u) {
+                    s->frt_val = 0;
+                }
+            }
+            /* Compare 1 (OCCP1 @ 0x00e8, CST1=0x02, IOP1=0x80, IOE1=0x20 -> vec 62) */
+            if ((ocs0 & 0x02u) && s->frt_val == occp1) {
+                s->io[0xed] |= 0x80u;
+            }
         }
         /* Timebase timer (0x48c bit 7 = TBIF): wakes standby/polling loops */
         int cur_tb = (s->key_wake_ticks > 0) ? 150000 : s->tb_period;
@@ -740,6 +809,36 @@ static void sub_step_one(K10dSubCpu *s)
                 s->tick_pending = 1;
             }
         }
+        /* SAFOX VIII integration timer -> pulls Port 5 bit 7 low when ready */
+        if (s->safox_cnt > 0 && --s->safox_cnt == 0) {
+            s->safox_done = 1;
+        }
+        /* Electromechanical mirror & shutter-charge cam wheel:
+         *   Port 5 bits 3:4 active-low H-bridge (PFR5 @ 0x425 muxes PPG0/PPG1 onto bits 3:4):
+         *     pin3=0, pin4=1 -> forward; pin3=1, pin4=0 -> reverse; 0,0 -> brake; 1,1 -> coast.
+         *   Drives ASIC[3] bit 5 (0x20 = mirror cam switch) and bit 7 (0x80 = charge cam switch). */
+        int pin3 = (s->io[0x425] & 0x08u) ? 0 : ((s->io[0x05] & 0x08u) ? 1 : 0);
+        int pin4 = (s->io[0x425] & 0x10u) ? 0 : ((s->io[0x05] & 0x10u) ? 1 : 0);
+        int motor_fwd = (!pin3 && pin4);
+        int motor_rev = (pin3 && !pin4);
+        if (motor_fwd) {
+            if (++s->cam_div >= 150) {
+                s->cam_div = 0;
+                if (++s->cam_pos >= 360) s->cam_pos = 0;
+            }
+        } else if (motor_rev) {
+            if (++s->cam_div >= 150) {
+                s->cam_div = 0;
+                if (s->cam_pos >= 140 && s->cam_pos < 200) s->cam_pos = 180;
+                else if (s->cam_pos >= 300) s->cam_pos = 0;
+            }
+        } else {
+            s->cam_div = 0;
+        }
+        /* Reflect cam switch contacts onto ASIC[3] bits 5 (mirror) and 7 (shutter charge) */
+        int mir_lo = (s->cam_pos >= 20 && s->cam_pos < 60) || (s->cam_pos >= 140 && s->cam_pos < 180);
+        int chg_hi = (s->cam_pos >= 200 && s->cam_pos < 270) || (s->cam_pos >= 300 && s->cam_pos < 355);
+        s->asic[3] = (uint8_t)((s->asic[3] & ~0xa0u) | (mir_lo ? 0u : 0x20u) | (chg_hi ? 0x80u : 0u));
         /* CPUCOM timeout timer (0x14a..0x14f) */
         if (s->ccom_tmo_armed && s->ccom_tmo_cnt > 0) {
             if (--s->ccom_tmo_cnt == 0) {
@@ -763,6 +862,18 @@ static void sub_step_one(K10dSubCpu *s)
             fprintf(stderr, "\n");
         }
         s->pkt_len = 0;
+    }
+    if (s->log_on && (s->ram[0x30] & 0x02u) == 0) {
+        if (pc == 0x000e719au || pc == 0x000ea7fau || pc == 0x000eb184u ||
+            pc == 0x000eb706u || pc == 0x000ef872u) {
+            static int rlog = 0;
+            if (rlog++ < 40) {
+                fprintf(stderr, "[subcpu-rel] ic=%llu pc=0x%06x cam=%d 3c003=%02x 3c1e7=%02x 3c1f4=%02x 3c1fe=%02x p5=%02x p0a=%02x\n",
+                        (unsigned long long)s->ic, pc, s->cam_pos,
+                        s->ram[0x03], s->ram[0x1e7], s->ram[0x1f4], s->ram[0x1fe],
+                        s->io[0x05], s->io[0x0a]);
+            }
+        }
     }
     if (s->log_on) {
         /* Log one-shot boot milestones + every CPUCOM IRQ entry */
@@ -1116,6 +1227,24 @@ void k10d_subcpu_init(const char *fw_path)
      * update_status_flag_bits_000e7ade powers up the main CPU (DAT_0003c066 |= 1)
      * and enters configure_and_wait_status_flags (0x000e873a). */
     g_sub.asic[3] &= ~0x90u;
+    /* Default K10D 93C86 EEPROM mirror/shutter brake & reverse pulse timings
+     * (loaded by 0x000e9e8a into RAM 0x3ec00..0x3f3ff; 0x3f3c0..0x3f3c4 = words 0x3e0..0x3e2).
+     * Optional FRN_SUBCPU_EEPROM=<2KiB file> loads a real 93C86 dump. */
+    g_sub.eeprom[0x3e0] = 0x0505u;
+    g_sub.eeprom[0x3e1] = 0x0505u;
+    g_sub.eeprom[0x3e2] = 0x0505u;
+    const char *ee_path = getenv("FRN_SUBCPU_EEPROM");
+    if (ee_path && *ee_path) {
+        FILE *ef = fopen(ee_path, "rb");
+        if (ef) {
+            uint8_t eb[2048];
+            size_t en = fread(eb, 1, sizeof(eb), ef);
+            fclose(ef);
+            for (size_t i = 0; i + 1 < en; i += 2) {
+                g_sub.eeprom[i / 2] = (uint16_t)(((uint16_t)eb[i] << 8) | eb[i + 1]);
+            }
+        }
+    }
     /* External GPIO input pin defaults (returned when DDR bit == 0):
      *   Port 1 = 0xfb (A[0] body switches via 0x0e5956: bit 2 = power ON active-low, others idle HIGH)
      *   Port 3 = 0xff (0x3c031 switches via 0x0e5960: idle HIGH)
@@ -1164,6 +1293,7 @@ void k10d_subcpu_init(const char *fw_path)
         g_sub.tb_period = tb ? atoi(tb) : 6000000;
         g_sub.tb_div = 0;
         g_sub.io[0x48c] &= ~0x80u;
+        g_sub.irq30_edge = 0;
     }
 }
 
@@ -1289,12 +1419,14 @@ void k10d_subcpu_main_gpio106_write(uint8_t val)
         fprintf(stderr, "[subcpu-hs] main wr 0x50000106: 0x%02x -> 0x%02x (busy=%d pack=%d ENIR=%02x sub_pc=0x%06x)\n",
                 g_sub.main_gpio106, val, g_sub.sub_busy, g_sub.sub_pwr_ack, g_sub.io[0xd1], g_sub.pc);
     }
-    int old_req = g_sub.main_req;
-    int new_req = (val & 0x40) != 0;
-    int new_pwr = (val & 0x20) != 0;
+    int old_req  = g_sub.main_req;
+    int new_req  = (val & 0x40) != 0;
+    int new_pwr  = (val & 0x20) != 0;
+    int new_busy = (val & 0x80) != 0;
     g_sub.main_gpio106 = val;
-    g_sub.main_req = new_req;
-    g_sub.main_pwr = new_pwr;
+    g_sub.main_req  = new_req;
+    g_sub.main_pwr  = new_pwr;
+    g_sub.main_busy = new_busy;
     if (!old_req && new_req) {
         /* Rising edge on MAIN_REQ -> latch EIRR bit 0 (vec 37) */
         g_sub.io[0xd0] |= 0x01u;
