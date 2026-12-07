@@ -2040,6 +2040,16 @@ static void frn_deliver(CPUFRNState *e)
         else if (!k10d_subcpu_enabled() && k10d_cpucom_enabled() && k10d_cpucom_attention()) cpucom_attn = 1;
     }
     if (cpucom_attn) { lev[n] = frn_icr(e, 0x44f) & 0x1F; vec[n] = 31; kind[n] = 4; n++; }
+    /* Companion-CPU capture sync line (P0A.7 -> 0x50000106 bit 0): vector 30, ICR14 (0x44e). */
+    static int subcpu_rel_irq = 0;
+    if (k10d_subcpu_enabled()) {
+        if (k10d_subcpu_main_irq30() && (frn_icr(e, 0x44e) & 0x1F) < 0x1F) {
+            subcpu_rel_irq = 1;
+        }
+        if (subcpu_rel_irq) {
+            lev[n] = frn_icr(e, 0x44e) & 0x1F; vec[n] = 30; kind[n] = 7; n++;
+        }
+    }
     /* Image-processor operation engine (k10d_imgproc.c): vector 35, level from ICR19,
      * level-triggered while an enabled status bit is pending. */
     if (k10d_img_irq()) {
@@ -2084,6 +2094,7 @@ static void frn_deliver(CPUFRNState *e)
         if (kind[i] == 0) e->pending_valid = 0;  /* DICR stays until FW clears 0x44 */
         if (kind[i] == 2) e->wc_pending = 0;
         if (kind[i] == 4) cpucom_attn = 0;
+        if (kind[i] == 7) subcpu_rel_irq = 0;
         if (kind[i] >= 10 && kind[i] < 30) frn_fire_pending[kind[i] - 10] = 0;
         if (kind[i] >= 30) frn_autotimer_pending[kind[i] - 30] = 0;
         uint32_t saved_ps = pack_ps(e);  /* FR: save pre-trap PS (user S=1) BEFORE entering system mode */
