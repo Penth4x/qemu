@@ -3,6 +3,7 @@ frn_ss.add(files(
   'cpu.c',
   'gdbstub.c',
   'helper.c',
+  'k10d_capture.c',
   'k10d_cpucom.c',
   'k10d_flash.c',
   'k10d_imgproc.c',

@@ -179,7 +179,7 @@ int k10d_sd_command(uint16_t cmd, uint32_t arg, uint8_t *resp, uint32_t blksize)
     return 1;
 }
 
-int k10d_sd_read_ready(void) { return sd_open() && rd_active && buf_pos < buf_len; }
+int k10d_sd_read_ready(void) { return sd_open() && rd_active && (buf_pos < buf_len || (rd_multi && rd_blocks_left > 1)); }
 int k10d_sd_write_ready(void) { return sd_open() && wr_active; }
 
 /* 32-bit read of the buffer port: returns 1 with the next four card bytes. */
@@ -196,7 +196,7 @@ int k10d_sd_data_read32(uint32_t *v)
           (unsigned long long)xfer_addr, buf[0], buf[1], buf[2], buf[3]); }
     *v = (uint32_t)buf[buf_pos] << 24 | buf[buf_pos + 1] << 16 | buf[buf_pos + 2] << 8 | buf[buf_pos + 3];
     buf_pos += 4;
-    if (buf_pos >= buf_len && !rd_multi) rd_active = 0;
+    if (buf_pos >= buf_len && (!rd_multi || rd_blocks_left <= 1)) rd_active = 0;
     return 1;
 }
 

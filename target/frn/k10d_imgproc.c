@@ -28,6 +28,7 @@
  */
 #include "qemu/osdep.h"
 #include "k10d_imgproc.h"
+#include "k10d_capture.h"
 #include "hw/frn/frn_env.h"   /* last: caches every getenv */
 
 #define IMG_BASE   0x40060000u
@@ -117,6 +118,81 @@ static void rc_perform(int u)
         out_on[k] = (rc_get32(u, 0x1008 + 8 * k) & 0x3fffffffu) != 0;
         in[k] = 0x80000000u | (rc_get32(u, 0x100c + 8 * k) & 0x3fffffffu);
         outp[k] = 0x80000000u | (rc_get32(u, 0x1008 + 8 * k) & 0x3fffffffu);
+    }
+    if (k10d_cap_enabled()) {
+        uint16_t ctrl = rc_get(u, 0x1000) & 0x00ffu;
+        if (ctrl == 0x0002u) {
+            /* 2D resize mode (+000a = V-ratio, +000c = H-ratio in 8.8 fixed point) */
+            uint32_t vr = rc_get(u, 0x000a) ?: 0x0100u;
+            uint32_t hr = rc_get(u, 0x000c) ?: 0x0100u;
+            for (int k = 0; k < 4; k++) {
+                if (!in_on[k] || !out_on[k]) continue;
+                for (uint32_t y = 0; y < rows; y++) {
+                    uint32_t y0 = (y * vr) >> 8;
+                    uint32_t y1 = ((y + 1u) * vr) >> 8;
+                    if (y1 <= y0) y1 = y0 + 1u;
+                    for (uint32_t x = 0; x < w; x++) {
+                        uint32_t x0 = (x * hr) >> 8;
+                        uint32_t x1 = ((x + 1u) * hr) >> 8;
+                        if (x1 <= x0) x1 = x0 + 1u;
+                        if (x0 >= si) x0 = si - 1u;
+                        if (x1 > si) x1 = si;
+                        uint32_t sum = 0, cnt = 0;
+                        for (uint32_t sy = y0; sy < y1; sy++) {
+                            for (uint32_t sx = x0; sx < x1; sx++) {
+                                sum += ld8(in[k] + sy * si + sx);
+                                cnt++;
+                            }
+                        }
+                        st8(outp[k] + y * so + x, (uint8_t)(cnt ? (sum + (cnt >> 1)) / cnt : 0));
+                    }
+                }
+            }
+            if (log_on && out) {
+                fprintf(out, "[rc%d] scaled %ux%u (vr=0x%x hr=0x%x)\n", u, w, rows, vr, hr);
+            }
+            return;
+        }
+        if (ctrl == 0x0004u) {
+            /* 3x3 spatial convolution filter (+0038..+004c, / 256, in-place safe) */
+            int16_t k3[9] = {
+                (int16_t)rc_get(u, 0x38), (int16_t)rc_get(u, 0x3a), (int16_t)rc_get(u, 0x3c),
+                (int16_t)rc_get(u, 0x40), (int16_t)rc_get(u, 0x42), (int16_t)rc_get(u, 0x44),
+                (int16_t)rc_get(u, 0x48), (int16_t)rc_get(u, 0x4a), (int16_t)rc_get(u, 0x4c),
+            };
+            uint8_t *tmp = g_malloc((size_t)w * rows);
+            for (int ch = 0; ch < 4; ch++) {
+                if (!in_on[ch] || !out_on[ch]) continue;
+                for (uint32_t y = 0; y < rows; y++) {
+                    for (uint32_t x = 0; x < w; x++) {
+                        int acc = 0;
+                        for (int dy = -1; dy <= 1; dy++) {
+                            int sy = (int)y + dy;
+                            if (sy < 0) sy = 0;
+                            if (sy >= (int)rows) sy = (int)rows - 1;
+                            for (int dx = -1; dx <= 1; dx++) {
+                                int sx = (int)x + dx;
+                                if (sx < 0) sx = 0;
+                                if (sx >= (int)w) sx = (int)w - 1;
+                                acc += k3[(dy + 1) * 3 + (dx + 1)] * ld8(in[ch] + (uint32_t)sy * si + (uint32_t)sx);
+                            }
+                        }
+                        acc = (acc + 128) >> 8;
+                        tmp[(size_t)y * w + x] = (uint8_t)(acc < 0 ? 0 : acc > 255 ? 255 : acc);
+                    }
+                }
+                for (uint32_t y = 0; y < rows; y++) {
+                    for (uint32_t x = 0; x < w; x++) {
+                        st8(outp[ch] + y * so + x, tmp[(size_t)y * w + x]);
+                    }
+                }
+            }
+            g_free(tmp);
+            if (log_on && out) {
+                fprintf(out, "[rc%d] filtered 3x3 %ux%u\n", u, w, rows);
+            }
+            return;
+        }
     }
     if (rc_get(u, 0x1000) & 0x10) {
         /* interleave: out0[4x + k] = in_k[x] (the font's second pass packs the four expanded
@@ -236,6 +312,21 @@ int k10d_img_write16(uint32_t a, uint32_t v, FILE *log, uint32_t (*ram16)(uint32
                     }
                 }
             if (log_on) fprintf(out, "[img] A bit-extract mask %08x %ux%u\n", mask, w, h);
+        }
+        if (k10d_cap_enabled() && k == 0 && (v & 0x0f00) == 0x0600 && st8 && ld8) {
+            /* Engine A, mode 0x600 = rectangle copy (src -> dst, used for LCD quick-review & playback) */
+            uint32_t src = 0x80000000u | (r32(IMG_BASE + 0x94) & 0x3fffffffu);
+            uint32_t dst = 0x80000000u | (r32(IMG_BASE + 0x98) & 0x3fffffffu);
+            uint32_t sstr = r16(IMG_BASE + 0x8c) & 0x1ff0, dstr = r16(IMG_BASE + 0x8e) & 0x1ff0;
+            uint32_t w = r16(IMG_BASE + 0x90) & 0x1fff, h = r16(IMG_BASE + 0x92) & 0xfff;
+            if (w && h && sstr && dstr && w <= sstr && w <= dstr) {
+                for (uint32_t y = 0; y < h; y++) {
+                    for (uint32_t x = 0; x < w; x++) {
+                        st8(dst + y * dstr + x, ld8(src + y * sstr + x));
+                    }
+                }
+            }
+            if (log_on) fprintf(out, "[img] A rect-copy %ux%u 0x%08x -> 0x%08x\n", w, h, src, dst);
         }
         if (k == 0 && (v & 0x0f00) == 0x0700 && st8) {
             uint32_t dst = 0x80000000u | (r32(IMG_BASE + 0x98) & 0x3fffffffu);
