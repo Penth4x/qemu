@@ -239,7 +239,8 @@ int k10d_img_read16(uint32_t a, uint32_t *v)
         unsigned off = a - rc_base[u], i = off >> 1;
         if (off == 0x1ffe) { *v = rc_st_hi[u]; return 1; }
         if (off == 0x000e) { *v = rc_st_lo[u]; return 1; }
-        if (!rc_written[u][i]) return 0; *v = rc_regs[u][i]; return 1; }
+        if (!rc_written[u][i]) return 0;
+        *v = rc_regs[u][i]; return 1; }
     if (a < IMG_BASE || a >= IMG_BASE + 0x200) return 0;
     if (a == IMG_STAT) { *v = img_stat; return 1; }
     unsigned i = (a - IMG_BASE) >> 1;
