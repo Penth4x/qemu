@@ -2277,19 +2277,42 @@ static void frn_poke_tick(CPUFRNState *e)
  * 1e9) of the previous step FAILS the run: "[input] FAIL step <i> ..." and exit status 3. A
  * trigger suffix ~N sets that step's own limit (fn=x~200000000:pause).
  * Every step logs "[input] step <i> <trigger>:<action> ic=<n>" on stderr.
- * FRN_INPUT_TASKVAR=addr (default 0x6a003758, halfword) is the variable idle= watches. */
+ * FRN_INPUT_TASKVAR=addr (default 0x6a003758, halfword) is the variable idle= watches.
+ * FRN_INPUT_IDLE_IGNORE=<id,id,...> lists RTOS task IDs whose switches into and out of do not
+ * reset idle='s counter (e.g. companion-CPU CPUCOM tasks woken periodically under FRN_SUBCPU=1). */
 bool k10d_key_inject(const char *name, bool down);       /* hw/frn/k10d_display.c */
 typedef struct { int pc_trig; uint32_t pc; long n, limit; char trig[48], act[32]; } FrnInStep;
 static FrnInStep frn_in[64];
 static int frn_in_n = -1, frn_in_i;
 static long frn_in_hits, frn_in_since, frn_in_start;
 static uint32_t frn_in_tv = 0x6a003758u, frn_in_tvlast = 0xffffffffu;
+static uint32_t frn_in_ign[32];
+static int frn_in_ign_n;
+
+static inline int frn_in_is_ignored(uint32_t v)
+{
+    for (int i = 0; i < frn_in_ign_n; i++) {
+        if (frn_in_ign[i] == v) return 1;
+    }
+    return 0;
+}
 
 static void frn_input_init(void)
 {
     frn_in_n = 0;
     const char *s = getenv("FRN_INPUT"); if (!s) return;
     const char *tv = getenv("FRN_INPUT_TASKVAR"); if (tv) frn_in_tv = strtoul(tv, NULL, 0);
+    const char *ig = getenv("FRN_INPUT_IDLE_IGNORE");
+    if (ig && *ig) {
+        char *ib = g_strdup(ig), *isave = NULL;
+        for (char *tok = strtok_r(ib, ", ", &isave); tok && frn_in_ign_n < 32; tok = strtok_r(NULL, ", ", &isave)) {
+            if (*tok == 't' || *tok == 'T') tok++;
+            char *end = NULL;
+            unsigned long v = strtoul(tok, &end, 0);
+            if (end && end != tok) frn_in_ign[frn_in_ign_n++] = (uint32_t)v;
+        }
+        g_free(ib);
+    }
     const char *to = getenv("FRN_INPUT_TIMEOUT"); long deflimit = to ? strtol(to, NULL, 0) : 1000000000L;
     char *buf = g_strdup(s), *save = NULL;
     for (char *st = strtok_r(buf, ";", &save); st && frn_in_n < 64; st = strtok_r(NULL, ";", &save)) {
@@ -2335,6 +2358,7 @@ static inline void frn_input_step(CPUFRNState *env, uint32_t pc)
     } else {
         if ((frn_ic & 0xfff) != 0) return;
         uint32_t v = cpu_lduw_be_data(env, frn_in_tv);
+        if (frn_in_ign_n && frn_in_is_ignored(v)) return;
         if (v != frn_in_tvlast) { frn_in_tvlast = v; frn_in_since = frn_ic; return; }
         if (frn_ic - frn_in_since < x->n) return;
     }
