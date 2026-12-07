@@ -129,7 +129,14 @@ int k10d_subcpu_enabled(void)
     if (g_sub_enabled < 0) {
         const char *e1 = getenv("FRN_SUBCPU");
         const char *e2 = getenv("FRN_SUBCPU_ONLY");
-        g_sub_enabled = ((e1 && atoi(e1) != 0) || (e2 && atoi(e2) != 0)) ? 1 : 0;
+        const char *e3 = getenv("FRN_SUBCPU_ROM");
+        if (e1 && atoi(e1) == 0) {
+            g_sub_enabled = 0;
+        } else {
+            g_sub_enabled = ((e1 && atoi(e1) != 0) ||
+                             (e2 && atoi(e2) != 0) ||
+                             (e3 && *e3)) ? 1 : 0;
+        }
     }
     return g_sub_enabled;
 }
@@ -940,54 +947,69 @@ void k10d_subcpu_init(const char *fw_path)
     const char *tp = getenv("FRN_SUBCPU_TICK");
     if (tp) g_sub.tick_period = atoi(tp);
 
-    /* Load 256 KiB sub-CPU ROM: FRN_SUBCPU_ROM overrides embedded FWDC162B+0x800000 */
+    /* Load 256 KiB sub-CPU ROM:
+     *   FRN_SUBCPU_ROM=<file> overrides embedded -bios+0x800000 and auto-detects:
+     *     - full firmware image (>= 0x840000 bytes) -> read 256 KiB at +0x800000
+     *     - raw 256 KiB 0xC0000 ROM image           -> read 256 KiB at +0x0
+     *   FRN_SUBCPU_OFFSET=<hex> overrides the file offset explicitly. */
     const char *rom_path = getenv("FRN_SUBCPU_ROM");
-    if (rom_path && *rom_path) {
-        FILE *f = fopen(rom_path, "rb");
-        if (!f) {
-            fprintf(stderr, "[subcpu] ERROR: cannot open FRN_SUBCPU_ROM='%s'\n", rom_path);
-            exit(1);
-        }
-        size_t n = fread(g_sub.rom, 1, SUB_ROM_SIZE, f);
-        fclose(f);
-        fprintf(stderr, "[subcpu] loaded %zu bytes from FRN_SUBCPU_ROM='%s'\n", n, rom_path);
-    } else if (fw_path && *fw_path) {
-        FILE *f = fopen(fw_path, "rb");
-        if (!f) {
-            fprintf(stderr, "[subcpu] ERROR: cannot open firmware '%s'\n", fw_path);
-            exit(1);
-        }
-        if (fseek(f, 0x800000L, SEEK_SET) != 0) {
-            fprintf(stderr, "[subcpu] ERROR: seek 0x800000 failed on '%s'\n", fw_path);
-            fclose(f);
-            exit(1);
-        }
-        size_t n = fread(g_sub.rom, 1, SUB_ROM_SIZE, f);
-        fclose(f);
-        if (n < SUB_ROM_SIZE) {
-            fprintf(stderr, "[subcpu] ERROR: short read (%zu bytes) at +0x800000 of '%s'\n", n, fw_path);
-            exit(1);
-        }
-        if (g_sub.log_on) {
-            fprintf(stderr, "[subcpu] loaded %zu bytes sub-CPU ROM from '%s'+0x800000\n", n, fw_path);
-        }
-    } else {
+    const char *src_path = (rom_path && *rom_path) ? rom_path : fw_path;
+    if (!src_path || !*src_path) {
         fprintf(stderr, "[subcpu] ERROR: no 0xC0000 ROM available\n");
         exit(1);
+    }
+    FILE *f = fopen(src_path, "rb");
+    if (!f) {
+        fprintf(stderr, "[subcpu] ERROR: cannot open %s '%s'\n",
+                (rom_path && *rom_path) ? "FRN_SUBCPU_ROM" : "firmware", src_path);
+        exit(1);
+    }
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fprintf(stderr, "[subcpu] ERROR: fseek(SEEK_END) failed on '%s'\n", src_path);
+        fclose(f);
+        exit(1);
+    }
+    long fsz = ftell(f);
+    long off = 0;
+    const char *off_env = getenv("FRN_SUBCPU_OFFSET");
+    if (off_env && *off_env) {
+        off = strtol(off_env, NULL, 0);
+    } else if (rom_path && *rom_path) {
+        off = (fsz >= 0x840000L) ? 0x800000L : 0L;
+    } else {
+        off = 0x800000L;
+    }
+    if (off < 0 || fseek(f, off, SEEK_SET) != 0) {
+        fprintf(stderr, "[subcpu] ERROR: seek 0x%lx failed on '%s' (size=0x%lx)\n",
+                off, src_path, fsz);
+        fclose(f);
+        exit(1);
+    }
+    size_t n = fread(g_sub.rom, 1, SUB_ROM_SIZE, f);
+    fclose(f);
+    if (n < SUB_ROM_SIZE) {
+        fprintf(stderr, "[subcpu] ERROR: short read (%zu/%u bytes) at +0x%lx of '%s'\n",
+                n, SUB_ROM_SIZE, off, src_path);
+        exit(1);
+    }
+    if ((rom_path && *rom_path) || g_sub.log_on) {
+        fprintf(stderr, "[subcpu] loaded %zu bytes from '%s'+0x%lx (%s)\n",
+                n, src_path, off,
+                (off == 0x800000L) ? "full FW image" : "raw ROM");
     }
 
     /* Optional 2 KiB EEPROM image (1024 x big-endian u16) */
     const char *eep = getenv("FRN_EEPROM");
     if (eep && *eep) {
-        FILE *f = fopen(eep, "rb");
-        if (f) {
+        FILE *ef = fopen(eep, "rb");
+        if (ef) {
             uint8_t buf[2048];
-            size_t n = fread(buf, 1, sizeof(buf), f);
-            fclose(f);
-            for (size_t i = 0; i + 1 < n; i += 2) {
+            size_t en = fread(buf, 1, sizeof(buf), ef);
+            fclose(ef);
+            for (size_t i = 0; i + 1 < en; i += 2) {
                 g_sub.eeprom[i / 2] = (uint16_t)((buf[i] << 8) | buf[i + 1]);
             }
-            fprintf(stderr, "[subcpu] loaded %zu bytes EEPROM from '%s'\n", n, eep);
+            fprintf(stderr, "[subcpu] loaded %zu bytes EEPROM from '%s'\n", en, eep);
         }
     }
 
