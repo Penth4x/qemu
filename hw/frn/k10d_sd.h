@@ -8,4 +8,13 @@ int k10d_sd_read_ready(void);
 int k10d_sd_write_ready(void);
 int k10d_sd_data_read32(uint32_t *v);
 int k10d_sd_data_write32(uint32_t v);
+
+/* SDHC command/DMA ordering (see k10d_sd.c) and the host-side debug registers, used by target/frn/op_helper.c
+ * and hw/frn/k10d.c */
+int  k10d_sd_read_cmd_fresh(void);
+void k10d_sd_clear_read_fresh(void);
+int  k10d_sd_write_cmd_fresh(void);
+void k10d_sd_clear_write_fresh(void);
+extern uint32_t k10d_sd_dbg_regs[4];
+
 #endif

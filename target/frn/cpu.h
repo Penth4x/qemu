@@ -141,4 +141,10 @@ static inline void frn_unpack_ps(CPUFRNState *env, uint32_t ps)
     env->ilm    = (ps >> 16) & 0x1f;
 }
 
+
+/* defined in target/frn/op_helper.c, used by hw/frn/k10d.c */
+int64_t frn_clock_ns(void);                         /* the machine's emulated time base, ns */
+void frn_dma_d60_flush_read(CPUFRNState *e);        /* run a held SD->RAM DMA after its CMD17/18 */
+void frn_dma_d60_flush_write(CPUFRNState *e);       /* run a held RAM->SD DMA after its CMD24/25 */
+
 #endif

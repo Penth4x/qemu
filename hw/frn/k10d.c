@@ -30,7 +30,6 @@ uint8_t *k10d_host_lowram, *k10d_host_rom, *k10d_host_sdram, *k10d_host_wram;
  * k10d_host_rom_hi is the plain-RAM upper 8 MiB (0x10800000). */
 uint8_t *k10d_host_rom_hi;
 MemoryRegion *k10d_flash_mr;
-int64_t frn_clock_ns(void);                 /* target/frn/op_helper.c: instruction time base */
 
 #define K10D_FLASH_SIZE 0x00800000u
 #define K10D_IMG_SIZE   0x00840000u         /* FWDC162B.BIN as loaded with -bios */
@@ -285,7 +284,8 @@ static uint64_t frn_key_read(void *opaque, hwaddr off, unsigned size)
     static int kp_n = 0;
     if (!kp_init) { kp_init = 1; const char *s = getenv("FRN_KEYPULSE");
         while (s && *s && kp_n < 8) { char *e; uint32_t a = (uint32_t)strtoul(s,&e,16);
-            if (e==s || *e!=':') break; uint32_t m=(uint32_t)strtoul(e+1,&e,16); if(*e==':')e++;
+            if (e==s || *e!=':') break;
+            uint32_t m=(uint32_t)strtoul(e+1,&e,16); if(*e==':')e++;
             long af=strtol(e,&e,0); if(*e==':')e++; long du=strtol(e,&e,0);
             kp_a[kp_n]=a; kp_m[kp_n]=m; kp_after[kp_n]=af; kp_dur[kp_n]=du; kp_cnt[kp_n]=0; kp_n++;
             s=(*e==',')?e+1:e; } }
@@ -442,7 +442,7 @@ static void frn_p67_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
           if (dg) frn_p67_371a_dg = (cmd == 0x371a); }
         uint32_t sd_arg = (uint32_t)frn_p67[0x08] << 24 | frn_p67[0x09] << 16 | frn_p67[0x0a] << 8 | frn_p67[0x0b];
         uint32_t sd_bs = ((uint32_t)frn_p67[0x04] << 8 | frn_p67[0x05]) & 0xfff;
-        { extern uint32_t k10d_sd_dbg_regs[4];
+        {
           k10d_sd_dbg_regs[0] = (uint32_t)frn_p67[0] << 24 | frn_p67[1] << 16 | frn_p67[2] << 8 | frn_p67[3];
           k10d_sd_dbg_regs[1] = (uint32_t)frn_p67[0x0c] << 8 | frn_p67[0x0d];
           k10d_sd_dbg_regs[2] = (uint32_t)frn_p67[0x06] << 8 | frn_p67[0x07]; }
@@ -484,8 +484,8 @@ static void frn_p67_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         { int ri = cmd >> 8;
           if (current_cpu) {
               CPUFRNState *de = &FRN_CPU(current_cpu)->env;
-              if (ri == 17 || ri == 18) { extern void frn_dma_d60_flush_read(CPUFRNState *);  frn_dma_d60_flush_read(de); }
-              if (ri == 24 || ri == 25) { extern void frn_dma_d60_flush_write(CPUFRNState *); frn_dma_d60_flush_write(de); }
+              if (ri == 17 || ri == 18) frn_dma_d60_flush_read(de);
+              if (ri == 24 || ri == 25) frn_dma_d60_flush_write(de);
           } }
     }
     frn_p67[0x24] = 0x01; frn_p67[0x25] = frn_sd_present_bits();

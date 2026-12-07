@@ -47,7 +47,6 @@ int  k10d_companion_enabled(void);                           /* hw/frn/k10d_comp
 
 static QemuConsole *con;
 static uint8_t frame_a[FRAME], frame_b[FRAME], alpha_b[(W / 2) * H];
-static uint8_t byte3 = 0xff;
 
 static uint32_t rd32(hwaddr a)
 {
@@ -106,8 +105,8 @@ static bool k10d_display_update(void *opaque)
     return true;
 }
 
-/* FRN_FRAMES=<dir>: every screen the firmware shows, captured in GUEST time (op_helper calls this every
- * 2^20 instructions, so the frames and their instruction counts are the same on every run, independent
+/* FRN_FRAMES=<dir>: every screen the firmware shows, captured in GUEST time (op_helper calls this every 2^20
+ * units of emulated time -- instructions, or the call clock under FRN_CLOCK=calls -- so the frames and their times are the same on every run, independent
  * of host speed and of the host display refresh). A frame is saved when the composed screen differs
  * from the last saved one AND is unchanged since the previous check -- a screen still being drawn is
  * skipped. Writes <dir>/frame_NNNN.ppm and a line "NNNN <icount> <hash> a=<layer A> b=<layer B> alpha=<B's

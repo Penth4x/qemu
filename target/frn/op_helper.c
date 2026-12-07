@@ -74,6 +74,10 @@ static inline uint32_t frn_icr(CPUFRNState *e, uint32_t a)
 void frn_etr_hw(int w, uint32_t a, uint32_t v);      /* FRN_ETRACE hardware store (below) */
 void frn_etr_frame(int n, uint32_t h);               /* FRN_ETRACE FRAME record (below) */
 int k10d_frames_tick(long ic, uint64_t *hash_out);   /* hw/frn/k10d_display.c (FRN_FRAMES) */
+int  k10d_sd_read_cmd_fresh(void);                   /* hw/frn/k10d_sd.c: SDHC command/DMA ordering */
+void k10d_sd_clear_read_fresh(void);
+int  k10d_sd_write_cmd_fresh(void);
+void k10d_sd_clear_write_fresh(void);
 static CPUFRNState *k10d_img_env;
 static uint32_t k10d_img_ram16(uint32_t a) { return cpu_lduw_be_data(k10d_img_env, a); }
 static uint32_t k10d_img_ram32(uint32_t a) { return cpu_ldl_be_data(k10d_img_env, a); }
@@ -894,6 +898,50 @@ static void frn_spi_init(void)
  * memory access within the window: "  R/W sz@0x.. =0x..". This is the full path +
  * RAM/MMIO access log to pinpoint exactly where boot diverges. */
 static long     frn_ic = 0;              /* global instruction counter */
+/* FRN_CLOCK=calls: emulated TIME counted in function calls instead of instructions.
+ * Time is otherwise the instruction count, so a build that needs more instructions for the same work (the
+ * recompiled firmware: ~9% more) gets ~9% more timer ticks, heartbeats and engine completions per unit of
+ * work -- periodic tasks and interrupts land between different calls than in stock. With the calls clock:
+ *   - each call made while a task (not the idle task) runs advances time by K (FRN_CLOCK_K, default 53 =
+ *     stock's busy instructions per busy call), except calls to FRN_CLOCK_SKIP targets (one hex address per
+ *     line: thunks only one build has -- __trap_* stubs, fcc runtime helpers);
+ *   - every instruction of the idle task (current-task variable FRN_INPUT_TASKVAR == 0) advances time by 1
+ *     (idle is pure waiting, and the idle loop is the same code in both builds);
+ *   - any other instruction advances time by 1/E (FRN_CLOCK_E, default 64), so a call-free polling loop
+ *     still sees time move.
+ * Every time consumer (reload timers, autotimers, watch counter, image/capture engines, companion CPU or
+ * its stub, FRN_INPUT triggers) runs on this clock. Unset (default): time = instructions, unchanged. */
+static int      frn_clk_mode = -1;       /* 0 instructions (default), 1 calls */
+static long     frn_clk = 0, frn_clk_owed = 0, frn_clk_ecnt = 0, frn_clk_k = 53, frn_clk_e = 64;
+static uint32_t *frn_clk_skip, frn_clk_taskvar = 0x6a003758u;
+static int      frn_clk_nskip;
+static int frn_clk_cmp(const void *a, const void *b) { uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b; return x < y ? -1 : x > y; }
+static void frn_clk_init(void)
+{
+    const char *m = getenv("FRN_CLOCK");
+    frn_clk_mode = (m && !strcmp(m, "calls")) ? 1 : 0;
+    if (frn_clk_mode != 1) return;
+    const char *s;
+    if ((s = getenv("FRN_CLOCK_K"))) frn_clk_k = strtol(s, NULL, 0);
+    if ((s = getenv("FRN_CLOCK_E"))) frn_clk_e = strtol(s, NULL, 0);
+    if (frn_clk_e < 1) frn_clk_e = 1;
+    if ((s = getenv("FRN_INPUT_TASKVAR"))) frn_clk_taskvar = strtoul(s, NULL, 0);
+    if ((s = getenv("FRN_CLOCK_SKIP")) && *s) {
+        FILE *f = fopen(s, "r"); char line[64]; int cap = 0;
+        if (!f) { perror("FRN_CLOCK_SKIP"); exit(2); }
+        while (fgets(line, sizeof line, f)) {
+            char *end; unsigned long a = strtoul(line, &end, 16);
+            if (end == line) continue;
+            if (frn_clk_nskip == cap) { cap = cap ? cap * 2 : 256; frn_clk_skip = g_renew(uint32_t, frn_clk_skip, cap); }
+            frn_clk_skip[frn_clk_nskip++] = (uint32_t)a;
+        }
+        fclose(f);
+        qsort(frn_clk_skip, frn_clk_nskip, sizeof(uint32_t), frn_clk_cmp);
+    }
+    fprintf(stderr, "[clock] calls: K=%ld per call, 1 per idle instruction, 1 per %ld other instructions, %d skipped targets\n",
+            frn_clk_k, frn_clk_e, frn_clk_nskip);
+}
+static inline long frn_now(void) { return frn_clk_mode == 1 ? frn_clk : frn_ic; }
 /* FRN_INPUT quiet=N: N instructions since a function was called for the FIRST time (any context).
  * A booted / settled firmware only re-runs code it has run before; one bit per halfword of the
  * firmware window records every call target seen. */
@@ -904,7 +952,7 @@ static long     frn_last_new_fn;
 static inline void frn_new_fn(uint32_t a) {
     if (a < FRN_NEW_LO || a >= FRN_NEW_HI) return;
     uint32_t k = (a - FRN_NEW_LO) >> 1; uint8_t b = 1u << (k & 7);
-    if (!(frn_new_seen[k >> 3] & b)) { frn_new_seen[k >> 3] |= b; frn_last_new_fn = frn_ic; } }
+    if (!(frn_new_seen[k >> 3] & b)) { frn_new_seen[k >> 3] |= b; frn_last_new_fn = frn_now(); } }
 static int      frn_ft_on = -1, frn_ft_active = 0;
 static long     frn_ft_from = 0, frn_ft_to = 0, frn_ft_win = 200000, frn_ft_pcstart = 0, frn_ft_started = 0;
 static int      frn_ft_fullregs = 0;     /* FRN_FT_FULLREGS=1: log all 16 regs per line */
@@ -1280,7 +1328,7 @@ int64_t frn_clock_ns(void)
 }
 static void frn_tmr_poll(CPUFRNState *e, int ch)
 {
-    if (!frn_tmr_run[ch] || frn_ic < frn_tmr_deadline[ch]) return;
+    if (!frn_tmr_run[ch] || frn_now() < frn_tmr_deadline[ch]) return;
     frn_tmr_uf[ch] = 1;
     uint32_t ctrl = cpu_lduw_be_data(e, FRN_TMR_BASE + ch * 0x10);
     if (ctrl & 0x10) {             /* reload mode: next period */
@@ -1310,7 +1358,7 @@ static void frn_tmr_ctrl_written(CPUFRNState *e, int ch, uint32_t v)
         if (!(v & 0x2)) { frn_tmr_run[ch] = 0; return; }
         if (!(v & 0x1) || (v & 0x1000)) return;
         uint32_t rl = cpu_ldl_be_data(e, FRN_TMR_BASE + ch * 0x10 + 8);
-        frn_tmr_deadline[ch] = frn_ic + ((long)rl + 1) * ((v & 0x800) ? 16 : 1) * frn_tmr_ipt;
+        frn_tmr_deadline[ch] = frn_now() + ((long)rl + 1) * ((v & 0x800) ? 16 : 1) * frn_tmr_ipt;
         frn_tmr_run[ch] = 1;
         cpu_stw_be_data(e, FRN_TMR_BASE + ch * 0x10, v & ~0x1u);   /* TRG is write-only */
         return;
@@ -1318,7 +1366,7 @@ static void frn_tmr_ctrl_written(CPUFRNState *e, int ch, uint32_t v)
     if (!(v & 0x1)) { frn_tmr_run[ch] = 0; return; }
     if (!frn_tmr_run[ch] && !(v & 0x1000)) {
         uint32_t rl = cpu_ldl_be_data(e, FRN_TMR_BASE + ch * 0x10 + 8);
-        frn_tmr_deadline[ch] = frn_ic + ((long)rl + 1) * ((v & 0x800) ? 16 : 1) * frn_tmr_ipt;
+        frn_tmr_deadline[ch] = frn_now() + ((long)rl + 1) * ((v & 0x800) ? 16 : 1) * frn_tmr_ipt;
         frn_tmr_run[ch] = 1;
     }
 }
@@ -1368,7 +1416,7 @@ static inline uint32_t rd8_raw(CPUFRNState *e, uint32_t a)
      * the firmware sees a TV cable plugged in -- FRN_GPIO107=a0 is a camera without one.
      * FRN_GPIO107=0 = old behaviour. */
     if (a == 0x50000107u) { static int g = -2;
-        if (g == -2) { const char *e = getenv("FRN_GPIO107"); g = e ? (int)strtol(e, NULL, 16) : 0x80; }
+        if (g == -2) { const char *gv = getenv("FRN_GPIO107"); g = gv ? (int)strtol(gv, NULL, 16) : 0x80; }
         if (g) return cpu_ldub_data(e, a) | (uint32_t)g; }
     if (a == 0x50000106u) { frn_spi_init();
         if (k10d_companion_env) {
@@ -1428,7 +1476,8 @@ static inline uint32_t rd8_raw(CPUFRNState *e, uint32_t a)
                         inj_len[inj_k] = 0;
                         while (*q && *q != ';' && inj_len[inj_k] < 80) { while (*q == ' ' || *q == ',') q++;
                             char hb[3] = {0}; int k = 0; while (k < 2 && isxdigit((unsigned char)*q)) hb[k++] = *q++;
-                            if (!k) break; inj[inj_k][inj_len[inj_k]++] = (uint8_t)strtoul(hb, NULL, 16); }
+                            if (!k) break;
+                            inj[inj_k][inj_len[inj_k]++] = (uint8_t)strtoul(hb, NULL, 16); }
                         inj_k++; if (*q == ';') q++;
                     }
                 }
@@ -1683,8 +1732,6 @@ static void frn_dma_d60_xfer(CPUFRNState *e, uint32_t src, uint32_t dst, uint32_
  * CMD24/25. No-op unless a pending DMA of the matching direction is held. */
 static void frn_dma_run_pending(CPUFRNState *e)
 {
-    extern void k10d_sd_clear_read_fresh(void);
-    extern void k10d_sd_clear_write_fresh(void);
     int dir = frn_dma_pending;
     frn_dma_pending = 0;
     if (dir == 1) k10d_sd_clear_read_fresh(); else if (dir == 2) k10d_sd_clear_write_fresh();
@@ -1695,8 +1742,6 @@ void frn_dma_d60_flush_write(CPUFRNState *e) { if (frn_dma_pending == 2) frn_dma
 
 static void frn_dma_d60_start(CPUFRNState *e)
 {
-    extern int k10d_sd_read_cmd_fresh(void);  extern void k10d_sd_clear_read_fresh(void);
-    extern int k10d_sd_write_cmd_fresh(void); extern void k10d_sd_clear_write_fresh(void);
     uint32_t src = cpu_ldl_be_data(e, 0xd68), dst = cpu_ldl_be_data(e, 0xd6c), n = cpu_ldl_be_data(e, 0xd78);
     int sfix = (src >> 12) == 0x67000, dfix = (dst >> 12) == 0x67000;
     /* A still-pending deferred DMA when a new one is armed is flushed first, against the
@@ -1949,8 +1994,16 @@ static inline void go(CPUFRNState *e, uint32_t target, int delayed) {
     if (delayed) { e->delay_armed = 1; e->delay_pc = target; }
     else { e->pc = target; }
 }
+static inline void frn_clk_call(CPUFRNState *e, uint32_t target)
+{
+    if (frn_clk_mode != 1) return;
+    if (cpu_lduw_be_data(e, frn_clk_taskvar) == 0) return;               /* idle: time runs on instructions */
+    if (frn_clk_nskip && bsearch(&target, frn_clk_skip, frn_clk_nskip, sizeof(uint32_t), frn_clk_cmp)) return;
+    frn_clk_owed += frn_clk_k;
+}
 static inline void do_call(CPUFRNState *e, uint32_t target, uint32_t ret, int delayed) {
     frn_badpc_check(e, target, "call");
+    frn_clk_call(e, target);
     e->rp = ret; fa_call(target, ret); etr_pend(1, target, ret); go(e, target, delayed);
     frn_new_fn(target);
 }
@@ -2307,7 +2360,8 @@ static void frn_poke_tick(CPUFRNState *e)
     if (!init) { init = 1;
         const char *s = getenv("FRN_POKE");
         while (s && *s && n < 32) { char *e2; uint32_t a=(uint32_t)strtoul(s,&e2,16);
-            if (e2==s||*e2!=':') break; uint32_t v=(uint32_t)strtoul(e2+1,&e2,16);
+            if (e2==s||*e2!=':') break;
+            uint32_t v=(uint32_t)strtoul(e2+1,&e2,16);
             pa[n]=a; pv[n]=v; n++; s=(*e2==',')?e2+1:e2; }
         const char *d=getenv("FRN_POKE_AT"); if(d) delay=strtol(d,NULL,0);
         const char *p=getenv("FRN_POKE_PERIOD"); if(p) period=strtol(p,NULL,0);
@@ -2426,10 +2480,10 @@ static void frn_input_init(void)
 static inline void frn_input_step(CPUFRNState *env, uint32_t pc)
 {
     if (likely(frn_in_n == 0)) return;
-    if (unlikely(frn_in_n < 0)) { frn_input_init(); frn_in_since = frn_in_start = frn_ic; if (!frn_in_n) return; }
+    if (unlikely(frn_in_n < 0)) { frn_input_init(); frn_in_since = frn_in_start = frn_now(); if (!frn_in_n) return; }
     if (frn_in_i >= frn_in_n) return;
     FrnInStep *x = &frn_in[frn_in_i];
-    if (unlikely(frn_ic - frn_in_start > x->limit)) {
+    if (unlikely(frn_now() - frn_in_start > x->limit)) {
         fprintf(stderr, "[input] FAIL step %d %s:%s not reached within %ld instructions ic=%ld\n",
                 frn_in_i, x->trig, x->act, x->limit, frn_ic);
         etr_flush(); fflush(NULL); exit(3);
@@ -2437,19 +2491,19 @@ static inline void frn_input_step(CPUFRNState *env, uint32_t pc)
     if (x->pc_trig == 1) {
         if (pc != x->pc || ++frn_in_hits < x->n) return;
     } else if (x->pc_trig == 2) {
-        if (frn_ic - frn_in_since < x->n) return;
+        if (frn_now() - frn_in_since < x->n) return;
     } else if (x->pc_trig == 3) {
         long q = frn_last_new_fn > frn_in_since ? frn_last_new_fn : frn_in_since;
-        if (frn_ic - q < x->n) return;
+        if (frn_now() - q < x->n) return;
     } else {
         if ((frn_ic & 0xfff) != 0) return;
         uint32_t v = cpu_lduw_be_data(env, frn_in_tv);
         if (frn_in_ign_n && frn_in_is_ignored(v)) return;
-        if (v != frn_in_tvlast) { frn_in_tvlast = v; frn_in_since = frn_ic; return; }
-        if (frn_ic - frn_in_since < x->n) return;
+        if (v != frn_in_tvlast) { frn_in_tvlast = v; frn_in_since = frn_now(); return; }
+        if (frn_now() - frn_in_since < x->n) return;
     }
     fprintf(stderr, "[input] step %d %s:%s ic=%ld\n", frn_in_i, x->trig, x->act, frn_ic);
-    frn_in_i++; frn_in_hits = 0; frn_in_since = frn_in_start = frn_ic;
+    frn_in_i++; frn_in_hits = 0; frn_in_since = frn_in_start = frn_now();
     if (!strncmp(x->act, "key=", 4)) {
         if (!k10d_key_inject(x->act + 4, true) || !k10d_key_inject(x->act + 4, false)) {
             fprintf(stderr, "[input] unknown key '%s'\n", x->act + 4); exit(2);
@@ -2465,6 +2519,16 @@ static inline void frn_input_step(CPUFRNState *env, uint32_t pc)
 }
 
 static void frn_exec_insn(CPUFRNState *env);
+/* one tick of device time: image-processor and capture engine countdowns, the timed companion-CPU messages */
+static void frn_dev_tick(CPUFRNState *env)
+{
+    k10d_img_tick();                                  /* image-processor operation timing */
+    if (k10d_cap_enabled()) {
+        k10d_img_env = env; k10d_cap_set_mem(k10d_img_ld8, k10d_img_st8);
+        k10d_cap_tick();
+    }
+    k10d_cpucom_tick();                               /* timed companion-CPU messages */
+}
 
 static void frn_interp_one(CPUFRNState *env)
 {
@@ -2572,10 +2636,19 @@ static void frn_interp_one(CPUFRNState *env)
         frn_trace_setup();
     }
     if (!env->delay_armed) {       /* instruction boundary (not a delay slot) */
-        frn_timer_tick(env);
-        frn_watch_tick(env);
-        frn_fire_tick(env);
-        frn_autotimer_tick(env);
+        if (frn_clk_mode == 1) {   /* FRN_CLOCK=calls: run every time consumer once per tick owed */
+            long n_ = frn_clk_owed; frn_clk_owed = 0;
+            for (long t_ = 0; t_ < n_; t_++) {
+                frn_clk++;
+                frn_timer_tick(env); frn_watch_tick(env); frn_fire_tick(env); frn_autotimer_tick(env);
+                frn_dev_tick(env);
+            }
+        } else {
+            frn_timer_tick(env);
+            frn_watch_tick(env);
+            frn_fire_tick(env);
+            frn_autotimer_tick(env);
+        }
         frn_deliver(env);          /* may set env->pc to an ISR handler */
         frn_wake_inject(env);      /* diagnostic: post a chosen eventflag from idle */
         frn_poke_tick(env);        /* diagnostic: one-shot/periodic memory writes from idle */
@@ -2669,12 +2742,7 @@ static void frn_interp_one(CPUFRNState *env)
       } }
     fa_step(pc, r);
     ft_step(env, pc);
-    k10d_img_tick();                                  /* image-processor operation timing */
-    if (k10d_cap_enabled()) {
-        k10d_img_env = env; k10d_cap_set_mem(k10d_img_ld8, k10d_img_st8);
-        k10d_cap_tick();
-    }
-    k10d_cpucom_tick();                               /* timed companion-CPU messages */
+    if (frn_clk_mode != 1) frn_dev_tick(env);         /* image/capture engines, companion messages */
     frn_input_step(env, pc);                          /* FRN_INPUT: state-triggered keys */
     { /* FRN_DUMP_REG: once at ic 120M, dump the companion response registry (0x80048318, 255 ptrs)
        * so candidate vs stock can be diffed for a DROPPED handler registration. */
@@ -2696,10 +2764,21 @@ static void frn_interp_one(CPUFRNState *env)
     frn_hist_tick(pc);
     /* Full execution + memory trace (windowed). */
     frn_ft_init();
-    frn_ic++;   /* always: also the reload-timer time base (frn_tmr_*); was counted only under FRN_FT */
-    if (unlikely((frn_ic & 0xfffff) == 0)) {                 /* FRN_FRAMES: screens in guest time */
-        uint64_t fh; int fn = k10d_frames_tick(frn_ic, &fh);
-        if (fn >= 0) frn_etr_frame(fn, (uint32_t)fh);
+    if (unlikely(frn_clk_mode < 0)) frn_clk_init();
+    frn_ic++;   /* always: also the reload-timer time base (frn_tmr_*) unless FRN_CLOCK=calls */
+    if (frn_clk_mode == 1) {                          /* idle runs on instructions; elsewhere 1 per E */
+        if (cpu_lduw_be_data(env, frn_clk_taskvar) == 0) frn_clk_owed++;
+        else if (++frn_clk_ecnt >= frn_clk_e) { frn_clk_ecnt = 0; frn_clk_owed++; }
+    }
+    { /* FRN_FRAMES: screens sampled every 2^20 units of EMULATED time (frn_now: the instruction count by
+       * default -- every 2^20th instruction exactly as before -- or the call clock under FRN_CLOCK=calls), so
+       * a build that runs more instructions for the same work is not sampled more often mid-draw */
+        static long frn_frames_next = 1L << 20;
+        if (unlikely(frn_now() >= frn_frames_next)) {
+            frn_frames_next += 1L << 20;
+            uint64_t fh; int fn = k10d_frames_tick(frn_now(), &fh);
+            if (fn >= 0) frn_etr_frame(fn, (uint32_t)fh);
+        }
     }
     if (frn_ft_on) {
         if (frn_ft_pcstart && !frn_ft_started && pc == frn_ft_pcstart) {
@@ -3008,7 +3087,6 @@ static void frn_interp_one(CPUFRNState *env)
  * address hooks, which a CPU without the main-board model (board_main = 0) bypasses. */
 static void frn_exec_insn(CPUFRNState *env)
 {
-    uint32_t *r = env->regs;
     uint32_t pc = env->pc;
     uint32_t w = frn_host(pc, 2) ? frn_ld16(env, pc) : IFETCH(rd16(env, pc));   /* fetch: RAM fast path */
     uint32_t pending = env->delay_armed ? env->delay_pc : 0xffffffffu;
@@ -3032,7 +3110,8 @@ static void frn_exec_insn(CPUFRNState *env)
     if (op == 0x97) {
         static int ic=0; static uint32_t lo=0,hi=0;
         if (!ic){ic=1; const char*l=getenv("FRN_ICALL_LO");const char*h=getenv("FRN_ICALL_HI");
-            if(l)lo=(uint32_t)strtoul(l,NULL,16); if(h)hi=(uint32_t)strtoul(h,NULL,16);}
+            if(l)lo=(uint32_t)strtoul(l,NULL,16);
+            if(h)hi=(uint32_t)strtoul(h,NULL,16);}
         if (lo && pc>=lo && pc<hi){
             uint32_t tgt=env->regs[ri];
             int bad = !(tgt>=0x10000000u && tgt<0x10600000u);
@@ -3047,7 +3126,8 @@ static void frn_exec_insn(CPUFRNState *env)
     {
         static int di = 0; static uint32_t dlo = 0, dhi = 0;
         if (!di) { di = 1; const char *l = getenv("FRN_DISAS_LO"); const char *h = getenv("FRN_DISAS_HI");
-            if (l) dlo = (uint32_t)strtoul(l, NULL, 16); if (h) dhi = (uint32_t)strtoul(h, NULL, 16); }
+            if (l) dlo = (uint32_t)strtoul(l, NULL, 16);
+            if (h) dhi = (uint32_t)strtoul(h, NULL, 16); }
         static int dw=-1; static uint32_t dwval;
         if(dw<0){ const char*s=getenv("FRN_DISAS_WHEN"); dwval=s?strtoul(s,NULL,16):0; dw=dwval?1:0; }
         int dw_ok = !dwval; if(dwval){ for(int _i=0;_i<16;_i++) if(env->regs[_i]==dwval){dw_ok=1;break;} }
@@ -3082,12 +3162,15 @@ static void frn_exec_insn(CPUFRNState *env)
         static uint32_t gx_lo[16], gx_hi[16]; static int gx_n = 0;
         static uint64_t gcount = 0; static uint8_t *gblk = NULL;
         if (!gi) { gi = 1; const char *l = getenv("FRN_GUARD_LO"); const char *h = getenv("FRN_GUARD_HI");
-            if (l) glo = (uint32_t)strtoul(l, NULL, 16); if (h) ghi = (uint32_t)strtoul(h, NULL, 16);
+            if (l) glo = (uint32_t)strtoul(l, NULL, 16);
+            if (h) ghi = (uint32_t)strtoul(h, NULL, 16);
             gabort = getenv("FRN_GUARD_ABORT") ? 1 : 0;
             const char *x = getenv("FRN_GUARD_EXCLUDE");
             while (x && *x && gx_n < 16) { char *e; gx_lo[gx_n] = strtoul(x, &e, 16);
-                if (*e != ':') break; gx_hi[gx_n] = strtoul(e + 1, &e, 16); gx_n++;
-                if (*e != ',') break; x = e + 1; }
+                if (*e != ':') break;
+                gx_hi[gx_n] = strtoul(e + 1, &e, 16); gx_n++;
+                if (*e != ',') break;
+                x = e + 1; }
             if (glo && ghi > glo) gblk = calloc(((ghi - glo) >> 8) + 1, 1); }
         int in = glo && pc >= glo && pc < ghi, pin = glo && gprev >= glo && gprev < ghi;
         for (int k = 0; k < gx_n; k++) { if (pc >= gx_lo[k] && pc < gx_hi[k]) in = 0;
@@ -3291,7 +3374,8 @@ static void frn_exec_insn(CPUFRNState *env)
             if (!_if_init) { _if_init = 1; const char *s = getenv("FRN_INT40_SVC");
                 if (s && (!strcmp(s,"all")||!strcmp(s,"ALL"))) _ifall = 1;
                 while (s && *s && !_ifall && _ifn < 16) { char *e2; unsigned long v = strtoul(s,&e2,16);
-                    if (e2==s) break; _if[_ifn++] = (uint32_t)v; s = (*e2==',')?e2+1:e2; } }
+                    if (e2==s) break;
+                    _if[_ifn++] = (uint32_t)v; s = (*e2==',')?e2+1:e2; } }
             int hit = _ifall;
             for (int k = 0; k < _ifn && !hit; k++) if (_if[k] == svc) hit = 1;
             if (hit) fprintf(frn_tr_out ? frn_tr_out : stderr,
