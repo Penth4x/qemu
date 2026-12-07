@@ -53,6 +53,7 @@
  */
 #include "qemu/osdep.h"
 #include "k10d_cpucom.h"
+#include "k10d_subcpu.h"
 #include "hw/frn/frn_env.h"   /* last: caches every getenv */
 
 #define MAXMSG 80
@@ -152,6 +153,10 @@ static volatile unsigned key_w, key_r;
 void k10d_cpucom_post_key_record(const uint8_t *payload9);
 void k10d_cpucom_post_key_record(const uint8_t *payload9)
 {
+    if (k10d_subcpu_enabled()) {
+        k10d_subcpu_post_key_record(payload9);
+        return;
+    }
     unsigned w = key_w;
     if (w - key_r >= KEY_RING) return;
     memcpy(key_ring[w % KEY_RING], payload9, 9);
