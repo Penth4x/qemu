@@ -19,6 +19,7 @@
 #include "k10d_subcpu.h"
 #include "k10d_flash.h"
 #include "k10d_imgproc.h"
+#include "k10d_capture.h"
 #include "system/runstate.h"
 #include "hw/frn/frn_env.h"   /* last: caches every getenv */
 
@@ -1288,6 +1289,7 @@ static inline uint32_t rd8_raw(CPUFRNState *e, uint32_t a)
     frn_ui_check(e, a, 1);
     frn_rd_hist(a);
     frn_rd_watch(e, a);
+    { uint32_t cv; if (((a >> 20) == 0x400u || (a >> 20) == 0x401u) && k10d_cap_read8(a, &cv)) return cv & 0xffu; }
     /* Black-box DSP GPIO handshake at 0x50000106: the firmware sets bit 0x40 ("byte
      * ready" req to DSP) and polls bit 0x01 ("DSP ready" ack). Model the DSP acking:
      * bit 0x01 mirrors bit 0x40 (ack follows req), so the per-byte handshake proceeds. */
@@ -1445,6 +1447,10 @@ static inline void wr8_raw(CPUFRNState *e, uint32_t a, uint32_t v)
         if (lg && n++ < 400) fprintf(stderr, "[ch2] tx 0x%02x (reg %x) pc~0x%08x\n", v & 0xff, a & 0xff, e->pc); }
 
     if ((a - 0x40020000u) < 0x2000u || (a - 0x400f0000u) < 0x2000u) k10d_img_write8(a, v);   /* converter LUT bytes */
+    if (((a >> 20) == 0x400u || (a >> 20) == 0x401u) && k10d_cap_enabled()) {
+        k10d_img_env = e; k10d_cap_set_mem(k10d_img_ld8, k10d_img_st8);
+        k10d_cap_write8(a, v & 0xffu, e->pc, frn_tr_out ? frn_tr_out : stderr);
+    }
     if ((a >> 24) == 0x10 && k10d_flash_write(e, a, v, 1)) { frn_wr_watch(e, a, v); return; }
     frn_ft_mem('W', a, v, 1);
     frn_wr_hist(a);
@@ -1511,6 +1517,7 @@ static inline uint32_t rd16_raw(CPUFRNState *e, uint32_t a)
     frn_rd_hist(a); frn_rd_watch(e, a);
     { uint32_t fv; if (frn_force_lookup(a, &fv)) return fv & 0xffff; }
     { uint32_t iv; if (k10d_img_read16(a, &iv)) return iv & 0xffff; }   /* image-processor model */
+    { uint32_t cv; if (((a >> 20) == 0x400u || (a >> 20) == 0x401u) && k10d_cap_read16(a, &cv)) return cv & 0xffff; }
     /* CPUCOM (main<->DSP) SCI status reg at 0x5e: bit2 (0x0004) = TX-complete. The
      * send loop (cpucom_sci_send_byte 0x1043c186) busy-waits while((st & 4)==0);
      * 0x5e is RAM so bit2 never sets -> spin. Report TX-complete so the send
@@ -1553,6 +1560,7 @@ static inline uint32_t rd32_raw(CPUFRNState *e, uint32_t a)
     frn_ui_check(e, a, 4);
     frn_rd_hist(a); frn_rd_watch(e, a);
     { uint32_t iv; if (k10d_img_read32(a, &iv)) return iv; }   /* image-processor model */
+    { uint32_t cv; if (((a >> 20) == 0x400u || (a >> 20) == 0x401u) && k10d_cap_read32(a, &cv)) return cv; }
     { uint32_t fv; if (frn_force_lookup(a, &fv)) {
         if (frn_ft_active) fprintf(frn_ft_fp, "  R4 @0x%08x =0x%08x\n", a, fv);
         return fv; } }
@@ -1651,6 +1659,9 @@ static inline void wr16_raw(CPUFRNState *e, uint32_t a, uint32_t v)
     if ((a & 0xffff0000u) == 0x40060000u || (a - 0x40020000u) < 0x2000u || (a - 0x400f0000u) < 0x2000u) {   /* image-processor model */
         k10d_img_env = e; k10d_img_set_store(k10d_img_st8); k10d_img_set_load(k10d_img_ld8);
         k10d_img_write16(a, v & 0xffff, frn_tr_out ? frn_tr_out : stderr, k10d_img_ram16, k10d_img_ram32);
+    } else if (((a >> 20) == 0x400u || (a >> 20) == 0x401u) && k10d_cap_enabled()) {
+        k10d_img_env = e; k10d_cap_set_mem(k10d_img_ld8, k10d_img_st8);
+        k10d_cap_write16(a, v & 0xffff, e->pc, frn_tr_out ? frn_tr_out : stderr);
     }
     { int ch = frn_tmr_ch(a); if (ch >= 0) frn_tmr_ctrl_written(e, ch, v & 0xffff); }
     /* CPUCOM SPI black-box: status write with config bit 0x200 = a new transaction
@@ -1687,6 +1698,9 @@ static inline void wr32_raw(CPUFRNState *e, uint32_t a, uint32_t v)
         k10d_img_env = e; k10d_img_set_store(k10d_img_st8); k10d_img_set_load(k10d_img_ld8);
         k10d_img_write16(a, v >> 16, frn_tr_out ? frn_tr_out : stderr, k10d_img_ram16, k10d_img_ram32);
         k10d_img_write16(a + 2, v & 0xffff, frn_tr_out ? frn_tr_out : stderr, k10d_img_ram16, k10d_img_ram32);
+    } else if (((a >> 20) == 0x400u || (a >> 20) == 0x401u) && k10d_cap_enabled()) {
+        k10d_img_env = e; k10d_cap_set_mem(k10d_img_ld8, k10d_img_st8);
+        k10d_cap_write32(a, v, e->pc, frn_tr_out ? frn_tr_out : stderr);
     }
     if (a >= 0x40100000 && a < 0x40101000) {
         frn_lcd_writes++;
@@ -2057,6 +2071,17 @@ static void frn_deliver(CPUFRNState *e)
     /* Resolution converters (k10d_imgproc.c): vectors 39 / 40, levels ICR23 / ICR24. */
     for (int u = 0; u < 2; u++)
         if (k10d_rc_irq(u)) { lev[n] = frn_icr(e, 0x457 + u) & 0x1F; vec[n] = 39 + u; kind[n] = 6; n++; }
+    /* Milbeaut M-4 capture/develop/codec blocks (k10d_capture.c): opt-in (FRN_SUBCPU=1 / FRN_CAP_MODEL=1). */
+    if (k10d_cap_enabled()) {
+        if (k10d_cap_irq34()) { lev[n] = frn_icr(e, 0x452) & 0x1F; vec[n] = 34; kind[n] = 8; n++; }
+        if (k10d_cap_irq36()) { lev[n] = frn_icr(e, 0x454) & 0x1F; vec[n] = 36; kind[n] = 8; n++; }
+        if (k10d_cap_irq37()) { lev[n] = frn_icr(e, 0x455) & 0x1F; vec[n] = 37; kind[n] = 8; n++; }
+        if (k10d_cap_irq38()) { lev[n] = frn_icr(e, 0x456) & 0x1F; vec[n] = 38; kind[n] = 8; n++; }
+        if (k10d_cap_irq41()) { lev[n] = frn_icr(e, 0x459) & 0x1F; vec[n] = 41; kind[n] = 8; n++; }
+        if (k10d_cap_irq42()) { lev[n] = frn_icr(e, 0x45a) & 0x1F; vec[n] = 42; kind[n] = 8; n++; }
+        if (k10d_cap_irq44()) { lev[n] = frn_icr(e, 0x45c) & 0x1F; vec[n] = 44; kind[n] = 8; n++; }
+        if (k10d_cap_irq47()) { lev[n] = frn_icr(e, 0x45f) & 0x1F; vec[n] = 47; kind[n] = 8; n++; }
+    }
     if (n == 0) return;
     /* insertion sort ascending by level (highest priority = lowest number first) */
     for (int i = 1; i < n; i++) {
@@ -2486,6 +2511,10 @@ static void frn_interp_one(CPUFRNState *env)
     fa_step(pc, r);
     ft_step(env, pc);
     k10d_img_tick();                                  /* image-processor operation timing */
+    if (k10d_cap_enabled()) {
+        k10d_img_env = env; k10d_cap_set_mem(k10d_img_ld8, k10d_img_st8);
+        k10d_cap_tick();
+    }
     if (k10d_subcpu_enabled()) k10d_subcpu_tick();    /* 0xC0000 companion FR core */
     else k10d_cpucom_tick();                          /* timed companion-CPU messages */
     frn_input_step(env, pc);                          /* FRN_INPUT: state-triggered keys */

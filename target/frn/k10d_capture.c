@@ -1,0 +1,1095 @@
+/*
+ * K10D Milbeaut M-4 Capture, Deinterlace, B2Y Develop, RAW (PEF/DNG) and JPEG Codec Model.
+ *
+ * Models the K10D Milbeaut M-4 imaging pipeline blocks (opt-in via FRN_SUBCPU=1 or
+ * FRN_CAP_MODEL=1; default single-CPU mode stays byte-for-byte identical):
+ *   - 0x40000000..0x4000ffff (vec 36, ICR20 @ 0x454): CCD/AFE 4-ch 2-field readout & OB
+ *   - 0x400d0000..0x400dffff (vec 42, ICR26 @ 0x45a): 2-field CCD deinterlace -> 12-bit RAW
+ *   - 0x40100000 / 0x40128000 (vec 34, ICR18 @ 0x452): B2Y Bayer->YCbCr 4:2:2 develop
+ *   - 0x400a0000..0x400affff (vec 37, ICR21 @ 0x455): Image filter/scale engine
+ *   - 0x40030000..0x4003ffff (vec 38, ICR22 @ 0x456): JPEG codec (encode / AnalyzeMarker / decode)
+ *   - 0x400e0000..0x400effff (vec 44, ICR28 @ 0x45c): RAW PEF/DNG codec
+ *
+ * Synthetic sensor input: crisp 10MP (3936x2624) 12-bit RGGB SMPTE color bars + greyscale
+ * ramp + border frame, or a user-supplied raw frame via FRN_SRAW=<file> (16-bit LE or
+ * 12-bit big-endian packed).
+ *
+ * SPDX-License-Identifier: LGPL-2.0-or-later
+ */
+#include "qemu/osdep.h"
+#include <math.h>
+#include <setjmp.h>
+#ifdef CONFIG_VNC_JPEG
+#include <jpeglib.h>
+#endif
+#include "k10d_capture.h"
+#include "k10d_subcpu.h"
+#include "hw/frn/frn_env.h"
+
+/* Direct SDRAM backing pointer from hw/frn/k10d.c (256 MiB at 0x80000000) */
+extern uint8_t *k10d_host_sdram;
+#define CAP_SDRAM_SIZE 0x10000000u
+
+static int cap_on = -1;
+static int cap_log = 0;
+static uint8_t (*cap_ld8)(uint32_t);
+static void (*cap_st8)(uint32_t, uint8_t);
+
+/* Optional external sensor-raw frame (FRN_SRAW) */
+static uint8_t *sraw_buf = NULL;
+static size_t sraw_len = 0;
+static int sraw_loaded = 0;
+
+/* Sparse 64 KiB register banks for Milbeaut M-4 capture/develop/codec blocks */
+#define CAP_BANK_SIZE 0x10000u
+static uint8_t bank_4000[CAP_BANK_SIZE], wr_4000[CAP_BANK_SIZE];
+static uint8_t bank_4003[CAP_BANK_SIZE], wr_4003[CAP_BANK_SIZE];
+static uint8_t bank_4009[CAP_BANK_SIZE], wr_4009[CAP_BANK_SIZE];
+static uint8_t bank_400a[CAP_BANK_SIZE], wr_400a[CAP_BANK_SIZE];
+static uint8_t bank_400d[CAP_BANK_SIZE], wr_400d[CAP_BANK_SIZE];
+static uint8_t bank_400e[CAP_BANK_SIZE], wr_400e[CAP_BANK_SIZE];
+static uint8_t bank_4010[CAP_BANK_SIZE], wr_4010[CAP_BANK_SIZE];
+static uint8_t bank_4012[CAP_BANK_SIZE], wr_4012[CAP_BANK_SIZE];
+
+/* Active countdowns (in main-CPU instructions) */
+static int ccd_cd[4] = { -1, -1, -1, -1 }; /* 0x4000c200/c300/c400/c500 (vec 36) */
+static int ob_cd[2]  = { -1, -1 };         /* 0x40004006 / 0x40008006 (vec 36) */
+static int deint_cd  = -1;                 /* 0x400d0000 CCD deinterlace (vec 42) */
+static int b2y_cd    = -1;                 /* 0x4010/0x40128 B2Y develop (vec 34) */
+static int flt_cd    = -1;                 /* 0x400a0000 filter/scale (vec 37) */
+static int raw_cd    = -1;                 /* 0x400e0000 RAW codec (vec 44) */
+static int jpg_cd    = -1;                 /* 0x40030000 JPEG codec (vec 38) */
+static int cap_seen_ccd = 0;
+static uint32_t deint_pass0_dst = 0;
+
+/* Precomputed 12-bit -> 8-bit sRGB gamma LUT */
+static uint8_t srgb_lut[4096];
+static int srgb_lut_init = 0;
+
+static void cap_init_srgb_lut(void)
+{
+    if (srgb_lut_init) return;
+    srgb_lut_init = 1;
+    for (int i = 0; i < 4096; i++) {
+        double x = (double)i / 4095.0;
+        double y = (x <= 0.0031308) ? (12.92 * x) : (1.055 * pow(x, 1.0 / 2.2) - 0.055);
+        int v = (int)lrint(y * 255.0);
+        srgb_lut[i] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
+    }
+}
+
+static uint8_t *cap_sdram_ptr(uint32_t addr, uint32_t len)
+{
+    if (!k10d_host_sdram) return NULL;
+    uint32_t off = addr & 0x0fffffffu;
+    if (off >= CAP_SDRAM_SIZE || len > CAP_SDRAM_SIZE - off) return NULL;
+    return k10d_host_sdram + off;
+}
+
+static uint8_t *cap_bank(uint32_t a, uint32_t *off, uint8_t **wr_out)
+{
+    uint32_t hi = a & 0xffff0000u;
+    *off = a & 0xffffu;
+    switch (hi) {
+    case 0x40000000u: if (wr_out) *wr_out = wr_4000; return bank_4000;
+    case 0x40030000u: if (wr_out) *wr_out = wr_4003; return bank_4003;
+    case 0x40090000u: if (wr_out) *wr_out = wr_4009; return bank_4009;
+    case 0x400a0000u: if (wr_out) *wr_out = wr_400a; return bank_400a;
+    case 0x400d0000u: if (wr_out) *wr_out = wr_400d; return bank_400d;
+    case 0x400e0000u: if (wr_out) *wr_out = wr_400e; return bank_400e;
+    case 0x40100000u: if (wr_out) *wr_out = wr_4010; return bank_4010;
+    case 0x40120000u: if (wr_out) *wr_out = wr_4012; return bank_4012;
+    default: return NULL;
+    }
+}
+
+static int cap_is_status_reg(uint32_t a)
+{
+    return (a == 0x4000c212u || a == 0x4000c312u || a == 0x4000c412u || a == 0x4000c512u ||
+            a == 0x40004006u || a == 0x40008006u || a == 0x40000006u ||
+            a == 0x4003000fu || a == 0x40030402u || a == 0x40030ff6u ||
+            a == 0x40030007u || a == 0x40030008u || a == 0x40030009u || a == 0x4003000au ||
+            a == 0x4003000bu || a == 0x4003000cu || a == 0x4003000du ||
+            a == 0x40090002u || a == 0x40090004u || a == 0x40090006u ||
+            a == 0x40090034u || a == 0x40090036u ||
+            a == 0x400a0032u || a == 0x400d0006u || a == 0x400e0016u ||
+            a == 0x40128004u);
+}
+
+static inline uint16_t b_rd16(const uint8_t *b, uint32_t o)
+{
+    return (uint16_t)(((uint16_t)b[o] << 8) | b[o + 1]);
+}
+static inline uint32_t b_rd32(const uint8_t *b, uint32_t o)
+{
+    return ((uint32_t)b[o] << 24) | ((uint32_t)b[o + 1] << 16) |
+           ((uint32_t)b[o + 2] << 8) | b[o + 3];
+}
+static inline void b_wr16(uint8_t *b, uint32_t o, uint16_t v)
+{
+    b[o] = (uint8_t)(v >> 8);
+    b[o + 1] = (uint8_t)(v & 0xffu);
+}
+static inline int sxt(uint32_t v, int bits)
+{
+    uint32_t sign = 1u << (bits - 1);
+    uint32_t mask = (1u << bits) - 1u;
+    v &= mask;
+    return (v & sign) ? (int)(v | ~mask) : (int)v;
+}
+
+static void cap_load_sraw_once(void)
+{
+    if (sraw_loaded) return;
+    sraw_loaded = 1;
+    const char *p = getenv("FRN_SRAW");
+    if (!p || !*p) return;
+    FILE *f = fopen(p, "rb");
+    if (!f) {
+        fprintf(stderr, "[cap] FRN_SRAW open failed: %s\n", p);
+        return;
+    }
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz > 0 && sz <= 64 * 1024 * 1024) {
+        sraw_buf = g_malloc((size_t)sz);
+        if (fread(sraw_buf, 1, (size_t)sz, f) == (size_t)sz) {
+            sraw_len = (size_t)sz;
+            fprintf(stderr, "[cap] loaded FRN_SRAW %s (%zu bytes)\n", p, sraw_len);
+        } else {
+            g_free(sraw_buf);
+            sraw_buf = NULL;
+        }
+    }
+    fclose(f);
+}
+
+/* ---- Synthetic 12-bit RGGB Bayer test chart (SMPTE bars + ramp + frame) ---- */
+static uint16_t cap_synth_bayer(uint32_t x, uint32_t y, uint32_t w, uint32_t h)
+{
+    /* Active 3872x2592 crop sits around x=[32..3904), y=[16..2608) */
+    static const uint16_t bars[7][3] = {
+        /* Linear 12-bit RGB (pre-compensated for K10D daylight WB R=1.64, G=1.0, B=1.125) */
+        { 1800, 2950, 2620 }, /* White */
+        { 1800, 2950,  160 }, /* Yellow */
+        {  140, 2950, 2620 }, /* Cyan */
+        {  140, 2950,  160 }, /* Green */
+        { 1800,  160, 2620 }, /* Magenta */
+        { 1800,  160,  160 }, /* Red */
+        {  140,  160, 2620 }, /* Blue */
+    };
+    uint32_t r, g, b;
+    /* Crisp white border around active frame */
+    if (x < 64 || x >= w - 64 || y < 48 || y >= h - 48) {
+        r = 1400; g = 2300; b = 2040;
+    } else if (y < (h * 3u) / 4u) {
+        uint32_t bar = ((x - 64) * 7u) / (w - 128);
+        if (bar > 6) bar = 6;
+        r = bars[bar][0];
+        g = bars[bar][1];
+        b = bars[bar][2];
+        /* Subtle center cross-hair in neutral white for visual framing verification */
+        int dx = (int)x - (int)(w / 2);
+        int dy = (int)y - (int)(h / 2);
+        if ((dx >= -4 && dx <= 4 && dy >= -140 && dy <= 140) ||
+            (dy >= -4 && dy <= 4 && dx >= -140 && dx <= 140)) {
+            r = 1800; g = 2950; b = 2620;
+        }
+    } else {
+        /* Bottom 25%: smooth horizontal greyscale ramp */
+        uint32_t t = ((x - 64) * 2800u) / (w - 128);
+        r = (t * 156u) >> 8;
+        g = t;
+        b = (t * 227u) >> 8;
+    }
+    /* RGGB CFA: even y -> R, G; odd y -> G, B */
+    uint32_t v;
+    if ((y & 1u) == 0) {
+        v = (x & 1u) == 0 ? r : g;
+    } else {
+        v = (x & 1u) == 0 ? g : b;
+    }
+    return (uint16_t)(v > 4095u ? 4095u : v);
+}
+
+/* ---- 0x400d0000: 2-field CCD deinterlace -> 12-bit big-endian packed RAW ---- */
+static void cap_deint_exec(void)
+{
+    cap_load_sraw_once();
+    uint32_t w = b_rd16(bank_400d, 0x0020u);       /* 0x0f60 = 3936 */
+    uint32_t h_half = b_rd16(bank_400d, 0x0010u);  /* 0x0520 = 1312 */
+    uint32_t dst0 = b_rd32(bank_400d, 0x0024u);
+    uint32_t dst1 = b_rd32(bank_400d, 0x0028u);
+    if (!w || !h_half || w > 8192 || h_half > 4096) return;
+    uint32_t stride = (w * 3u) / 2u;               /* 5904 bytes/line */
+    uint32_t step = (dst1 > dst0) ? (dst1 - dst0) : (stride * 2u);
+    uint32_t h_full = h_half * 2u;
+    uint32_t parity = 0;
+    if (deint_pass0_dst && dst0 == deint_pass0_dst + stride) {
+        parity = 1;
+    } else {
+        deint_pass0_dst = dst0;
+    }
+    int use_u16_sraw = (sraw_buf && sraw_len == (size_t)w * h_full * 2u);
+    int use_p12_sraw = (sraw_buf && sraw_len == (size_t)stride * h_full);
+
+    for (uint32_t r = 0; r < h_half; r++) {
+        uint32_t y = r * 2u + parity;
+        uint8_t *row = cap_sdram_ptr(dst0 + r * step, stride);
+        if (!row) break;
+        if (use_p12_sraw) {
+            memcpy(row, sraw_buf + (size_t)y * stride, stride);
+        } else if (use_u16_sraw) {
+            const uint8_t *src = sraw_buf + (size_t)y * w * 2u;
+            for (uint32_t x = 0; x + 1 < w; x += 2) {
+                uint16_t p0 = (uint16_t)(src[x * 2] | (src[x * 2 + 1] << 8));
+                uint16_t p1 = (uint16_t)(src[x * 2 + 2] | (src[x * 2 + 3] << 8));
+                if (p0 > 4095u) p0 >>= 2;
+                if (p1 > 4095u) p1 >>= 2;
+                uint32_t o = (x >> 1) * 3u;
+                row[o]     = (uint8_t)(p0 >> 4);
+                row[o + 1] = (uint8_t)(((p0 & 0xfu) << 4) | (p1 >> 8));
+                row[o + 2] = (uint8_t)(p1 & 0xffu);
+            }
+        } else {
+            for (uint32_t x = 0; x + 1 < w; x += 2) {
+                uint16_t p0 = cap_synth_bayer(x, y, w, h_full);
+                uint16_t p1 = cap_synth_bayer(x + 1, y, w, h_full);
+                uint32_t o = (x >> 1) * 3u;
+                row[o]     = (uint8_t)(p0 >> 4);
+                row[o + 1] = (uint8_t)(((p0 & 0xfu) << 4) | (p1 >> 8));
+                row[o + 2] = (uint8_t)(p1 & 0xffu);
+            }
+        }
+    }
+    if (cap_log) {
+        fprintf(stderr, "[cap] 0x400d deint pass %u -> 0x%08x (%ux%u, stride=%u, step=%u)\n",
+                parity, dst0, w, h_half, stride, step);
+    }
+}
+
+/* ---- 0x40100000 / 0x40128000: B2Y Bayer -> Planar YCbCr 4:2:2 Develop ---- */
+static void cap_b2y_exec(void)
+{
+    cap_init_srgb_lut();
+    uint32_t in_addr  = b_rd32(bank_4012, 0x8104u);
+    uint32_t in_str   = b_rd16(bank_4012, 0x810au); /* 0x1710 = 5904 bytes */
+    uint32_t y_start  = b_rd16(bank_4012, 0x810eu); /* 0x0010 = 16 */
+    uint32_t y_end    = b_rd16(bank_4012, 0x8110u); /* 0x0a30 = 2608 */
+    uint32_t out_w    = b_rd16(bank_4012, 0x8210u); /* 0x0f20 = 3872 */
+    uint32_t out_y    = b_rd32(bank_4012, 0x8204u);
+    uint32_t out_cb   = b_rd32(bank_4012, 0x8208u);
+    uint32_t out_cr   = b_rd32(bank_4012, 0x820cu);
+    if (!in_str || !out_w || y_end <= y_start || out_w > 8192) return;
+    uint32_t out_h = y_end - y_start;
+    if (out_h > 8192) return;
+    uint32_t in_w = (in_str * 2u) / 3u;             /* 3936 pixels */
+    uint32_t x_start = (in_w > out_w) ? (((in_w - out_w) / 2u) & ~1u) : 0u;
+    uint32_t c_str = out_w >> 1;
+
+    /* White balance gains (0x100 = 1.0): R, B, Gr, Gb */
+    int wb_r  = b_rd16(bank_4010, 0x0140u) ?: 0x100;
+    int wb_b  = b_rd16(bank_4010, 0x0142u) ?: 0x100;
+    int wb_gr = b_rd16(bank_4010, 0x0144u) ?: 0x100;
+    int wb_gb = b_rd16(bank_4010, 0x0146u) ?: 0x100;
+    int gain[4] = { wb_r, wb_gr, wb_gb, wb_b };
+
+    /* 3x3 Color Correction Matrix (0x40100402..0x40100412, 12-bit signed / 256) */
+    int cc[9], cc_nz = 0;
+    for (int k = 0; k < 9; k++) {
+        cc[k] = sxt(b_rd16(bank_4010, 0x0402u + (uint32_t)k * 2u), 12);
+        if (cc[k]) cc_nz = 1;
+    }
+    if (!cc_nz) {
+        static const int id[9] = { 256, 0, 0, 0, 256, 0, 0, 0, 256 };
+        memcpy(cc, id, sizeof(cc));
+    }
+
+    /* 3x3 RGB->YCbCr Matrix (0x40100500..0x40100510, 9-bit signed / 256) */
+    int yc[9], yc_nz = 0;
+    for (int k = 0; k < 9; k++) {
+        yc[k] = sxt(b_rd16(bank_4010, 0x0500u + (uint32_t)k * 2u), 9);
+        if (yc[k]) yc_nz = 1;
+    }
+    if (!yc_nz) {
+        static const int bt601[9] = { 77, 150, 29, -43, -85, 128, 128, -107, -21 };
+        memcpy(yc, bt601, sizeof(yc));
+    }
+
+    /* Unpack (out_w + 2) x (out_h + 2) 12-bit Bayer window with WB applied */
+    uint32_t bw = out_w + 2u;
+    uint32_t bh = out_h + 2u;
+    uint16_t *bayer = g_malloc((size_t)bw * bh * sizeof(uint16_t));
+    for (uint32_t ry = 0; ry < bh; ry++) {
+        uint32_t sy = (y_start + ry > 0) ? (y_start + ry - 1u) : 0u;
+        const uint8_t *srow = cap_sdram_ptr(in_addr + sy * in_str, in_str);
+        uint16_t *drow = bayer + (size_t)ry * bw;
+        if (!srow) {
+            memset(drow, 0, bw * sizeof(uint16_t));
+            continue;
+        }
+        uint32_t sx0 = (x_start > 0) ? (x_start - 1u) : 0u;
+        /* Unpack aligned pairs covering [sx0 .. sx0 + bw) */
+        for (uint32_t rx = 0; rx < bw; rx++) {
+            uint32_t sx = sx0 + rx;
+            if (sx >= in_w) sx = in_w - 1u;
+            uint32_t o = (sx >> 1) * 3u;
+            uint16_t v = (sx & 1u) == 0
+                ? (uint16_t)(((uint16_t)srow[o] << 4) | (srow[o + 1] >> 4))
+                : (uint16_t)(((uint16_t)(srow[o + 1] & 0x0fu) << 8) | srow[o + 2]);
+            int site = (int)(((sy & 1u) << 1) | (sx & 1u));
+            int gv = (v * gain[site]) >> 8;
+            drow[rx] = (uint16_t)(gv > 4095 ? 4095 : gv);
+        }
+    }
+
+    uint8_t *dstY  = cap_sdram_ptr(out_y,  out_w * out_h);
+    uint8_t *dstCb = cap_sdram_ptr(out_cb, c_str * out_h);
+    uint8_t *dstCr = cap_sdram_ptr(out_cr, c_str * out_h);
+    if (dstY && dstCb && dstCr) {
+        uint32_t x0_par = x_start & 1u;
+        uint32_t y0_par = y_start & 1u;
+        for (uint32_t y = 0; y < out_h; y++) {
+            const uint16_t *r0 = bayer + (size_t)y * bw;
+            const uint16_t *r1 = r0 + bw;
+            const uint16_t *r2 = r1 + bw;
+            uint8_t *py  = dstY  + (size_t)y * out_w;
+            uint8_t *pcb = dstCb + (size_t)y * c_str;
+            uint8_t *pcr = dstCr + (size_t)y * c_str;
+            int ypar = (int)((y + y0_par) & 1u);
+            int cb_acc = 0, cr_acc = 0;
+
+            for (uint32_t x = 0; x < out_w; x++) {
+                int xpar = (int)((x + x0_par) & 1u);
+                int R, G, B;
+                uint32_t c = x + 1u;
+                if (ypar == 0) {
+                    if (xpar == 0) {
+                        /* R site */
+                        R = r1[c];
+                        G = (r0[c] + r2[c] + r1[c - 1] + r1[c + 1] + 2) >> 2;
+                        B = (r0[c - 1] + r0[c + 1] + r2[c - 1] + r2[c + 1] + 2) >> 2;
+                    } else {
+                        /* Gr site */
+                        R = (r1[c - 1] + r1[c + 1] + 1) >> 1;
+                        G = r1[c];
+                        B = (r0[c] + r2[c] + 1) >> 1;
+                    }
+                } else {
+                    if (xpar == 0) {
+                        /* Gb site */
+                        R = (r0[c] + r2[c] + 1) >> 1;
+                        G = r1[c];
+                        B = (r1[c - 1] + r1[c + 1] + 1) >> 1;
+                    } else {
+                        /* B site */
+                        R = (r0[c - 1] + r0[c + 1] + r2[c - 1] + r2[c + 1] + 2) >> 2;
+                        G = (r0[c] + r2[c] + r1[c - 1] + r1[c + 1] + 2) >> 2;
+                        B = r1[c];
+                    }
+                }
+                /* 3x3 Color Correction */
+                int rr = (cc[0] * R + cc[1] * G + cc[2] * B) >> 8;
+                int gg = (cc[3] * R + cc[4] * G + cc[5] * B) >> 8;
+                int bb = (cc[6] * R + cc[7] * G + cc[8] * B) >> 8;
+                rr = rr < 0 ? 0 : rr > 4095 ? 4095 : rr;
+                gg = gg < 0 ? 0 : gg > 4095 ? 4095 : gg;
+                bb = bb < 0 ? 0 : bb > 4095 ? 4095 : bb;
+                /* sRGB gamma 12 -> 8 bit */
+                int sr = srgb_lut[rr];
+                int sg = srgb_lut[gg];
+                int sb = srgb_lut[bb];
+                /* RGB -> YCbCr */
+                int Y  = ((yc[0] * sr + yc[1] * sg + yc[2] * sb + 128) >> 8);
+                int Cb = ((yc[3] * sr + yc[4] * sg + yc[5] * sb + 128) >> 8) + 128;
+                int Cr = ((yc[6] * sr + yc[7] * sg + yc[8] * sb + 128) >> 8) + 128;
+                py[x] = (uint8_t)(Y < 0 ? 0 : Y > 255 ? 255 : Y);
+                Cb = Cb < 0 ? 0 : Cb > 255 ? 255 : Cb;
+                Cr = Cr < 0 ? 0 : Cr > 255 ? 255 : Cr;
+                if ((x & 1u) == 0) {
+                    cb_acc = Cb;
+                    cr_acc = Cr;
+                } else {
+                    pcb[x >> 1] = (uint8_t)((cb_acc + Cb + 1) >> 1);
+                    pcr[x >> 1] = (uint8_t)((cr_acc + Cr + 1) >> 1);
+                }
+            }
+        }
+    }
+    g_free(bayer);
+    if (cap_log) {
+        fprintf(stderr, "[cap] B2Y developed %ux%u (crop +%u,+%u) WB=%x/%x/%x/%x -> Y=0x%08x\n",
+                out_w, out_h, x_start, y_start, wb_r, wb_gr, wb_gb, wb_b, out_y);
+    }
+}
+
+/* ---- 0x40090000: Pentax K10D RAW PEF Lossless Huffman-DPCM Codec (vec 41) ---- */
+static void cap_raw_exec(void)
+{
+    uint32_t w    = b_rd16(bank_4009, 0x0008u) & 0x1fe0u;
+    uint32_t h    = b_rd16(bank_4009, 0x000au) & 0x0ffeu;
+    uint32_t msa  = b_rd32(bank_4009, 0x000cu) & 0x3ffffff0u;
+    uint32_t mda  = b_rd32(bank_4009, 0x0010u) & 0x3ffffff0u;
+    uint32_t clmt = b_rd32(bank_4009, 0x0030u) & 0x03ffffc0u;
+    uint16_t init = b_rd16(bank_4009, 0x0014u) & 0x03ffu;
+    uint16_t ctrl = b_rd16(bank_4009, 0x0002u);
+    if (!w || !h || w > 8192 || h > 8192) return;
+    if (ctrl & 0x0001u) {
+        /* Decode mode (bit 0 = 1): complete cleanly */
+        if (cap_log) fprintf(stderr, "[cap] RAW decode %ux%u (stub)\n", w, h);
+        return;
+    }
+    uint32_t stride = (w * 3u) / 2u;
+    const uint8_t *in = cap_sdram_ptr(msa, stride * h);
+    if (!clmt || clmt > 32u * 1024u * 1024u) clmt = 16u * 1024u * 1024u;
+    uint8_t *out = cap_sdram_ptr(mda, clmt);
+    if (!in || !out) return;
+
+    /* 13-category Huffman table at 0x40090016 + c*2: bits[15:4]=code (MSB aligned in 12b), bits[3:0]=len */
+    uint32_t hcode[13], hlen[13];
+    for (int c = 0; c < 13; c++) {
+        uint16_t e = b_rd16(bank_4009, 0x0016u + (uint32_t)c * 2u);
+        hlen[c] = e & 0x0fu;
+        hcode[c] = (hlen[c] > 0 && hlen[c] <= 12) ? ((uint32_t)(e >> 4) >> (12u - hlen[c])) : 0u;
+    }
+
+    uint16_t vp[2][2] = { { init, init }, { init, init } };
+    uint16_t hp[2] = { init, init };
+    uint64_t acc = 0;
+    int nb = 0;
+    uint32_t o = 0;
+
+    for (uint32_t y = 0; y < h; y++) {
+        const uint8_t *row = in + (size_t)y * stride;
+        for (uint32_t x = 0; x < w && o < clmt; x++) {
+            uint32_t bo = (x >> 1) * 3u;
+            int v = (x & 1u) == 0
+                ? (int)(((uint16_t)row[bo] << 4) | (row[bo + 1] >> 4))
+                : (int)(((uint16_t)(row[bo + 1] & 0x0fu) << 8) | row[bo + 2]);
+            int pred = (x < 2) ? (int)vp[y & 1u][x] : (int)hp[x & 1u];
+            int d = v - pred;
+            int c = d ? (32 - __builtin_clz((unsigned)(d < 0 ? -d : d))) : 0;
+            if (c > 12) c = 12;
+            if (x < 2) vp[y & 1u][x] = (uint16_t)v;
+            hp[x & 1u] = (uint16_t)v;
+            uint32_t len = hlen[c];
+            acc = (acc << len) | hcode[c];
+            if (c > 0) {
+                uint32_t diff_bits = (uint32_t)(d < 0 ? (d - 1) : d) & ((1u << c) - 1u);
+                acc = (acc << c) | diff_bits;
+            }
+            nb += (int)len + c;
+            while (nb >= 8 && o < clmt) {
+                nb -= 8;
+                out[o++] = (uint8_t)(acc >> nb);
+            }
+        }
+    }
+    if (nb > 0 && o < clmt) {
+        out[o++] = (uint8_t)(acc << (8 - nb));
+    }
+    /* Pad to 16-byte alignment with zeros (hardware DMA granularity) */
+    uint32_t o_aligned = (o + 15u) & ~15u;
+    if (o_aligned <= clmt) {
+        memset(out + o, 0, o_aligned - o);
+    }
+    bank_4009[0x0034u] = (uint8_t)(o >> 24);
+    bank_4009[0x0035u] = (uint8_t)(o >> 16);
+    bank_4009[0x0036u] = (uint8_t)(o >> 8);
+    bank_4009[0x0037u] = (uint8_t)(o & 0xffu);
+    wr_4009[0x0034u] = wr_4009[0x0035u] = wr_4009[0x0036u] = wr_4009[0x0037u] = 1;
+    if (cap_log) {
+        fprintf(stderr, "[cap] RAW PEF encode %ux%u 0x%08x -> 0x%08x %u bytes (lim %u)\n",
+                w, h, msa, mda, o, clmt);
+    }
+}
+
+/* ---- 0x40030000: JPEG Codec (Encode / AnalyzeMarker / Decode) ---- */
+#ifdef CONFIG_VNC_JPEG
+typedef struct {
+    struct jpeg_error_mgr pub;
+    sigjmp_buf jb;
+} CapJerr;
+
+static void cap_jpg_err(j_common_ptr c)
+{
+    siglongjmp(((CapJerr *)c->err)->jb, 1);
+}
+
+static void cap_jpg_encode(void)
+{
+    uint32_t dma_w = b_rd16(bank_4003, 0x0f04u);
+    uint32_t dma_h = b_rd16(bank_4003, 0x0f06u);
+    uint32_t ystr  = b_rd16(bank_4003, 0x0f02u);
+    uint32_t cstr  = b_rd16(bank_4003, 0x0f08u);
+    uint32_t ew    = b_rd16(bank_4003, 0x0009u);
+    uint32_t eh    = b_rd16(bank_4003, 0x0007u);
+    uint32_t lim   = (uint32_t)b_rd16(bank_4003, 0x0f24u) * 512u;
+    uint32_t ya    = b_rd32(bank_4003, 0x0f10u);
+    uint32_t cba   = b_rd32(bank_4003, 0x0f14u);
+    uint32_t cra   = b_rd32(bank_4003, 0x0f18u);
+    uint32_t sa    = b_rd32(bank_4003, 0x0f28u);
+    uint8_t  mode  = bank_4003[0x0000u];
+    int      sub   = mode & 7; /* 0=4:4:4, 1=4:2:2, 2=4:2:0 */
+
+    if (!dma_w || !dma_h || dma_w > 16384 || dma_h > 16384) return;
+    if (!ew || !eh || ew > dma_w || eh > dma_h) {
+        ew = dma_w;
+        eh = dma_h;
+    }
+    if (!ystr) ystr = dma_w;
+    if (!cstr) cstr = (sub == 0) ? dma_w : (dma_w >> 1);
+
+    const uint8_t *pY  = cap_sdram_ptr(ya,  dma_h * ystr);
+    uint32_t ch = (sub == 2) ? ((dma_h + 1u) >> 1) : dma_h;
+    const uint8_t *pCb = cap_sdram_ptr(cba, ch * cstr);
+    const uint8_t *pCr = cap_sdram_ptr(cra, ch * cstr);
+    if (!pY || !pCb || !pCr) return;
+
+    struct jpeg_compress_struct c;
+    CapJerr jerr;
+    unsigned char *out = NULL;
+    unsigned long n = 0;
+    c.err = jpeg_std_error(&jerr.pub);
+    jerr.pub.error_exit = cap_jpg_err;
+    jpeg_create_compress(&c);
+    if (sigsetjmp(jerr.jb, 0)) {
+        jpeg_destroy_compress(&c);
+        free(out);
+        return;
+    }
+    jpeg_mem_dest(&c, &out, &n);
+    c.image_width = ew;
+    c.image_height = eh;
+    c.input_components = 3;
+    c.in_color_space = JCS_YCbCr;
+    jpeg_set_defaults(&c);
+
+    /* Use firmware quant tables at 0x40030100 / 0x40030140 if non-zero */
+    unsigned int q0[64], q1[64];
+    int q_nz = 0;
+    for (int i = 0; i < 64; i++) {
+        q0[i] = bank_4003[0x0100u + i];
+        q1[i] = bank_4003[0x0140u + i];
+        if (q0[i] || q1[i]) q_nz = 1;
+        if (q0[i] == 0) q0[i] = 1;
+        if (q1[i] == 0) q1[i] = 1;
+    }
+    if (q_nz) {
+        jpeg_add_quant_table(&c, 0, q0, 100, TRUE);
+        jpeg_add_quant_table(&c, 1, q1, 100, TRUE);
+    } else {
+        jpeg_set_quality(&c, 92, TRUE);
+    }
+    c.comp_info[0].h_samp_factor = (sub == 0) ? 1 : 2;
+    c.comp_info[0].v_samp_factor = (sub == 2) ? 2 : 1;
+    c.comp_info[1].h_samp_factor = 1;
+    c.comp_info[1].v_samp_factor = 1;
+    c.comp_info[2].h_samp_factor = 1;
+    c.comp_info[2].v_samp_factor = 1;
+
+    jpeg_start_compress(&c, TRUE);
+    uint8_t *row = g_malloc((size_t)ew * 3u);
+    JSAMPROW rp = row;
+    while (c.next_scanline < eh) {
+        uint32_t sy = (uint32_t)(((uint64_t)c.next_scanline * dma_h) / eh);
+        if (sy >= dma_h) sy = dma_h - 1u;
+        uint32_t cy = (sub == 2) ? (sy >> 1) : sy;
+        if (cy >= ch) cy = ch - 1u;
+        const uint8_t *ry  = pY  + (size_t)sy * ystr;
+        const uint8_t *rcb = pCb + (size_t)cy * cstr;
+        const uint8_t *rcr = pCr + (size_t)cy * cstr;
+        for (uint32_t i = 0; i < ew; i++) {
+            uint32_t sx = (uint32_t)(((uint64_t)i * dma_w) / ew);
+            if (sx >= dma_w) sx = dma_w - 1u;
+            uint32_t cx = (sub == 0) ? sx : (sx >> 1);
+            if (cx >= cstr) cx = cstr - 1u;
+            row[3 * i]     = ry[sx];
+            row[3 * i + 1] = rcb[cx];
+            row[3 * i + 2] = rcr[cx];
+        }
+        jpeg_write_scanlines(&c, &rp, 1);
+    }
+    g_free(row);
+    jpeg_finish_compress(&c);
+    jpeg_destroy_compress(&c);
+
+    uint32_t wlen = (lim > 0 && n > lim) ? lim : (uint32_t)n;
+    uint8_t *dst = cap_sdram_ptr(sa, wlen);
+    if (dst && wlen > 0) {
+        memcpy(dst, out, wlen);
+    }
+    /* Report full encoded byte count in 24-bit big-endian 0x4003000b..0x4003000d */
+    uint32_t cnt = (n > 0xfffffful) ? 0xffffffu : (uint32_t)n;
+    bank_4003[0x000bu] = (uint8_t)(cnt >> 16);
+    bank_4003[0x000cu] = (uint8_t)(cnt >> 8);
+    bank_4003[0x000du] = (uint8_t)(cnt & 0xffu);
+    wr_4003[0x000bu] = wr_4003[0x000cu] = wr_4003[0x000du] = 1;
+    if (cap_log) {
+        fprintf(stderr, "[cap] JPEG encode %ux%u (from %ux%u) -> 0x%08x %lu bytes (wrote %u, lim %u)\n",
+                ew, eh, dma_w, dma_h, sa, n, wlen, lim);
+    }
+    free(out);
+}
+
+static void cap_jpg_analyze(void)
+{
+    uint32_t sa = b_rd32(bank_4003, 0x0f28u);
+    const uint8_t *p = cap_sdram_ptr(sa, 65536);
+    uint16_t w = 640, h = 480;
+    uint8_t f = 1;
+    if (p && p[0] == 0xff && p[1] == 0xd8) {
+        uint32_t off = 2;
+        for (int i = 0; i < 64 && off + 12 < 65536; i++) {
+            if (p[off] != 0xff) break;
+            uint8_t m = p[off + 1];
+            if (m == 0xd9 || m == 0xda) break;
+            uint16_t len = (uint16_t)((p[off + 2] << 8) | p[off + 3]);
+            if (len < 2) break;
+            if (m >= 0xc0 && m <= 0xc3 && off + 12 < 65536) {
+                h = (uint16_t)((p[off + 5] << 8) | p[off + 6]);
+                w = (uint16_t)((p[off + 7] << 8) | p[off + 8]);
+                uint8_t sf = p[off + 11];
+                f = (sf == 0x11) ? 0 : (sf == 0x21) ? 1 : (sf == 0x22) ? 2 : 3;
+                break;
+            }
+            off += 2u + len;
+        }
+    }
+    b_wr16(bank_4003, 0x0007u, h);
+    b_wr16(bank_4003, 0x0009u, w);
+    bank_4003[0x0000u] = (uint8_t)((bank_4003[0x0000u] & ~7u) | f);
+    wr_4003[0x0000u] = wr_4003[0x0007u] = wr_4003[0x0008u] = wr_4003[0x0009u] = wr_4003[0x000au] = 1;
+    if (cap_log) {
+        fprintf(stderr, "[cap] JPEG analyze 0x%08x -> %ux%u fmt=%u\n", sa, w, h, f);
+    }
+}
+
+static void cap_jpg_decode(void)
+{
+    uint32_t sa    = b_rd32(bank_4003, 0x0f28u);
+    uint32_t lim   = (uint32_t)b_rd16(bank_4003, 0x0f24u) * 512u;
+    uint32_t dma_w = b_rd16(bank_4003, 0x0f04u);
+    uint32_t dma_h = b_rd16(bank_4003, 0x0f06u);
+    uint32_t ystr  = b_rd16(bank_4003, 0x0f02u);
+    uint32_t cstr  = b_rd16(bank_4003, 0x0f08u);
+    uint32_t ya    = b_rd32(bank_4003, 0x0f10u);
+    uint32_t cba   = b_rd32(bank_4003, 0x0f14u);
+    uint32_t cra   = b_rd32(bank_4003, 0x0f18u);
+    int      sub   = bank_4003[0x0000u] & 7;
+    /* 0x40030012 == 2 selects 4:2:0 planar output regardless of input JPEG chroma sampling */
+    int      out420 = (bank_4003[0x0012u] == 2u) || (sub == 2) ||
+                      (cra > cba && (cra - cba) <= ((dma_h + 1u) >> 1) * cstr + 4096u);
+    if (!lim) lim = 8 * 1024 * 1024;
+    if (lim > 32 * 1024 * 1024) lim = 32 * 1024 * 1024;
+    if (!dma_w || !dma_h || dma_w > 16384 || dma_h > 16384) return;
+    if (!ystr) ystr = dma_w;
+    if (!cstr) cstr = (sub == 0 && !out420) ? dma_w : (dma_w >> 1);
+
+    const uint8_t *in = cap_sdram_ptr(sa, lim);
+    if (!in) return;
+    uint8_t *pY  = cap_sdram_ptr(ya,  dma_h * ystr);
+    uint32_t ch  = out420 ? ((dma_h + 1u) >> 1) : dma_h;
+    uint8_t *pCb = cap_sdram_ptr(cba, ch * cstr);
+    uint8_t *pCr = cap_sdram_ptr(cra, ch * cstr);
+    if (!pY || !pCb || !pCr) return;
+
+    struct jpeg_decompress_struct d;
+    CapJerr jerr;
+    d.err = jpeg_std_error(&jerr.pub);
+    jerr.pub.error_exit = cap_jpg_err;
+    jpeg_create_decompress(&d);
+    if (sigsetjmp(jerr.jb, 0)) {
+        jpeg_destroy_decompress(&d);
+        if (cap_log) fprintf(stderr, "[cap] JPEG decode failed at 0x%08x\n", sa);
+        return;
+    }
+    jpeg_mem_src(&d, in, lim);
+    jpeg_read_header(&d, TRUE);
+    d.out_color_space = JCS_YCbCr;
+    d.do_fancy_upsampling = FALSE;
+    jpeg_start_decompress(&d);
+
+    uint32_t ow = d.output_width, oh = d.output_height;
+    JSAMPARRAY row = d.mem->alloc_sarray((j_common_ptr)&d, JPOOL_IMAGE, ow * 3u, 1);
+    while (d.output_scanline < oh) {
+        uint32_t sy = d.output_scanline;
+        jpeg_read_scanlines(&d, row, 1);
+        uint32_t dy = (oh == dma_h) ? sy : (uint32_t)(((uint64_t)sy * dma_h) / oh);
+        if (dy >= dma_h) continue;
+        uint8_t *ry  = pY + (size_t)dy * ystr;
+        uint32_t cy  = out420 ? (dy >> 1) : dy;
+        int write_c  = (!out420) || ((dy & 1u) == 0);
+        uint8_t *rcb = pCb + (size_t)cy * cstr;
+        uint8_t *rcr = pCr + (size_t)cy * cstr;
+        for (uint32_t dx = 0; dx < dma_w; dx++) {
+            uint32_t sx = (ow == dma_w) ? dx : (uint32_t)(((uint64_t)dx * ow) / dma_w);
+            if (sx >= ow) sx = ow - 1u;
+            ry[dx] = row[0][3 * sx];
+            if (write_c && ((sub == 0 && !out420) || (dx & 1u) == 0)) {
+                uint32_t cx = (sub == 0 && !out420) ? dx : (dx >> 1);
+                if (cx < cstr) {
+                    rcb[cx] = row[0][3 * sx + 1];
+                    rcr[cx] = row[0][3 * sx + 2];
+                }
+            }
+        }
+    }
+    jpeg_finish_decompress(&d);
+    jpeg_destroy_decompress(&d);
+    if (cap_log) {
+        fprintf(stderr, "[cap] JPEG decode 0x%08x (%ux%u -> %ux%u sub=%d) -> Y=0x%08x\n",
+                sa, ow, oh, dma_w, dma_h, sub, ya);
+    }
+}
+#endif /* CONFIG_VNC_JPEG */
+
+int k10d_cap_enabled(void)
+{
+    if (cap_on < 0) {
+        const char *e = getenv("FRN_CAP_MODEL");
+        if (e && atoi(e) == 0) {
+            cap_on = 0;
+        } else {
+            cap_on = (k10d_subcpu_enabled() || (e && atoi(e) != 0)) ? 1 : 0;
+        }
+        cap_log = getenv("FRN_CAP_LOG") ? 1 : 0;
+    }
+    return cap_on;
+}
+
+void k10d_cap_set_mem(uint8_t (*ld8)(uint32_t), void (*st8)(uint32_t, uint8_t))
+{
+    cap_ld8 = ld8;
+    cap_st8 = st8;
+}
+
+int k10d_cap_read8(uint32_t a, uint32_t *v)
+{
+    if (!k10d_cap_enabled()) return 0;
+    uint32_t off;
+    uint8_t *wr = NULL;
+    uint8_t *b = cap_bank(a, &off, &wr);
+    if (!b) return 0;
+    if (!wr[off] && !cap_is_status_reg(a)) return 0;
+    *v = b[off];
+    return 1;
+}
+
+int k10d_cap_read16(uint32_t a, uint32_t *v)
+{
+    if (!k10d_cap_enabled()) return 0;
+    uint32_t off;
+    uint8_t *wr = NULL;
+    uint8_t *b = cap_bank(a, &off, &wr);
+    if (!b || off + 1 >= CAP_BANK_SIZE) return 0;
+    if (!wr[off] && !wr[off + 1] && !cap_is_status_reg(a)) return 0;
+    *v = b_rd16(b, off);
+    return 1;
+}
+
+int k10d_cap_read32(uint32_t a, uint32_t *v)
+{
+    if (!k10d_cap_enabled()) return 0;
+    uint32_t off;
+    uint8_t *wr = NULL;
+    uint8_t *b = cap_bank(a, &off, &wr);
+    if (!b || off + 3 >= CAP_BANK_SIZE) return 0;
+    if (!wr[off] && !wr[off + 1] && !wr[off + 2] && !wr[off + 3]) return 0;
+    *v = b_rd32(b, off);
+    return 1;
+}
+
+static void cap_log_wr(uint32_t a, uint32_t v, int sz, uint32_t pc, FILE *log)
+{
+    if (!cap_log) return;
+    /* Skip 0x40104000..0x40107fff B2Y gamma/LUT table upload spam */
+    if ((a & 0xffffc000u) == 0x40104000u) return;
+    static int nlog = 0;
+    if (nlog++ < 8000) {
+        fprintf(log ? log : stderr, "[cap] W%d 0x%08x <- 0x%0*x (pc=0x%08x)\n",
+                sz, a, sz * 2, v, pc);
+    }
+}
+
+int k10d_cap_write8(uint32_t a, uint32_t v, uint32_t pc, FILE *log)
+{
+    if (!k10d_cap_enabled()) return 0;
+    uint32_t off;
+    uint8_t *wr = NULL;
+    uint8_t *b = cap_bank(a, &off, &wr);
+    if (!b) {
+        uint32_t hi = a >> 16;
+        if (cap_log && cap_seen_ccd && hi != 0x4004u && hi != 0x4005u && hi != 0x4006u && hi != 0x4007u && hi != 0x4009u) {
+            cap_log_wr(a, v & 0xffu, 1, pc, log);
+        }
+        return 0;
+    }
+    cap_log_wr(a, v & 0xffu, 1, pc, log);
+    wr[off] = 1;
+    if (a == 0x4003000fu) {
+        /* W0C status byte (clear_mmio_byte_at_4003000f writes 0 to clear) */
+        b[off] &= (uint8_t)(v & 0xffu);
+        return 1;
+    }
+    b[off] = (uint8_t)v;
+    /* JPEG core start: 0x40030001 <- 1 */
+    if (a == 0x40030001u && (v & 1u)) {
+        jpg_cd = 15000;
+        if (cap_log) {
+            fprintf(log ? log : stderr,
+                    "[cap] JPEG start mode=0x%02x en402=0x%04x en00e=0x%02x "
+                    "dma=%ux%u ystr=%u cstr=%u core=%ux%u lim=%u*512 "
+                    "Y=0x%08x Cb=0x%08x Cr=0x%08x strm=0x%08x q0=%02x,%02x\n",
+                    bank_4003[0x0000u], b_rd16(bank_4003, 0x0402u), bank_4003[0x000eu],
+                    b_rd16(bank_4003, 0x0f04u), b_rd16(bank_4003, 0x0f06u),
+                    b_rd16(bank_4003, 0x0f02u), b_rd16(bank_4003, 0x0f08u),
+                    b_rd16(bank_4003, 0x0009u), b_rd16(bank_4003, 0x0007u),
+                    b_rd16(bank_4003, 0x0f24u),
+                    b_rd32(bank_4003, 0x0f10u), b_rd32(bank_4003, 0x0f14u),
+                    b_rd32(bank_4003, 0x0f18u), b_rd32(bank_4003, 0x0f28u),
+                    bank_4003[0x0100u], bank_4003[0x0140u]);
+        }
+    }
+    return 1;
+}
+
+int k10d_cap_write16(uint32_t a, uint32_t v, uint32_t pc, FILE *log)
+{
+    if (!k10d_cap_enabled()) return 0;
+    uint32_t off;
+    uint8_t *wr = NULL;
+    uint8_t *b = cap_bank(a, &off, &wr);
+    if (!b || off + 1 >= CAP_BANK_SIZE) {
+        uint32_t hi = a >> 16;
+        if (!b && cap_log && cap_seen_ccd && hi != 0x4004u && hi != 0x4005u && hi != 0x4006u && hi != 0x4007u && hi != 0x4009u) {
+            cap_log_wr(a, v & 0xffffu, 2, pc, log);
+        }
+        return 0;
+    }
+    uint16_t val = (uint16_t)(v & 0xffffu);
+    cap_log_wr(a, val, 2, pc, log);
+    wr[off] = wr[off + 1] = 1;
+
+    /* W1C status registers for 0x4000c212..c512 (CCD readout DMA ch0..3) */
+    if (a == 0x4000c212u || a == 0x4000c312u || a == 0x4000c412u || a == 0x4000c512u) {
+        uint16_t cur = b_rd16(b, off);
+        b_wr16(b, off, (uint16_t)(cur & ~val));
+        return 1;
+    }
+    /* High-byte enable / low-byte W1C status: 0x40004006, 0x40008006, 0x40000006, 0x40030402 */
+    if (a == 0x40004006u || a == 0x40008006u || a == 0x40000006u || a == 0x40030402u) {
+        uint16_t cur = b_rd16(b, off);
+        uint16_t hi = val & 0xff00u;
+        uint16_t lo = (cur & 0x00ffu) & ~(val & 0x00ffu);
+        b_wr16(b, off, (uint16_t)(hi | lo));
+        return 1;
+    }
+    /* Pure W1C status registers */
+    if (a == 0x40030ff6u || a == 0x40090006u || a == 0x400a0032u || a == 0x400d0006u ||
+        a == 0x400e0016u || a == 0x40128004u) {
+        uint16_t cur = b_rd16(b, off);
+        b_wr16(b, off, (uint16_t)(cur & ~val));
+        return 1;
+    }
+
+    b_wr16(b, off, val);
+
+    /* JPEG DMA control 0x40030400: bit 15 mirrors bit 14 as ready ACK (0x1045312e polls 0xc000) */
+    if (a == 0x40030400u) {
+        uint16_t ack = (val & 0x4000u) ? (uint16_t)(val | 0x8000u) : (uint16_t)(val & ~0x8000u);
+        b_wr16(b, off, ack);
+    }
+
+    /* CCD readout DMA ch0..3 start: 0x4000c240..c540 bit 14 (0x4000) while IRQ enabled */
+    if (a == 0x4000c240u || a == 0x4000c340u || a == 0x4000c440u || a == 0x4000c540u) {
+        int ch = (int)((a - 0x4000c240u) >> 8);
+        if ((val & 0x4000u) && (b_rd16(bank_4000, 0xc210u + (uint32_t)ch * 0x100u) & 0x1000u)) {
+            cap_seen_ccd = 1;
+            ccd_cd[ch] = 20000;
+            if (cap_log) {
+                fprintf(log ? log : stderr, "[cap] CCD ch%d start -> dst=0x%08x\n",
+                        ch, b_rd32(bank_4000, 0xc248u + (uint32_t)ch * 0x100u));
+            }
+        }
+    }
+    /* CCD OB units 0/1 start: 0x40004002 / 0x40008002 bit 0 (0x0001) while IRQ enabled */
+    if (a == 0x40004002u && (val & 0x0001u) && (b_rd16(bank_4000, 0x4006u) & 0x1000u)) {
+        ob_cd[0] = 15000;
+    }
+    if (a == 0x40008002u && (val & 0x0001u) && (b_rd16(bank_4000, 0x8006u) & 0x1000u)) {
+        ob_cd[1] = 15000;
+    }
+    /* 0x400d0000 (Deinterlace/Shading/RAW reorder, vec 42): 0x400d0002 = xx01 while 0x400d0004 & 0x8000 */
+    if (a == 0x400d0002u && (val & 0x0003u) == 0x0001u && (b_rd16(bank_400d, 0x0004u) & 0x8000u)) {
+        deint_cd = 15000;
+    }
+    /* 0x4010/0x40128 (B2Y Bayer->YCbCr develop, vec 34): 0x40128100 bit 14 while 0x40128002 & 0x0300 */
+    if (a == 0x40128100u && (val & 0x4000u) && (b_rd16(bank_4012, 0x8002u) & 0x0300u)) {
+        b2y_cd = 15000;
+    }
+    /* 0x40090000 (RAW PEF lossless Huffman codec, vec 41): 0x40090002 bit 14 while 0x40090004 & 0x8000 */
+    if (a == 0x40090002u && (val & 0x4000u) && (b_rd16(bank_4009, 0x0004u) & 0x8000u)) {
+        raw_cd = 15000;
+    }
+    /* 0x400a0000 (Filter/Scale, vec 37): 0x400a0000 bit 14 while 0x400a0030 & 0x8000 */
+    if (a == 0x400a0000u && (val & 0x4000u) && (b_rd16(bank_400a, 0x0030u) & 0x8000u)) {
+        flt_cd = 15000;
+        if (cap_log) {
+            fprintf(log ? log : stderr, "[cap] 0x400a start mode=0x%04x\n", b_rd16(bank_400a, 0x0020u));
+        }
+    }
+    return 1;
+}
+
+int k10d_cap_write32(uint32_t a, uint32_t v, uint32_t pc, FILE *log)
+{
+    if (!k10d_cap_enabled()) return 0;
+    uint32_t off;
+    uint8_t *wr = NULL;
+    uint8_t *b = cap_bank(a, &off, &wr);
+    if (!b || off + 3 >= CAP_BANK_SIZE) {
+        uint32_t hi = a >> 16;
+        if (!b && cap_log && cap_seen_ccd && hi != 0x4004u && hi != 0x4005u && hi != 0x4006u && hi != 0x4007u && hi != 0x4009u) {
+            cap_log_wr(a, v, 4, pc, log);
+        }
+        return 0;
+    }
+    cap_log_wr(a, v, 4, pc, log);
+    wr[off] = wr[off + 1] = wr[off + 2] = wr[off + 3] = 1;
+    b[off]     = (uint8_t)(v >> 24);
+    b[off + 1] = (uint8_t)(v >> 16);
+    b[off + 2] = (uint8_t)(v >> 8);
+    b[off + 3] = (uint8_t)(v & 0xffu);
+    return 1;
+}
+
+void k10d_cap_tick(void)
+{
+    if (!k10d_cap_enabled()) return;
+    for (int i = 0; i < 4; i++) {
+        if (ccd_cd[i] > 0 && --ccd_cd[i] == 0) {
+            ccd_cd[i] = -1;
+            uint32_t o = 0xc212u + (uint32_t)i * 0x100u;
+            b_wr16(bank_4000, o, (uint16_t)(b_rd16(bank_4000, o) | 0x1000u));
+        }
+    }
+    for (int i = 0; i < 2; i++) {
+        if (ob_cd[i] > 0 && --ob_cd[i] == 0) {
+            ob_cd[i] = -1;
+            uint32_t o = (i == 0) ? 0x4006u : 0x8006u;
+            b_wr16(bank_4000, o, (uint16_t)(b_rd16(bank_4000, o) | 0x0010u));
+        }
+    }
+    if (deint_cd > 0 && --deint_cd == 0) {
+        deint_cd = -1;
+        cap_deint_exec();
+        b_wr16(bank_400d, 0x0006u, (uint16_t)(b_rd16(bank_400d, 0x0006u) | 0x8000u));
+    }
+    if (b2y_cd > 0 && --b2y_cd == 0) {
+        b2y_cd = -1;
+        cap_b2y_exec();
+        b_wr16(bank_4012, 0x8100u, (uint16_t)(b_rd16(bank_4012, 0x8100u) & ~0x4000u));
+        b_wr16(bank_4012, 0x8004u, (uint16_t)(b_rd16(bank_4012, 0x8004u) | 0x0100u));
+    }
+    if (flt_cd > 0 && --flt_cd == 0) {
+        flt_cd = -1;
+        b_wr16(bank_400a, 0x0000u, (uint16_t)(b_rd16(bank_400a, 0x0000u) & ~0x4000u));
+        b_wr16(bank_400a, 0x0032u, (uint16_t)(b_rd16(bank_400a, 0x0032u) | 0x8000u));
+    }
+    if (jpg_cd > 0 && --jpg_cd == 0) {
+        jpg_cd = -1;
+        uint16_t en402 = b_rd16(bank_4003, 0x0402u);
+        uint8_t  en00e = bank_4003[0x000eu];
+        uint8_t  mode  = bank_4003[0x0000u];
+        if ((mode & 0x08u) && (en00e & 0x08u)) {
+            /* AnalyzeMarker (mode bit 3 = decode/analyze, en00e bit 3 = analyze) */
+#ifdef CONFIG_VNC_JPEG
+            cap_jpg_analyze();
+#endif
+            bank_4003[0x000fu] |= 0x08u;
+        } else if (mode & 0x08u) {
+            /* Decode (mode bit 3 = decode) */
+#ifdef CONFIG_VNC_JPEG
+            cap_jpg_decode();
+#endif
+            b_wr16(bank_4003, 0x0402u, (uint16_t)(en402 | 0x0080u));
+            bank_4003[0x000fu] |= 0x40u;
+        } else {
+            /* Encode (mode bit 3 clear) */
+#ifdef CONFIG_VNC_JPEG
+            cap_jpg_encode();
+#endif
+            b_wr16(bank_4003, 0x0402u, (uint16_t)(en402 | 0x0080u));
+        }
+    }
+    if (raw_cd > 0 && --raw_cd == 0) {
+        raw_cd = -1;
+        cap_raw_exec();
+        b_wr16(bank_4009, 0x0002u, (uint16_t)(b_rd16(bank_4009, 0x0002u) & ~0x4000u));
+        b_wr16(bank_4009, 0x0006u, (uint16_t)(b_rd16(bank_4009, 0x0006u) | 0x8000u));
+    }
+    (void)cap_ld8;
+    (void)cap_st8;
+}
+
+int k10d_cap_irq34(void)
+{
+    if (!k10d_cap_enabled()) return 0;
+    return (b_rd16(bank_4012, 0x8002u) & b_rd16(bank_4012, 0x8004u) & 0x0301u) != 0;
+}
+
+int k10d_cap_irq36(void)
+{
+    if (!k10d_cap_enabled()) return 0;
+    for (int i = 0; i < 4; i++) {
+        uint32_t en = b_rd16(bank_4000, 0xc210u + (uint32_t)i * 0x100u);
+        uint32_t st = b_rd16(bank_4000, 0xc212u + (uint32_t)i * 0x100u);
+        if ((en & st & 0x9800u) != 0) return 1;
+    }
+    if ((((b_rd16(bank_4000, 0x4006u) >> 8) & b_rd16(bank_4000, 0x4006u) & 0xfcu) != 0) ||
+        (((b_rd16(bank_4000, 0x8006u) >> 8) & b_rd16(bank_4000, 0x8006u) & 0xfcu) != 0)) {
+        return 1;
+    }
+    return 0;
+}
+
+int k10d_cap_irq37(void)
+{
+    if (!k10d_cap_enabled()) return 0;
+    return (b_rd16(bank_400a, 0x0030u) & b_rd16(bank_400a, 0x0032u) & 0x8000u) != 0;
+}
+
+int k10d_cap_irq38(void)
+{
+    if (!k10d_cap_enabled()) return 0;
+    if ((b_rd16(bank_4003, 0x0ff4u) & b_rd16(bank_4003, 0x0ff6u) & 0xe000u) != 0) return 1;
+    uint16_t r402 = b_rd16(bank_4003, 0x0402u);
+    if (((r402 >> 8) & r402 & 0xbcu) != 0) return 1;
+    if ((bank_4003[0x000eu] & bank_4003[0x000fu]) != 0) return 1;
+    return 0;
+}
+
+int k10d_cap_irq41(void)
+{
+    if (!k10d_cap_enabled()) return 0;
+    return (b_rd16(bank_4009, 0x0004u) & b_rd16(bank_4009, 0x0006u) & 0x8000u) != 0;
+}
+
+int k10d_cap_irq42(void)
+{
+    if (!k10d_cap_enabled()) return 0;
+    return (b_rd16(bank_400d, 0x0004u) & b_rd16(bank_400d, 0x0006u) & 0x8000u) != 0;
+}
+
+int k10d_cap_irq44(void)
+{
+    if (!k10d_cap_enabled()) return 0;
+    return (b_rd16(bank_400e, 0x0014u) & b_rd16(bank_400e, 0x0016u) & 0x8000u) != 0;
+}
+
+int k10d_cap_irq47(void)
+{
+    return 0;
+}

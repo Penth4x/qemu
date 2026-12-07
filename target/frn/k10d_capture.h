@@ -1,0 +1,37 @@
+/*
+ * K10D Milbeaut M-4 Capture, B2Y Develop, RAW (PEF/DNG) and JPEG Codec Model.
+ *
+ * Opt-in: active when FRN_SUBCPU=1 (dual-CPU mode) or FRN_CAP_MODEL=1, leaving
+ * the default single-CPU path byte-for-byte identical to frn-publish.
+ *
+ * SPDX-License-Identifier: LGPL-2.0-or-later
+ */
+#ifndef K10D_CAPTURE_H
+#define K10D_CAPTURE_H
+
+#include <stdint.h>
+#include <stdio.h>
+
+int  k10d_cap_enabled(void);
+void k10d_cap_set_mem(uint8_t (*ld8)(uint32_t), void (*st8)(uint32_t, uint8_t));
+
+/* MMIO intercepts for 0x40000000..0x400fffff (outside 0x4002/0x4006/0x400f) */
+int  k10d_cap_read8(uint32_t a, uint32_t *v);
+int  k10d_cap_read16(uint32_t a, uint32_t *v);
+int  k10d_cap_read32(uint32_t a, uint32_t *v);
+int  k10d_cap_write8(uint32_t a, uint32_t v, uint32_t pc, FILE *log);
+int  k10d_cap_write16(uint32_t a, uint32_t v, uint32_t pc, FILE *log);
+int  k10d_cap_write32(uint32_t a, uint32_t v, uint32_t pc, FILE *log);
+
+/* Deterministic per-instruction tick and level-triggered IRQ queries */
+void k10d_cap_tick(void);
+int  k10d_cap_irq34(void);   /* 0x4010/0x40128 B2Y develop (src 0x12, ICR18 @ 0x452) */
+int  k10d_cap_irq36(void);   /* 0x40000000 CCD readout / OB (src 0x14, ICR20 @ 0x454) */
+int  k10d_cap_irq37(void);   /* 0x400a0000 filter / scale (src 0x15, ICR21 @ 0x455) */
+int  k10d_cap_irq38(void);   /* 0x40030000 JPEG codec (src 0x16, ICR22 @ 0x456) */
+int  k10d_cap_irq41(void);   /* 0x40090000 RAW PEF codec (src 0x19, ICR25 @ 0x459) */
+int  k10d_cap_irq42(void);   /* 0x400d0000 CCD deinterlace (src 0x1a, ICR26 @ 0x45a) */
+int  k10d_cap_irq44(void);   /* 0x400e0000 RAW PEF/DNG codec (src 0x1c, ICR28 @ 0x45c) */
+int  k10d_cap_irq47(void);   /* 0x4004/05/07 post-proc (src 0x1f, ICR31 @ 0x45f) */
+
+#endif
