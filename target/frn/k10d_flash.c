@@ -23,6 +23,7 @@
 #include "cpu.h"
 #include "accel/tcg/cpu-ldst.h"
 #include "k10d_flash.h"
+#include "k10d_subcpu.h"
 void frn_etr_hw(int w, uint32_t a, uint32_t v);      /* op_helper.c: FRN_ETRACE hardware store */
 #include "hw/frn/frn_env.h"   /* last: caches every getenv */
 
@@ -43,14 +44,20 @@ static uint32_t sector_of(uint32_t a, uint32_t *len)
 
 static void save_image(void)
 {
-    if (!dirty || !save_path || !last_env) return;
+    int sub_dirty = k10d_subcpu_enabled() && k10d_subcpu_rom_dirty();
+    if ((!dirty && !sub_dirty) || !save_path || !last_env) return;
     FILE *f = fopen(save_path, "wb");
     if (!f) return;
-    for (uint32_t a = FL_BASE; a < FL_BASE + IMG_SIZE; a++) {
+    const uint8_t *sub_rom = k10d_subcpu_enabled() ? k10d_subcpu_get_rom() : NULL;
+    uint32_t main_end = sub_rom ? FL_END : (FL_BASE + IMG_SIZE);
+    for (uint32_t a = FL_BASE; a < main_end; a++) {
         uint8_t c = cpu_ldub_data(last_env, a); fwrite(&c, 1, 1, f);
     }
+    if (sub_rom) {
+        fwrite(sub_rom, 1, 0x40000, f);
+    }
     fclose(f);
-    fprintf(stderr, "[flash] image saved to %s\n", save_path);
+    fprintf(stderr, "[flash] image saved to %s%s\n", save_path, sub_rom ? " (main+subcpu)" : "");
     dirty = 0;
 }
 
