@@ -47,7 +47,12 @@ typedef struct {
     uint8_t  rom[SUB_ROM_SIZE];
     uint8_t  ram[SUB_RAM_SIZE];
     uint8_t  io[SUB_IO_SIZE];
-    uint8_t  reg_7004;
+    uint8_t  flcr;            /* 0x00007000 Flash Control/Status (bit 6=RDY, bit 1=WE) */
+    uint8_t  reg_7004;        /* 0x00007004 Flash Wait Control */
+    int      fl_state;        /* Fujitsu internal flash command state machine */
+    int      rom_dirty;
+    int      fl_log_n;
+    const char *fl_save_path;
 
     /* 93C86 1024x16 Microwire EEPROM */
     uint16_t eeprom[1024];
@@ -246,7 +251,7 @@ static uint8_t sub_io_rd8(K10dSubCpu *s, uint32_t a)
 {
     s->io_rd_cnt[a]++;
     if (a == 0x0000) return sub_port0_read(s);
-    if (a == 0x0001 || a == 0x0003 || a == 0x0004 || a == 0x0007 || a == 0x000d) {
+    if (a == 0x0001 || a == 0x0002 || a == 0x0003 || a == 0x0004 || a == 0x0007 || a == 0x000d) {
         uint8_t ddr = s->io[0x400 + a];
         return (uint8_t)((s->io[a] & ddr) | (s->port_in[a] & ~ddr));
     }
@@ -431,8 +436,78 @@ static uint32_t sub_rd8(K10dSubCpu *s, uint32_t a)
     if (a >= SUB_ROM_BASE && a < SUB_ROM_BASE + SUB_ROM_SIZE) {
         return s->rom[a - SUB_ROM_BASE];
     }
+    if (a == 0x7000u) return s->flcr | 0x40u; /* RDY always ready */
     if (a == 0x7004u) return s->reg_7004;
     return 0;
+}
+
+static void sub_flash_sector_of(uint32_t a, uint32_t *base, uint32_t *len)
+{
+    /* Fujitsu MB91F36x 256 KiB sector map (from 0x000f897c):
+     *   0xC0000: 128K, 0xE0000: 64K, 0xF0000: 16K, 0xF4000: 16K, 0xF8000: 32K */
+    if (a < 0x000e0000u)      { *base = 0x000c0000u; *len = 0x20000u; }
+    else if (a < 0x000f0000u) { *base = 0x000e0000u; *len = 0x10000u; }
+    else if (a < 0x000f4000u) { *base = 0x000f0000u; *len = 0x04000u; }
+    else if (a < 0x000f8000u) { *base = 0x000f4000u; *len = 0x04000u; }
+    else                      { *base = 0x000f8000u; *len = 0x08000u; }
+}
+
+static void sub_flash_save(void)
+{
+    if (!g_sub.rom_dirty || !g_sub.fl_save_path) return;
+    FILE *f = fopen(g_sub.fl_save_path, "wb");
+    if (!f) return;
+    fwrite(g_sub.rom, 1, SUB_ROM_SIZE, f);
+    fclose(f);
+    fprintf(stderr, "[subcpu-flash] saved 256 KiB internal flash to '%s'\n", g_sub.fl_save_path);
+}
+
+static void sub_flash_wr16(K10dSubCpu *s, uint32_t a, uint16_t d)
+{
+    if (!(s->flcr & 0x02u)) return; /* WE must be enabled in FLCR (0x7000) */
+    uint32_t aa = a & ~1u;
+    switch (s->fl_state) {
+    case 0: case 3:
+        if ((d & 0xffu) == 0xf0u) { s->fl_state = 0; break; }
+        s->fl_state = (aa == 0x000d5556u && (d & 0xffu) == 0xaau) ? s->fl_state + 1 : 0;
+        break;
+    case 1: case 4:
+        s->fl_state = (aa == 0x000caaaau && (d & 0xffu) == 0x55u) ? s->fl_state + 1 : 0;
+        break;
+    case 2:
+        if (aa == 0x000d5556u && (d & 0xffu) == 0xa0u) s->fl_state = 10;
+        else if (aa == 0x000d5556u && (d & 0xffu) == 0x80u) s->fl_state = 3;
+        else s->fl_state = 0;
+        break;
+    case 5:
+        if ((d & 0xffu) == 0x30u) {
+            uint32_t sb, sl;
+            sub_flash_sector_of(aa, &sb, &sl);
+            uint32_t bank = aa & 2u; /* dual interleaved 16-bit banks (+0 and +2) */
+            for (uint32_t off = bank; off < sl; off += 4) {
+                uint32_t ro = (sb - SUB_ROM_BASE) + off;
+                s->rom[ro] = 0xffu;
+                s->rom[ro + 1] = 0xffu;
+            }
+            s->rom_dirty = 1;
+            if (s->fl_log_n++ < 40) {
+                fprintf(stderr, "[subcpu-flash] sector erase 0x%06x len=0x%x bank=%u\n", sb, sl, bank >> 1);
+            }
+        }
+        s->fl_state = 0;
+        break;
+    case 10: {
+        uint32_t ro = aa - SUB_ROM_BASE;
+        s->rom[ro]     &= (uint8_t)(d >> 8);
+        s->rom[ro + 1] &= (uint8_t)(d & 0xffu);
+        s->rom_dirty = 1;
+        s->fl_state = 0;
+        break;
+    }
+    default:
+        s->fl_state = 0;
+        break;
+    }
 }
 
 static void sub_wr8(K10dSubCpu *s, uint32_t a, uint32_t v)
@@ -441,6 +516,11 @@ static void sub_wr8(K10dSubCpu *s, uint32_t a, uint32_t v)
     if (a < SUB_IO_SIZE) { sub_io_wr8(s, a, b); return; }
     if (a >= SUB_RAM_BASE && a < SUB_RAM_BASE + SUB_RAM_SIZE) {
         s->ram[a - SUB_RAM_BASE] = b;
+        return;
+    }
+    if (a == 0x7000u) {
+        s->flcr = (uint8_t)(b | 0x40u);
+        if (!(b & 0x02u)) s->fl_state = 0;
         return;
     }
     if (a == 0x7004u) { s->reg_7004 = b; return; }
@@ -459,6 +539,10 @@ static uint32_t sub_rd32(K10dSubCpu *s, uint32_t a)
 
 static void sub_wr16(K10dSubCpu *s, uint32_t a, uint32_t v)
 {
+    if (a >= SUB_ROM_BASE && a < SUB_ROM_BASE + SUB_ROM_SIZE) {
+        sub_flash_wr16(s, a, (uint16_t)(v & 0xffffu));
+        return;
+    }
     sub_wr8(s, a, v >> 8);
     sub_wr8(s, a + 1, v);
 }
@@ -630,7 +714,8 @@ static void sub_step_one(K10dSubCpu *s)
         static const uint16_t rt_addr[4] = { 0x04f, 0x057, 0x05f, 0x0cf };
         for (int k = 0; k < 4; k++) {
             if (s->io[rt_addr[k]] & 0x03u) {
-                if (++s->rt_div[k] >= 64) {
+                int lim = (k == 3) ? 8000 : 64;
+                if (++s->rt_div[k] >= lim) {
                     s->rt_div[k] = 0;
                     s->io[rt_addr[k]] |= 0x04u;
                 }
@@ -1018,6 +1103,15 @@ void k10d_subcpu_init(const char *fw_path)
     g_sub.asic_sw_row[0] = 0xffu;
     g_sub.asic_sw_row[1] = 0xffu;
     g_sub.asic_sw_row[2] = 0xffu;
+    const char *bm = getenv("FRN_BOOT_MENU");
+    if (bm && atoi(bm) != 0) {
+        g_sub.asic_sw_row[0] &= ~0x80u; /* hold MENU at power-on (updater / MODSET) */
+    }
+    g_sub.flcr = 0x40u;
+    g_sub.fl_save_path = getenv("FRN_SUBCPU_FLASH_SAVE");
+    if (g_sub.fl_save_path && *g_sub.fl_save_path) {
+        atexit(sub_flash_save);
+    }
     /* ASIC[3]: bit 7 (0x80)=0 power-OK, bit 4 (0x10)=0 AC-adapter/full-power so
      * update_status_flag_bits_000e7ade powers up the main CPU (DAT_0003c066 |= 1)
      * and enters configure_and_wait_status_flags (0x000e873a). */
@@ -1220,11 +1314,13 @@ uint8_t k10d_subcpu_main_gpio106_read(uint8_t stored)
     if (g_sub.main_req || g_sub.main_pwr || g_sub.sub_busy || g_sub.sub_pwr_ack) {
         for (int i = 0; i < 64; i++) sub_step_one(&g_sub);
     }
-    uint8_t ack = (uint8_t)(((~stored) >> 5) & 0x04u); /* keep bit 2 default until mapped */
-    /* bit 0 (0x01) = sub_pwr_ack (P0A.7), bit 1 (0x02) = sub_busy (P0A.6) */
-    if (g_sub.sub_pwr_ack) ack |= 0x01u;
-    if (g_sub.sub_busy)    ack |= 0x02u;
-    return (uint8_t)((stored & 0xf8u) | ack);
+    /* bit 0 (0x01) = sub_pwr_ack (P0A.7), bit 1 (0x02) = sub_busy (P0A.6),
+     * bit 3 (0x08) = SPI MISO / P03.0 (SO0, driven HIGH at power-on @0x0e87aa when MENU held) */
+    uint8_t out = (uint8_t)(stored & 0xf4u);
+    if (g_sub.sub_pwr_ack)        out |= 0x01u;
+    if (g_sub.sub_busy)           out |= 0x02u;
+    if (g_sub.io[0x03] & 0x01u)   out |= 0x08u;
+    return out;
 }
 
 void k10d_subcpu_spi_txn_start(FILE *log)
@@ -1282,4 +1378,14 @@ int k10d_subcpu_main_irq30(void)
     int r = g_sub.irq30_edge;
     g_sub.irq30_edge = 0;
     return r;
+}
+
+const uint8_t *k10d_subcpu_get_rom(void)
+{
+    return g_sub.ready ? g_sub.rom : NULL;
+}
+
+int k10d_subcpu_rom_dirty(void)
+{
+    return g_sub.ready ? g_sub.rom_dirty : 0;
 }

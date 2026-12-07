@@ -33,5 +33,7 @@ uint8_t  k10d_subcpu_spi_rx(FILE *log);
 int      k10d_subcpu_main_irq31(void);         /* attention / ready edge to main vec 31 */
 int      k10d_subcpu_main_irq30(void);         /* release pulse to main vec 30 */
 void     k10d_subcpu_post_key_record(const uint8_t *payload9);
+const uint8_t *k10d_subcpu_get_rom(void);      /* 256 KiB internal flash array */
+int      k10d_subcpu_rom_dirty(void);          /* 1 if internal flash was erased/programmed */
 
 #endif
