@@ -20,6 +20,7 @@
 #include "cpu.h"
 #include "k10d_display.h"
 #include "k10d_sd.h"
+#include "k10d_subcpu.h"
 #include "hw/frn/frn_env.h"   /* last: caches every getenv */
 uint8_t *k10d_host_lowram, *k10d_host_rom, *k10d_host_sdram, *k10d_host_wram;
 
@@ -724,6 +725,10 @@ static void k10d_init(MachineState *machine)
     k10d_host_rom = memory_region_get_ram_ptr(rom);
     k10d_host_sdram = memory_region_get_ram_ptr(sdram);
     k10d_host_wram = memory_region_get_ram_ptr(wram);
+
+    /* Optional 0xC0000 companion CPU (FRN_SUBCPU=1 or FRN_SUBCPU_ONLY=1) */
+    k10d_subcpu_init(machine->firmware);
+    k10d_subcpu_run_standalone();
 
     cpu->env.pc = K10D_ENTRY;
     cpu->env.regs[15] = K10D_SP;

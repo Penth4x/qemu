@@ -6,6 +6,7 @@ frn_ss.add(files(
   'k10d_cpucom.c',
   'k10d_flash.c',
   'k10d_imgproc.c',
+  'k10d_subcpu.c',
   'op_helper.c',
   'translate.c',
 ))

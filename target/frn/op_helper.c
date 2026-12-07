@@ -16,6 +16,7 @@
 #include "exec/helper-proto.h"
 #include "accel/tcg/cpu-ldst.h"
 #include "k10d_cpucom.h"
+#include "k10d_subcpu.h"
 #include "k10d_flash.h"
 #include "k10d_imgproc.h"
 #include "system/runstate.h"
@@ -1305,6 +1306,7 @@ static inline uint32_t rd8_raw(CPUFRNState *e, uint32_t a)
         if (g == -2) { const char *e = getenv("FRN_GPIO107"); g = e ? (int)strtol(e, NULL, 16) : 0x80; }
         if (g) return cpu_ldub_data(e, a) | (uint32_t)g; }
     if (a == 0x50000106u) { frn_spi_init();
+        if (k10d_subcpu_enabled()) return k10d_subcpu_main_gpio106_read(cpu_ldub_data(e, a));
         if (frn_spi_on) { uint32_t b = cpu_ldub_data(e, a);
             /* Companion handshake lines (code-derived): the main CPU drives request bits
              * 0x20/0x40/0x80; the companion answers on 0x01/0x02/0x04. A transfer step is
@@ -1335,7 +1337,9 @@ static inline uint32_t rd8_raw(CPUFRNState *e, uint32_t a)
             static int use_model = -1;
             if (use_model < 0) use_model = k10d_cpucom_enabled() && !getenv("FRN_SPI_INJ")
                                            && !getenv("FRN_SPI_R01") && !getenv("FRN_SPI_REPLY");
-            if (use_model) {
+            if (k10d_subcpu_enabled()) {
+                b = k10d_subcpu_spi_rx(frn_tr_out ? frn_tr_out : stderr);
+            } else if (use_model) {
                 b = k10d_cpucom_rx(frn_tr_out ? frn_tr_out : stderr);
             } else if (cmd == 0x01) {
                 /* FRN_SPI_INJ=N:hexbytes[;N:hexbytes...] — answer the N-th Cmd:01 poll (1-based)
@@ -1451,6 +1455,9 @@ static inline void wr8_raw(CPUFRNState *e, uint32_t a, uint32_t v)
     } else if (a >= 0x48 && a <= 0x4F) {
         frn_timer_reg_written(e);
     } else if (a == 0x50000106u) {
+        if (k10d_subcpu_enabled()) {
+            k10d_subcpu_main_gpio106_write(v & 0xff);
+        } else {
         /* DSP handshake: a req bit (0x20/0x40/0x80) rising schedules one ack pulse
          * (req>>5) that the next read of this reg will deliver then consume. */
         frn_spi_init();
@@ -1463,11 +1470,14 @@ static inline void wr8_raw(CPUFRNState *e, uint32_t a, uint32_t v)
                 if (nv & (0x20 << k)) frn_hs_busy[k] = 0;          /* req up: ack clear */
             }
             frn_hs_reqprev = nv & 0xe0; }
+        }
     } else if (a == SPI_DATA) {
         /* CPUCOM TX byte: record it so the per-command responder can see which
          * command the firmware is sending. [0]=Cmd, [1]=OutSize, [2..]=data. */
         frn_spi_init();
-        if (frn_spi_on && frn_spi_txlen < (int)sizeof frn_spi_tx) {
+        if (k10d_subcpu_enabled()) {
+            k10d_subcpu_spi_tx(v & 0xff, frn_tr_out ? frn_tr_out : stderr);
+        } else if (frn_spi_on && frn_spi_txlen < (int)sizeof frn_spi_tx) {
             frn_spi_tx[frn_spi_txlen++] = v & 0xff;
             k10d_cpucom_tx(v & 0xff);
             if (getenv("FRN_SPI_LOG")) fprintf(frn_tr_out ? frn_tr_out : stderr,
@@ -1649,8 +1659,12 @@ static inline void wr16_raw(CPUFRNState *e, uint32_t a, uint32_t v)
         if (v & 0x200) { if (getenv("FRN_SPI_LOG")) fprintf(frn_tr_out?frn_tr_out:stderr,
                 "[spi] txn start (status<-0x%04x) reset pos\n", v & 0xffff);
             frn_spi_pos = 0; frn_spi_txlen = 0;
-            k10d_cpucom_txn_start(frn_tr_out ? frn_tr_out : stderr); }
-        if (v & 0x100) frn_spi_busy = 1;   /* bit8 start -> transfer in progress */
+            if (k10d_subcpu_enabled()) k10d_subcpu_spi_txn_start(frn_tr_out ? frn_tr_out : stderr);
+            else k10d_cpucom_txn_start(frn_tr_out ? frn_tr_out : stderr); }
+        if (v & 0x100) {
+            if (k10d_subcpu_enabled()) k10d_subcpu_spi_clock(frn_tr_out ? frn_tr_out : stderr);
+            else frn_spi_busy = 1;   /* bit8 start -> transfer in progress */
+        }
     } }
     /* DSP black-box: the firmware just wrote a byte to TDR(0x58) = sent a command
      * byte. Arm the reply (reset position) so the configured reply is offered on
@@ -2019,9 +2033,12 @@ static void frn_deliver(CPUFRNState *e)
         lev[n] = frn_icr(e, 0x440 + (FRN_TMR_VEC - 16)) & 0x1F;
         vec[n] = FRN_TMR_VEC; kind[n] = 3; n++;
     }
-    /* Companion-CPU attention line (k10d_cpucom.c): vector 31, level from ICR15. */
+    /* Companion-CPU attention line (k10d_subcpu.c or k10d_cpucom.c): vector 31, level from ICR15. */
     static int cpucom_attn = 0;
-    if (!cpucom_attn && k10d_cpucom_enabled() && k10d_cpucom_attention()) cpucom_attn = 1;
+    if (!cpucom_attn) {
+        if (k10d_subcpu_enabled() && k10d_subcpu_main_irq31()) cpucom_attn = 1;
+        else if (!k10d_subcpu_enabled() && k10d_cpucom_enabled() && k10d_cpucom_attention()) cpucom_attn = 1;
+    }
     if (cpucom_attn) { lev[n] = frn_icr(e, 0x44f) & 0x1F; vec[n] = 31; kind[n] = 4; n++; }
     /* Image-processor operation engine (k10d_imgproc.c): vector 35, level from ICR19,
      * level-triggered while an enabled status bit is pending. */
@@ -2458,7 +2475,8 @@ static void frn_interp_one(CPUFRNState *env)
     fa_step(pc, r);
     ft_step(env, pc);
     k10d_img_tick();                                  /* image-processor operation timing */
-    k10d_cpucom_tick();                               /* timed companion-CPU messages */
+    if (k10d_subcpu_enabled()) k10d_subcpu_tick();    /* 0xC0000 companion FR core */
+    else k10d_cpucom_tick();                          /* timed companion-CPU messages */
     frn_input_step(env, pc);                          /* FRN_INPUT: state-triggered keys */
     k10d_flash_tick();                                /* deferred flash image save */
     { /* FRN_DUMP_REG: once at ic 120M, dump the companion response registry (0x80048318, 255 ptrs)
