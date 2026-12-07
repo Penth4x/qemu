@@ -6,8 +6,9 @@
  * vectors 0xFFC00) either standalone (FRN_SUBCPU_ONLY=1) or coupled in
  * deterministic lockstep with the main K10D FR CPU (FRN_SUBCPU=1).
  *
- * Supports stock+stock (default), stock+recompiled (FRN_SUBCPU_ROM=<file>),
- * and candidate+stock (-bios candidate.bin FRN_SUBCPU=1).
+ * Supports mixed boots via FRN_SUBCPU_ROM=<file> (auto-enables dual-FR and
+ * auto-detects full >=8.4 MiB firmware images at +0x800000 vs raw 256 KiB
+ * 0xC0000 ROM images at +0x0; FRN_SUBCPU_OFFSET overrides offset).
  *
  * SPDX-License-Identifier: LGPL-2.0-or-later
  */
