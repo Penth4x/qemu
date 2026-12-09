@@ -2508,8 +2508,10 @@ static void frn_interp_one(CPUFRNState *env)
     { static int pl=0; static uint32_t plpc=0;
       if (!pl){ pl=1; const char*s=getenv("FRN_PCLOG"); if(s) plpc=(uint32_t)strtoul(s,NULL,16); }
       if (plpc && env->pc==plpc){
-        fprintf(stderr,"[pclog] ic=%ld pc=%08x r4=%08x r5=%08x r6=%08x r7=%08x rp=%08x",
-                frn_ic, env->pc, env->regs[4], env->regs[5], env->regs[6], env->regs[7], env->rp);
+        fprintf(stderr,"[pclog] ic=%ld pc=%08x r4=%08x r5=%08x r6=%08x r7=%08x rp=%08x r0=%08x r1=%08x r11=%08x",
+                frn_ic, env->pc, env->regs[4], env->regs[5], env->regs[6], env->regs[7], env->rp,
+                env->regs[0], env->regs[1], env->regs[11]);
+        if (getenv("FRN_PCLOG_R11")) fprintf(stderr, " *r11=%08x", rd32(env, env->regs[11]));
         /* FRN_PCLOG_MEM=off[,off...]: also dump *(r4+off) for each (hex offsets, may be signed). */
         const char *mm=getenv("FRN_PCLOG_MEM");
         while(mm&&*mm){ char*e; long off=strtol(mm,&e,16); if(e==mm)break;
