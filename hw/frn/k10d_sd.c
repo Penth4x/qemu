@@ -16,6 +16,8 @@
  */
 #include "qemu/osdep.h"
 #include "k10d_sd.h"
+#include "hw/core/cpu.h"
+#include "cpu.h"
 #include "hw/frn/frn_env.h"   /* last: caches every getenv */
 
 static int fd = -2;
@@ -130,6 +132,10 @@ int k10d_sd_command(uint16_t cmd, uint32_t arg, uint8_t *resp, uint32_t blksize)
     if (lg && nl++ < 400) fprintf(stderr, "[sd] %sCMD%d (0x%04x) arg 0x%08x blksz %u  sdma 0x%08x mode 0x%04x cnt %u\n",
                                   app_cmd ? "A" : "", cmd >> 8, cmd, arg, blksize,
                                   k10d_sd_dbg_regs[0], k10d_sd_dbg_regs[1], k10d_sd_dbg_regs[2]);
+    if (lg && nl <= 400 && current_cpu && getenv("FRN_SD_LOG_CALLER")) {   /* who issued it: pc, rp */
+        CPUFRNState *ce = cpu_env(current_cpu);
+        fprintf(stderr, "[sd]    from pc 0x%08x rp 0x%08x\n", ce->pc, ce->rp);
+    }
     int idx = cmd >> 8, app = app_cmd;
     app_cmd = 0;
     const uint32_t R1 = 0x00000900;     /* transfer state, ready for data */
