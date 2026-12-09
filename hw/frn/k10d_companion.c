@@ -487,7 +487,11 @@ static void lk_port_a_changed(void)
     if ((rise & 0x40) && getenv("FRN_COMPANION_UARTLOG"))
         fprintf(stderr, "[companion] link busy rises (main req %d, in txn %d) -> vec31 %s\n",
                 !!(lk_main_lines & 0x40), lk_in_txn, (!(lk_main_lines & 0x40) && !lk_in_txn) ? "yes" : "no");
-    if ((rise & 0x40) && !(lk_main_lines & 0x40)) lk_irq31 = true;
+    /* no attention edges while a transfer runs (the main firmware relies on it -- on the board this is
+     * its own interrupt masking during a transfer, not modelled here); FRN_COMPANION_TXNMASK=0 lifts it */
+    static int mask = -1;
+    if (mask < 0) { const char *m = getenv("FRN_COMPANION_TXNMASK"); mask = !(m && m[0] == '0'); }
+    if ((rise & 0x40) && !(lk_main_lines & 0x40) && !(mask && lk_in_txn)) lk_irq31 = true;
     if (rise & 0x80) lk_irq30 = true;
     if (((pa ^ lk_pa_prev) & 0x80) && getenv("FRN_COMPANION_UARTLOG"))
         fprintf(stderr, "[companion] link ack line %s at %llu\n", (pa & 0x80) ? "rises" : "falls",
