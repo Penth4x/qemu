@@ -21,8 +21,44 @@
 #include "k10d_display.h"
 #include "k10d_sd.h"
 #include "k10d_subcpu.h"
+#include "hw/block/flash.h"
+#include "hw/core/qdev-properties.h"
 #include "hw/frn/frn_env.h"   /* last: caches every getenv */
 uint8_t *k10d_host_lowram, *k10d_host_rom, *k10d_host_sdram, *k10d_host_wram;
+/* The low 8 MiB of the ROM window is the main flash chip (k10d_flash_mr): k10d_host_rom points at
+ * its storage and is only used while the chip is in read-array mode (k10d_flash_array_mode);
+ * k10d_host_rom_hi is the plain-RAM upper 8 MiB (0x10800000). */
+uint8_t *k10d_host_rom_hi;
+MemoryRegion *k10d_flash_mr;
+int64_t frn_clock_ns(void);                 /* target/frn/op_helper.c: instruction time base */
+
+#define K10D_FLASH_SIZE 0x00800000u
+#define K10D_IMG_SIZE   0x00840000u         /* FWDC162B.BIN as loaded with -bios */
+static uint8_t *k10d_flash_orig;            /* the chip's contents at power-on */
+
+int k10d_flash_array_mode(void)
+{
+    return !k10d_flash_mr || memory_region_is_romd(k10d_flash_mr);
+}
+
+/* FRN_FLASH_SAVE=path: when the flash (or the companion CPU's ROM) changed, write the image at exit
+ * (SIGTERM included) in the -bios layout, so it can be booted again (settings kept) or compared
+ * against what a reflash was given: the chip's 8 MiB, then the companion ROM (0x40000) when that
+ * CPU is modelled, else the rest of the loaded image. */
+static void k10d_flash_save(void)
+{
+    const char *p = getenv("FRN_FLASH_SAVE");
+    const uint8_t *fl = memory_region_get_ram_ptr(k10d_flash_mr);
+    const uint8_t *sub = k10d_subcpu_enabled() ? k10d_subcpu_get_rom() : NULL;
+    int dirty = memcmp(fl, k10d_flash_orig, K10D_FLASH_SIZE) != 0 ||
+                (sub && k10d_subcpu_rom_dirty());
+    FILE *f = (p && dirty) ? fopen(p, "wb") : NULL;
+    if (!f) return;
+    fwrite(fl, 1, K10D_FLASH_SIZE, f);
+    fwrite(sub ? sub : k10d_host_rom_hi, 1, K10D_IMG_SIZE - K10D_FLASH_SIZE, f);
+    fclose(f);
+    fprintf(stderr, "[flash] image saved to %s%s\n", p, sub ? " (main+subcpu)" : "");
+}
 
 /*
  * Background MMIO: everything that is not RAM/ROM reads as 0xffffffff and
@@ -704,9 +740,38 @@ static void k10d_init(MachineState *machine)
     memory_region_init_io(sdcard, NULL, &frn_sdcard_ops, NULL, "frn.sdcard", 0x200);
     memory_region_add_subregion_overlap(sysmem, 0x401c0000, sdcard, 1);
 
-    /* ROM (firmware). Writable RAM-backed for bring-up simplicity. */
-    memory_region_init_ram(rom, NULL, "k10d.rom", K10D_ROM_SIZE, &error_fatal);
-    memory_region_add_subregion(sysmem, K10D_ROM_BASE, rom);
+    /* ROM window. The low 8 MiB is the main flash chip, an AMD-command-set 64 Mbit dual-boot part (8 x 8 KiB,
+     * 126 x 64 KiB, 8 x 8 KiB; 16-bit big-endian bus; unlock 0x555/0x2AA). Its CFI boot-sector
+     * flag (0x4F) reads 1: the flashers (boot block 0x100F07DC, main 0x10008154) query it and
+     * only then split the top 64 KiB into 8 KiB sectors. The upper 8 MiB (0x10800000, the
+     * companion-CPU image) is RAM. Erase/program time runs on the instruction time base
+     * (frn_clock_ns), like the reload timers, so a run is deterministic. */
+    {
+        DeviceState *fl = qdev_new(TYPE_PFLASH_CFI02);
+        qdev_prop_set_uint32(fl, "num-blocks0", 8);
+        qdev_prop_set_uint32(fl, "sector-length0", 0x2000);
+        qdev_prop_set_uint32(fl, "num-blocks1", 126);
+        qdev_prop_set_uint32(fl, "sector-length1", 0x10000);
+        qdev_prop_set_uint32(fl, "num-blocks2", 8);
+        qdev_prop_set_uint32(fl, "sector-length2", 0x2000);
+        qdev_prop_set_uint8(fl, "width", 2);
+        qdev_prop_set_uint8(fl, "mappings", 1);
+        qdev_prop_set_uint8(fl, "big-endian", 1);
+        qdev_prop_set_uint16(fl, "id0", 0x0004);      /* Fujitsu */
+        qdev_prop_set_uint16(fl, "id1", 0x227e);
+        qdev_prop_set_uint16(fl, "id2", 0x2202);
+        qdev_prop_set_uint16(fl, "id3", 0x2201);
+        qdev_prop_set_uint16(fl, "unlock-addr0", 0x555);
+        qdev_prop_set_uint16(fl, "unlock-addr1", 0x2aa);
+        qdev_prop_set_uint8(fl, "boot-flag", 1);
+        qdev_prop_set_string(fl, "name", "k10d.flash");
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(fl), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(fl), 0, K10D_ROM_BASE);
+        k10d_flash_mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(fl), 0);
+        pflash_cfi02_set_clock(PFLASH_CFI02(fl), frn_clock_ns);
+        memory_region_init_ram(rom, NULL, "k10d.rom.hi", K10D_ROM_SIZE / 2, &error_fatal);
+        memory_region_add_subregion(sysmem, K10D_ROM_BASE + K10D_ROM_SIZE / 2, rom);
+    }
 
     memory_region_init_ram(sdram, NULL, "k10d.sdram", K10D_SDRAM_SIZE,
                            &error_fatal);
@@ -775,8 +840,22 @@ static void k10d_init(MachineState *machine)
         error_report("k10d: supply the firmware with -bios FWDC162B.BIN");
         exit(1);
     }
-    sz = load_image_targphys(machine->firmware, K10D_ROM_BASE, K10D_ROM_SIZE,
-                             &error_fatal);
+    {
+        /* straight into the chip's storage: a bus write would be a flash command */
+        gchar *img = NULL; gsize len = 0;
+        if (!g_file_get_contents(machine->firmware, &img, &len, NULL)) {
+            sz = -1;
+        } else {
+            gsize lo = MIN(len, (gsize)K10D_ROM_SIZE / 2);
+            memcpy(memory_region_get_ram_ptr(k10d_flash_mr), img, lo);
+            if (len > lo) {
+                memcpy(memory_region_get_ram_ptr(rom), img + lo,
+                       MIN(len - lo, (gsize)K10D_ROM_SIZE / 2));
+            }
+            sz = len;
+            g_free(img);
+        }
+    }
     if (sz < 0) {
         error_report("k10d: could not load firmware '%s'", machine->firmware);
         exit(1);
@@ -788,7 +867,10 @@ static void k10d_init(MachineState *machine)
     /* Host pointers for the interpreter's fast paths (target/frn/op_helper.c): plain RAM
      * regions with no device overlays inside them. */
     k10d_host_lowram = memory_region_get_ram_ptr(lowram);
-    k10d_host_rom = memory_region_get_ram_ptr(rom);
+    k10d_host_rom = memory_region_get_ram_ptr(k10d_flash_mr);
+    k10d_host_rom_hi = memory_region_get_ram_ptr(rom);
+    k10d_flash_orig = g_memdup2(k10d_host_rom, K10D_FLASH_SIZE);
+    if (getenv("FRN_FLASH_SAVE")) atexit(k10d_flash_save);
     k10d_host_sdram = memory_region_get_ram_ptr(sdram);
     k10d_host_wram = memory_region_get_ram_ptr(wram);
 

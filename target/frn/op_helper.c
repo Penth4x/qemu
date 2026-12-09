@@ -17,7 +17,6 @@
 #include "accel/tcg/cpu-ldst.h"
 #include "k10d_cpucom.h"
 #include "k10d_subcpu.h"
-#include "k10d_flash.h"
 #include "k10d_imgproc.h"
 #include "k10d_capture.h"
 #include "system/runstate.h"
@@ -28,11 +27,16 @@
  * each fetch and load was the dominant cost. Only ROM (0x10000000, 16 MiB), SDRAM
  * (0x80000000, 256 MiB) and work RAM (0x6a000000, 1 MiB) use this; all device models and
  * debug hooks still run before the load. */
-extern uint8_t *k10d_host_lowram, *k10d_host_rom, *k10d_host_sdram, *k10d_host_wram;
+extern uint8_t *k10d_host_lowram, *k10d_host_rom, *k10d_host_rom_hi, *k10d_host_sdram, *k10d_host_wram;
+extern int k10d_flash_array_mode(void);
 static inline const uint8_t *frn_host(uint32_t a, unsigned n)
 {
     if (a - 0x80000000u <= 0x10000000u - n) return k10d_host_sdram ? k10d_host_sdram + (a - 0x80000000u) : NULL;
-    if (a - 0x10000000u <= 0x01000000u - n) return k10d_host_rom ? k10d_host_rom + (a - 0x10000000u) : NULL;
+    /* ROM window: the low 8 MiB may be an emulated flash chip (FRN_PFLASH) -- while it is in a
+     * command / status / CFI mode its reads must go through the device, not the backing store */
+    if (a - 0x10000000u <= 0x00800000u - n)
+        return k10d_host_rom && k10d_flash_array_mode() ? k10d_host_rom + (a - 0x10000000u) : NULL;
+    if (a - 0x10800000u <= 0x00800000u - n) return k10d_host_rom_hi ? k10d_host_rom_hi + (a - 0x10800000u) : NULL;
     if (a - 0x6a000000u <= 0x00100000u - n) return k10d_host_wram ? k10d_host_wram + (a - 0x6a000000u) : NULL;
     return NULL;
 }
@@ -1222,6 +1226,14 @@ static inline void frn_ft_mem(char kind, uint32_t a, uint32_t v, int sz)
 static long frn_tmr_deadline[4];
 static uint8_t frn_tmr_run[4], frn_tmr_uf[4];
 static long frn_tmr_ipt = -1;
+/* Nanoseconds on the machine's instruction time base (1 insn = FRN_TMR_IPT^-1 ticks of 33 MHz);
+ * the main flash chip times erase/program on it (hw/frn/k10d.c), so runs stay deterministic. */
+int64_t frn_clock_ns(void)
+{
+    if (frn_tmr_ipt < 0) { const char *s = getenv("FRN_TMR_IPT"); frn_tmr_ipt = s ? strtol(s, NULL, 0) : 1;
+                           if (frn_tmr_ipt < 1) frn_tmr_ipt = 1; }
+    return (int64_t)frn_ic * 1000 / (33 * frn_tmr_ipt);
+}
 static void frn_tmr_poll(CPUFRNState *e, int ch)
 {
     if (!frn_tmr_run[ch] || frn_ic < frn_tmr_deadline[ch]) return;
@@ -1453,7 +1465,6 @@ static inline void wr8_raw(CPUFRNState *e, uint32_t a, uint32_t v)
         k10d_img_env = e; k10d_cap_set_mem(k10d_img_ld8, k10d_img_st8);
         k10d_cap_write8(a, v & 0xffu, e->pc, frn_tr_out ? frn_tr_out : stderr);
     }
-    if ((a >> 24) == 0x10 && k10d_flash_write(e, a, v, 1)) { frn_wr_watch(e, a, v); return; }
     frn_ft_mem('W', a, v, 1);
     frn_wr_hist(a);
     frn_wr_watch(e, a, v);
@@ -1652,7 +1663,6 @@ static void frn_dma_d60_start(CPUFRNState *e)
 }
 static inline void wr16_raw(CPUFRNState *e, uint32_t a, uint32_t v)
 {
-    if ((a >> 24) == 0x10 && k10d_flash_write(e, a, v, 2)) { frn_wr_watch(e, a, v); return; }
     if (a < 0x50) { wr8(e, a, v >> 8); wr8(e, a + 1, v); return; }
     frn_ft_mem('W', a, v, 2);
     frn_wr_hist(a); frn_wr_watch(e, a, v);
@@ -1690,8 +1700,8 @@ uint64_t frn_lcd_writes;      /* debug: count of LCD-reg writes */
 uint32_t frn_lcd_scanout;     /* debug: scanout base once programmed */
 static inline void wr32_raw(CPUFRNState *e, uint32_t a, uint32_t v)
 {
-    if ((a >> 24) == 0x10 && k10d_flash_enabled()) {
-        k10d_flash_write(e, a, v >> 16, 2); k10d_flash_write(e, a + 2, v & 0xffff, 2); frn_wr_watch(e, a, v); return; }
+    /* the main flash chip (hw/frn/k10d.c) has a 16-bit bus: a word store is two bus cycles */
+    if (a - 0x10000000u < 0x00800000u) { wr16_raw(e, a, v >> 16); wr16_raw(e, a + 2, v & 0xffff); return; }
     if (a < 0x50) { wr8(e, a, v >> 24); wr8(e, a + 1, v >> 16);
                     wr8(e, a + 2, v >> 8); wr8(e, a + 3, v); return; }
     frn_ft_mem('W', a, v, 4);
@@ -2418,6 +2428,15 @@ static void frn_interp_one(CPUFRNState *env)
                   fflush(NULL); exit(0); } }
           ring[ri % 64][0] = env->pc; ring[ri % 64][1] = r[4]; ring[ri % 64][2] = env->rp; ri++;
       } }
+    /* FRN_EXIT_PC=<hex>[,<hex>...]: exit cleanly (atexit handlers run: FRN_FLASH_SAVE, traces) when
+     * PC reaches one of them -- e.g. 0x100F089E, the boot block's final halt after a raw-SD
+     * reflash (or a failed stage 2), so a test does not have to wait for a timeout. */
+    { static int xi = 0, xn = 0; static uint32_t xpc[8];
+      if (!xi) { xi = 1; const char *s = getenv("FRN_EXIT_PC");
+                 while (s && *s && xn < 8) { char *e; xpc[xn++] = (uint32_t)strtoul(s, &e, 16);
+                                             s = (*e == ',') ? e + 1 : NULL; } }
+      for (int i = 0; i < xn; i++) if (env->pc == xpc[i]) {
+          fprintf(stderr, "[exit] pc 0x%08x reached at ic=%ld\n", env->pc, frn_ic); exit(0); } }
     /* FRN_PCLOG=<hex>: print ic + r4..r7 every time PC hits <hex> (function entry logger).
      * The LAST line before a derail is the fatal invocation's incoming args. */
     { static int pl=0; static uint32_t plpc=0;
@@ -2544,7 +2563,6 @@ static void frn_interp_one(CPUFRNState *env)
     if (k10d_subcpu_enabled()) k10d_subcpu_tick();    /* 0xC0000 companion FR core */
     else k10d_cpucom_tick();                          /* timed companion-CPU messages */
     frn_input_step(env, pc);                          /* FRN_INPUT: state-triggered keys */
-    k10d_flash_tick();                                /* deferred flash image save */
     { /* FRN_DUMP_REG: once at ic 120M, dump the companion response registry (0x80048318, 255 ptrs)
        * so candidate vs stock can be diffed for a DROPPED handler registration. */
       static int _rd=-1; if(_rd<0) _rd=getenv("FRN_DUMP_REG")?0:1;

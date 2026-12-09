@@ -2,3 +2,4 @@ config FRN_K10D
     bool
     default y
     depends on FRN
+    select PFLASH_CFI02
