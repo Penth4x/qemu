@@ -1204,7 +1204,11 @@ static inline uint32_t rd32_raw(CPUFRNState *e, uint32_t a);
 static inline void wr8_raw(CPUFRNState *e, uint32_t a, uint32_t v);
 static inline void wr16_raw(CPUFRNState *e, uint32_t a, uint32_t v);
 static inline void wr32_raw(CPUFRNState *e, uint32_t a, uint32_t v);
+/* FR data accesses ignore the low address bits below the access size (halfword: bit 0, word: bits
+ * 1-0) -- an sth to an odd address writes the aligned halfword. Instruction-stream reads (IFETCH,
+ * etr_nest raised: ldi:32's immediate sits at pc+2) are not aligned. */
 #define ETR_RD(W) static inline uint32_t rd##W(CPUFRNState *e, uint32_t a) { \
+    if (!etr_nest) a &= ~(uint32_t)(W / 8 - 1); \
     etr_nest++; uint32_t v = rd##W##_raw(e, a); etr_nest--; \
     if (unlikely(etr_on > 0) && frn_main_active && !etr_nest) etr_mem(e, 0, W / 8, a, v); return v; }
 static void etr_taskvar(CPUFRNState *e) {
@@ -1214,6 +1218,7 @@ static void etr_taskvar(CPUFRNState *e) {
     etr_tvcur = cur; uint8_t *q = etr_room(3); q[0] = 0x32; uint16_t c16 = cur; memcpy(q + 1, &c16, 2);
 }
 #define ETR_WR(W) static inline void wr##W(CPUFRNState *e, uint32_t a, uint32_t v) { \
+    if (!etr_nest) a &= ~(uint32_t)(W / 8 - 1); \
     if (unlikely(etr_on > 0) && frn_main_active && !etr_nest) etr_mem(e, 1, W / 8, a, W == 32 ? v : v & ((1u << W) - 1)); \
     etr_nest++; wr##W##_raw(e, a, v); etr_nest--; \
     if (unlikely(etr_on > 0) && frn_main_active && !etr_nest && a < etr_tv + etr_tvsz && a + W / 8 > etr_tv) etr_taskvar(e); }
@@ -3377,7 +3382,9 @@ void HELPER(frn_interp)(CPUFRNState *env)
             for (owed += batch; owed >= ratio; owed -= ratio) {
                 c->icount++;
                 frn_take_ext_irq(c);
-                if (unlikely(pclog > 0)) {
+                static long long pcfrom = -1;   /* FRN_COMPANION_PCLOG_FROM=n: start at its instruction n */
+                if (pcfrom < 0) { const char *f = getenv("FRN_COMPANION_PCLOG_FROM"); pcfrom = f ? atoll(f) : 0; }
+                if (unlikely(pclog > 0) && (long long)c->icount >= pcfrom) {
                     pclog--;
                     fprintf(stderr, "[companion] #%llu pc 0x%05x sp 0x%05x r4 %08x r12 %08x ilm %u i %u\n",
                             (unsigned long long)c->icount, c->pc, c->regs[15], c->regs[4], c->regs[12],
