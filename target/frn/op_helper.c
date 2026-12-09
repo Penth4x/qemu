@@ -1046,7 +1046,9 @@ static uint32_t etr_tv = 0x6a003758u, etr_tvsz = 2, etr_tvcur = 0xffffffffu;
 static int      etr_regs;
 #define ETR_CAP (64u << 20)
 static void etr_flush(void) { if (etr_fp && etr_len) { fwrite(etr_buf, 1, etr_len, etr_fp); etr_len = 0; } if (etr_fp) fflush(etr_fp); }
-static void etr_sig(int sig) { etr_flush(); signal(sig, SIG_DFL); raise(sig); }
+static void ar_dump(void);
+/* SIG_DFL + raise skips atexit handlers, so write every pending output here */
+static void etr_sig(int sig) { etr_flush(); ar_dump(); signal(sig, SIG_DFL); raise(sig); }
 static void etr_init(void) {
     const char *f = getenv("FRN_ETRACE");
     etr_on = 0;
