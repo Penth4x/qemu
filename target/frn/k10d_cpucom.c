@@ -150,9 +150,15 @@ static void parse_late(void)
 #define KEY_RING 16
 static uint8_t key_ring[KEY_RING][9];
 static volatile unsigned key_w, key_r;
+int k10d_companion_enabled(void);
+void k10d_companion_post_key_record(const uint8_t *rec);
 void k10d_cpucom_post_key_record(const uint8_t *payload9);
 void k10d_cpucom_post_key_record(const uint8_t *payload9)
 {
+    if (k10d_companion_enabled()) {
+        k10d_companion_post_key_record(payload9);
+        return;
+    }
     if (k10d_subcpu_enabled()) {
         k10d_subcpu_post_key_record(payload9);
         return;

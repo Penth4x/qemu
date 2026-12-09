@@ -41,6 +41,7 @@ void k10d_companion_link_txn_start(void);
 void k10d_companion_link_tx(uint8_t byte);
 void k10d_companion_link_clock(void);
 uint8_t k10d_companion_link_rx(void);
+int k10d_companion_link_busy(void);
 int k10d_companion_link_irq31(void);
 int k10d_companion_link_irq30(void);
 static inline const uint8_t *frn_host(uint32_t a, unsigned n)
@@ -1569,7 +1570,7 @@ static inline uint32_t rd16_raw(CPUFRNState *e, uint32_t a)
         return r; } }
     if (a == SPI_STATUS) { frn_spi_init();
         uint32_t r = cpu_lduw_be_data(e, a);
-        if (k10d_companion_env) return r & ~0x0400u;   /* companion link: the exchange happens at the clock */
+        if (k10d_companion_env) return (r & ~0x0400u) | (k10d_companion_link_busy() ? 0x0400u : 0);   /* BUSY until the companion clocks */
         if (frn_spi_on) r &= ~0x0400u;   /* black-box DSP: transfer completes instantly (busy clear) */
         /* Hold BUSY for N status reads after each start (FRN_SPI_BUSY=N, default 20;
          * 0 = instant completion). Real transfers take time; while BUSY the firmware

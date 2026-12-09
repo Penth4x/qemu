@@ -28,6 +28,7 @@ void k10d_companion_tick(void);                       /* one companion instructi
 void k10d_companion_extint(int bank, int ch, int level);  /* external interrupt pin */
 void k10d_companion_set_pin(int port, int bit, int level);  /* port input pin */
 void k10d_companion_button_row(int row, uint8_t active_low);  /* switch-matrix row 0-2 */
+void k10d_companion_post_key_record(const uint8_t *rec);  /* 9-byte switch record */
 
 /* the main CPU's side of the link (target/frn/op_helper.c) */
 uint8_t k10d_companion_link_lines(uint8_t stored);   /* main reads 0x50000106 */
@@ -36,6 +37,7 @@ void k10d_companion_link_txn_start(void);
 void k10d_companion_link_tx(uint8_t byte);
 void k10d_companion_link_clock(void);
 uint8_t k10d_companion_link_rx(void);
+int k10d_companion_link_busy(void);                   /* main SPI status BUSY */
 int k10d_companion_link_irq31(void);                  /* read-and-clear */
 int k10d_companion_link_irq30(void);
 
