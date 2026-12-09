@@ -42,6 +42,7 @@ void k10d_companion_link_tx(uint8_t byte);
 void k10d_companion_link_clock(void);
 uint8_t k10d_companion_link_rx(void);
 int k10d_companion_link_busy(void);
+int k10d_companion_main_power(void);
 int k10d_companion_link_irq31(void);
 int k10d_companion_link_irq30(void);
 static inline const uint8_t *frn_host(uint32_t a, unsigned n)
@@ -3359,7 +3360,10 @@ void HELPER(frn_interp)(CPUFRNState *env)
     if (batch < 0) { const char *b = getenv("FRN_BATCH"); batch = b ? atoi(b) : 64; if (batch < 1) batch = 1; }
     if (env->board_main) {
         frn_main_active = 1;
-        for (int i = 0; i < batch; i++) { env->icount++; frn_interp_one(env); }
+        /* with the companion MCU modelled, the main CPU only runs once the companion has powered it
+         * (port D bit 0); until then only the companion's time passes */
+        if (!k10d_companion_env || k10d_companion_main_power())
+            for (int i = 0; i < batch; i++) { env->icount++; frn_interp_one(env); }
         if (k10d_companion_env) {
             /* the companion MCU (hw/frn/k10d_companion.c): one instruction per four main ones,
              * stepped here so both stay on the instruction time base (deterministic) */

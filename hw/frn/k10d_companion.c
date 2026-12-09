@@ -314,10 +314,21 @@ static void brd_port_written(uint32_t a)
             if ((brd_asic_reg | brd_p0_prev) & 0x10) brd_asic[r] = (brd_asic[r] & 0x0f) | nib << 4;
             else brd_asic[r] = (brd_asic[r] & 0xf0) | nib;
             if (r == 0x0e) brd_af_busy = 40;
+            if (getenv("FRN_COMPANION_PWRLOG"))
+                fprintf(stderr, "[companion] asic reg %x <- %02x at %llu\n", r, brd_asic[r],
+                        (unsigned long long)(k10d_companion_env ? k10d_companion_env->icount : 0));
         }
     }
     brd_p0_prev = p0;
     brd_p2_prev = p2;
+    if (getenv("FRN_COMPANION_PWRLOG") && a != 0 && a != 0x400) {
+        static uint8_t last[16]; uint32_t port = a & 0xf;
+        uint8_t out = sub_io[port] & sub_io[0x400 + port];
+        if (out != last[port] && port != 0)
+            fprintf(stderr, "[companion] port %x out %02x (ddr %02x) at %llu\n", port, out, sub_io[0x400 + port],
+                    (unsigned long long)(k10d_companion_env ? k10d_companion_env->icount : 0));
+        last[port] = out;
+    }
 }
 
 /* the level of each input pin of a port, as the board drives it */
@@ -353,6 +364,14 @@ static void brd_init(void)
     memset(sub_pin_in, 0xff, sizeof(sub_pin_in));
     sub_pin_in[1] = 0xfb;
     sub_pin_in[5] &= ~0x07;
+    /* FRN_COMPANION_PINS=port:value,... overrides input pin levels (hex port 0-F, byte value) */
+    for (const char *e = getenv("FRN_COMPANION_PINS"); e && *e; ) {
+        char *x; long port = strtol(e, &x, 16);
+        if (*x != ':') break;
+        long val = strtol(x + 1, &x, 0);
+        if (port >= 0 && port < 16) sub_pin_in[port] = val;
+        e = (*x == ',') ? x + 1 : x;
+    }
     memset(brd_asic, 0xff, sizeof(brd_asic));
     brd_asic[3] &= ~0x90;                                      /* power OK, AC adapter */
     brd_eeprom[0x3e0] = brd_eeprom[0x3e1] = brd_eeprom[0x3e2] = 0x0505;
@@ -450,6 +469,13 @@ uint8_t k10d_companion_link_rx(void) { return lk_main_rx; }
  * raising request, then reads the byte -- so it is set from the main's data write until the
  * companion's clock has shifted the byte */
 int k10d_companion_link_busy(void) { return lk_main_busy; }
+
+/* The main CPU's power: the program drives port D bit 0 high (DDRD/PDRD bit 0, 0x000E7B0C) when it
+ * powers the main processor up. Until then the main CPU does not run. */
+int k10d_companion_main_power(void)
+{
+    return (sub_io[0x0D] & sub_io[0x40D] & 0x01) != 0;
+}
 
 int k10d_companion_link_irq31(void) { int r = lk_irq31; lk_irq31 = false; return r; }
 int k10d_companion_link_irq30(void) { int r = lk_irq30; lk_irq30 = false; return r; }
