@@ -93,6 +93,7 @@ struct PFlashCFI02 {
     uint16_t unlock_addr1;
     uint8_t cfi_table[0x50];
     uint8_t boot_flag;     /* CFI 0x4F: top/bottom boot sector flag (AMD extended query v1.1) */
+    bool cfi_reset_to_array; /* reset in CFI-from-autoselect mode goes to read array, not autoselect */
     QEMUTimer timer;
     /*
      * Optional board clock (pflash_cfi02_set_clock): when set, erase/program timing runs on it
@@ -521,7 +522,7 @@ static void pflash_write(void *opaque, hwaddr offset, uint64_t value,
     if (pfl->cmd != 0xA0) {
         /* Reset does nothing during chip erase and sector erase. */
         if (cmd == 0xF0 && pfl->cmd != 0x10 && pfl->cmd != 0x30) {
-            if (pfl->wcycle == WCYCLE_AUTOSELECT_CFI) {
+            if (pfl->wcycle == WCYCLE_AUTOSELECT_CFI && !pfl->cfi_reset_to_array) {
                 /* Return to autoselect mode. */
                 pfl->wcycle = 3;
                 pfl->cmd = 0x90;
@@ -1043,6 +1044,7 @@ static const Property pflash_cfi02_properties[] = {
     DEFINE_PROP_UINT16("unlock-addr0", PFlashCFI02, unlock_addr0, 0),
     DEFINE_PROP_UINT16("unlock-addr1", PFlashCFI02, unlock_addr1, 0),
     DEFINE_PROP_UINT8("boot-flag", PFlashCFI02, boot_flag, 0),
+    DEFINE_PROP_BOOL("cfi-reset-to-array", PFlashCFI02, cfi_reset_to_array, false),
     DEFINE_PROP_STRING("name", PFlashCFI02, name),
 };
 

@@ -756,6 +756,10 @@ static void k10d_init(MachineState *machine)
         qdev_prop_set_uint8(fl, "width", 2);
         qdev_prop_set_uint8(fl, "mappings", 1);
         qdev_prop_set_uint8(fl, "big-endian", 1);
+        /* the update driver reads the ID and CFI (0x90, then 0x98) and sends ONE reset before erasing:
+         * on this chip that reset returns to read array (with the datasheet's "back to autoselect"
+         * the erase's first unlock cycle is swallowed and the sector is never erased) */
+        qdev_prop_set_bit(fl, "cfi-reset-to-array", true);
         qdev_prop_set_uint16(fl, "id0", 0x0004);      /* Fujitsu */
         qdev_prop_set_uint16(fl, "id1", 0x227e);
         qdev_prop_set_uint16(fl, "id2", 0x2202);
