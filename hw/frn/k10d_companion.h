@@ -38,6 +38,7 @@ void k10d_companion_link_tx(uint8_t byte);
 void k10d_companion_link_clock(void);
 uint8_t k10d_companion_link_rx(void);
 int k10d_companion_link_busy(void);                   /* main SPI status BUSY */
+int k10d_companion_main_power(void);                  /* port D bit 0: main CPU powered */
 int k10d_companion_link_irq31(void);                  /* read-and-clear */
 int k10d_companion_link_irq30(void);
 
