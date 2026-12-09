@@ -24,6 +24,7 @@ void k10d_companion_uart_rx(int ch, uint8_t byte);
 int k10d_companion_enabled(void);
 void k10d_companion_init(const char *cpu_type, const uint8_t *image, size_t image_len);
 const uint8_t *k10d_companion_flash(void);   /* its 256 KiB internal flash, or NULL */
+int k10d_companion_flash_dirty(void);          /* programmed/erased since power-on */
 void k10d_companion_tick(void);                       /* one companion instruction elapsed */
 void k10d_companion_extint(int bank, int ch, int level);  /* external interrupt pin */
 void k10d_companion_set_pin(int port, int bit, int level);  /* port input pin */

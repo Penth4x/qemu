@@ -487,8 +487,11 @@ static void lk_port_a_changed(void)
     if ((rise & 0x40) && getenv("FRN_COMPANION_UARTLOG"))
         fprintf(stderr, "[companion] link busy rises (main req %d, in txn %d) -> vec31 %s\n",
                 !!(lk_main_lines & 0x40), lk_in_txn, (!(lk_main_lines & 0x40) && !lk_in_txn) ? "yes" : "no");
-    if ((rise & 0x40) && !(lk_main_lines & 0x40) && !lk_in_txn) lk_irq31 = true;
+    if ((rise & 0x40) && !(lk_main_lines & 0x40)) lk_irq31 = true;
     if (rise & 0x80) lk_irq30 = true;
+    if (((pa ^ lk_pa_prev) & 0x80) && getenv("FRN_COMPANION_UARTLOG"))
+        fprintf(stderr, "[companion] link ack line %s at %llu\n", (pa & 0x80) ? "rises" : "falls",
+                (unsigned long long)(k10d_companion_env ? k10d_companion_env->icount : 0));
     lk_pa_prev = pa;
 }
 
@@ -767,11 +770,80 @@ static void sub_io_write(void *o, hwaddr off, uint64_t v, unsigned size)
     for (unsigned i = 0; i < size; i++) sub_wr8(off + i, v >> (8 * (size - 1 - i)));
 }
 
-/* flash control (0x7000 FLCR, 0x7004 FLWC): wait states only, so far */
+/*
+ * Internal flash (MB91F36x, 256 KiB): FLCR at 0x7000 (bit 6 RDY, bit 1 WE), FLWC 0x7004 (wait
+ * states). Programming is by 16-bit command writes into the flash while WE is set: unlock 0xAA to
+ * 0x000D5556 and 0x55 to 0x000CAAAA, then 0xA0 + one half-word (programs: AND), or 0x80 + unlock +
+ * 0x30 at a sector address (erases that sector's half of the two interleaved 16-bit banks: lanes +0
+ * or +2 of each 4 bytes); 0xF0 resets. Sectors: 0xC0000 128K, 0xE0000 64K, 0xF0000 16K, 0xF4000 16K,
+ * 0xF8000 32K (the program's table at 0x000F897C). Operations complete at once (RDY reads 1).
+ */
+static int sub_fl_state;
+static bool sub_fl_dirty;
+
+static void sub_fl_sector(uint32_t a, uint32_t *base, uint32_t *len)
+{
+    if (a < 0xE0000u)      { *base = 0xC0000u; *len = 0x20000u; }
+    else if (a < 0xF0000u) { *base = 0xE0000u; *len = 0x10000u; }
+    else if (a < 0xF4000u) { *base = 0xF0000u; *len = 0x04000u; }
+    else if (a < 0xF8000u) { *base = 0xF4000u; *len = 0x04000u; }
+    else                   { *base = 0xF8000u; *len = 0x08000u; }
+}
+
+static uint64_t sub_flash_read(void *o, hwaddr off, unsigned size)
+{
+    const uint8_t *p = (const uint8_t *)memory_region_get_ram_ptr(&sub_flash) + off;
+    uint64_t v = 0;
+    for (unsigned i = 0; i < size; i++) v = (v << 8) | p[i];
+    return v;
+}
+
+static void sub_flash_write(void *o, hwaddr off, uint64_t v, unsigned size)
+{
+    uint8_t *rom = memory_region_get_ram_ptr(&sub_flash);
+    uint32_t a = (SUB_FLASH_BASE + off) & ~1u, d = (size == 1) ? v : (v >> (8 * (size - 2))) & 0xffff;
+    if (!(sub_flctl_store[0] & 0x02)) return;                 /* WE off: the array is read-only */
+    switch (sub_fl_state) {
+    case 0: case 3:
+        if ((d & 0xff) == 0xf0) { sub_fl_state = 0; break; }
+        sub_fl_state = (a == 0xD5556u && (d & 0xff) == 0xaa) ? sub_fl_state + 1 : 0;
+        break;
+    case 1: case 4:
+        sub_fl_state = (a == 0xCAAAAu && (d & 0xff) == 0x55) ? sub_fl_state + 1 : 0;
+        break;
+    case 2:
+        sub_fl_state = (a == 0xD5556u && (d & 0xff) == 0xa0) ? 10 :
+                       (a == 0xD5556u && (d & 0xff) == 0x80) ? 3 : 0;
+        break;
+    case 5:
+        if ((d & 0xff) == 0x30) {
+            uint32_t sb, sl;
+            sub_fl_sector(a, &sb, &sl);
+            for (uint32_t x = a & 2; x < sl; x += 4) { rom[sb - SUB_FLASH_BASE + x] = 0xff; rom[sb - SUB_FLASH_BASE + x + 1] = 0xff; }
+            sub_fl_dirty = true;
+        }
+        sub_fl_state = 0;
+        break;
+    case 10:
+        rom[a - SUB_FLASH_BASE] &= d >> 8;
+        rom[a - SUB_FLASH_BASE + 1] &= d & 0xff;
+        sub_fl_dirty = true;
+        sub_fl_state = 0;
+        break;
+    default:
+        sub_fl_state = 0;
+    }
+}
+
+static const MemoryRegionOps sub_flash_ops = {
+    .read = sub_flash_read, .write = sub_flash_write, .endianness = DEVICE_BIG_ENDIAN,
+    .valid.min_access_size = 1, .valid.max_access_size = 4,
+};
+
 static uint64_t sub_flctl_read(void *o, hwaddr off, unsigned size)
 {
     uint64_t v = 0;
-    for (unsigned i = 0; i < size; i++) v = (v << 8) | sub_flctl_store[off + i];
+    for (unsigned i = 0; i < size; i++) v = (v << 8) | (sub_flctl_store[off + i] | (off + i == 0 ? 0x40 : 0));
     return v;
 }
 static void sub_flctl_write(void *o, hwaddr off, uint64_t v, unsigned size)
@@ -828,7 +900,8 @@ void k10d_companion_init(const char *cpu_type, const uint8_t *image, size_t imag
     memory_region_add_subregion(&sub_root, SUB_FLCTL_BASE, &sub_flctl);
     memory_region_init_ram(&sub_ram, NULL, "k10d.companion.ram", SUB_RAM_SIZE, &error_fatal);
     memory_region_add_subregion(&sub_root, SUB_RAM_BASE, &sub_ram);
-    memory_region_init_ram(&sub_flash, NULL, "k10d.companion.flash", SUB_FLASH_SIZE, &error_fatal);
+    memory_region_init_rom_device(&sub_flash, NULL, &sub_flash_ops, NULL, "k10d.companion.flash",
+                                  SUB_FLASH_SIZE, &error_fatal);
     memory_region_add_subregion(&sub_root, SUB_FLASH_BASE, &sub_flash);
     memcpy(memory_region_get_ram_ptr(&sub_flash), image + SUB_IMG_OFFSET, SUB_FLASH_SIZE);
 
@@ -855,3 +928,5 @@ const uint8_t *k10d_companion_flash(void)
 {
     return k10d_companion_env ? memory_region_get_ram_ptr(&sub_flash) : NULL;
 }
+
+int k10d_companion_flash_dirty(void) { return sub_fl_dirty; }
