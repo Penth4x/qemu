@@ -3367,7 +3367,9 @@ void HELPER(frn_interp)(CPUFRNState *env)
             frn_main_active = 0;
             static long pclog = -1;   /* FRN_COMPANION_PCLOG=n: log its first n instructions */
             if (pclog < 0) { const char *pl = getenv("FRN_COMPANION_PCLOG"); pclog = pl ? strtol(pl, NULL, 0) : 0; }
-            for (owed += batch; owed >= 4; owed -= 4) {
+            static int ratio = -1;    /* FRN_COMPANION_RATIO: main instructions per companion one */
+            if (ratio < 0) { const char *rr = getenv("FRN_COMPANION_RATIO"); ratio = rr && atoi(rr) > 0 ? atoi(rr) : 4; }
+            for (owed += batch; owed >= ratio; owed -= ratio) {
                 c->icount++;
                 frn_take_ext_irq(c);
                 if (unlikely(pclog > 0)) {
