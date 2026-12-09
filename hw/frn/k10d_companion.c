@@ -111,6 +111,8 @@ static SubUart sub_uart[] = {
 };
 #define SUB_NUART ((int)(sizeof(sub_uart) / sizeof(sub_uart[0])))
 
+static void sub_irq_update(void);
+
 void k10d_companion_uart_peer(int ch, K10dCompanionUartPeer peer)
 {
     if (ch >= 0 && ch < SUB_NUART) sub_uart[ch].peer = peer;
@@ -122,6 +124,242 @@ void k10d_companion_uart_rx(int ch, uint8_t byte)
     if (ch < 0 || ch >= SUB_NUART) return;
     sub_uart[ch].rx = byte;
     sub_uart[ch].rdrf = true;
+}
+
+/*
+ * ---- the K10D board around the companion (external chips on its port pins) ----
+ *
+ * EEPROM: a 93C86 (1024 x 16, Microwire), protocol from the 93C86 datasheet: start bit, 2-bit
+ * opcode, 10-bit address, MSB first on DI at CLK rising edges; READ shifts a dummy 0 then 16 bits
+ * out on DO; EWEN/EWDS gate WRITE/ERASE/WRAL/ERAL, which complete at once (DO reads ready = 1).
+ * Wiring: CS = port 2 bit 2, CLK/DI/DO = port 0 bits 2/1/0. Contents: FRN_COMPANION_EEPROM=<2 KiB
+ * big-endian file>, else zero with words 0x3E0-0x3E2 = 0x0505 (mirror/shutter brake and reverse
+ * timings the program loads at 0x000E9E8A).
+ *
+ * Switch-matrix / power ASIC on a 4-bit bus over port 0 while the EEPROM is deselected: bits 0-3
+ * data, bit 4 high/low nibble, bit 5 rising = latch the register number (bits 0-4), bit 6 rising =
+ * write a nibble (port 0 bits 0-3 driven), bit 6 low with bits 0-3 input = read. Register 1 reads
+ * the button row selected by register 5 bits 6-4 (0x60 row 0, 0x50 row 1, 0x30 row 2; active low;
+ * row 0: bit 0 right, 1 left, 2 down, 3 up, 4 OK, 7 MENU). Register 3: bit 7 low = power OK, bit 4
+ * low = AC adapter, so the program powers the main CPU. A write to register 0x0E starts an AF
+ * sensor integration: port 5 bit 7 goes low until it is done.
+ * Port 0 bit 0 is pulled up as an input (normal boot, no service jig).
+ */
+static uint16_t brd_eeprom[1024];
+static int brd_ee_state, brd_ee_bits, brd_ee_out_bits, brd_ee_wen;
+static uint32_t brd_ee_in;
+static uint16_t brd_ee_out;
+static uint8_t brd_ee_do = 1;
+static uint8_t brd_asic[16], brd_asic_reg, brd_sw_row[3] = { 0xff, 0xff, 0xff };
+static uint8_t brd_p0_prev, brd_p2_prev;
+static int brd_af_busy;
+
+void k10d_companion_button_row(int row, uint8_t active_low)
+{
+    if (row >= 0 && row < 3) brd_sw_row[row] = active_low;
+}
+
+static void brd_ee_cmd_done(void)
+{
+    uint32_t op = (brd_ee_in >> 10) & 3, addr = brd_ee_in & 0x3ff;
+    brd_ee_state = 0;
+    if (op == 2) {                                             /* READ */
+        brd_ee_out = brd_eeprom[addr]; brd_ee_out_bits = 16; brd_ee_do = 0; brd_ee_state = 3;
+    } else if (op == 1) {                                      /* WRITE: 16 data bits follow */
+        brd_ee_state = 2; brd_ee_bits = 0;
+    } else if (op == 3) {                                      /* ERASE */
+        if (brd_ee_wen) brd_eeprom[addr] = 0xffff;
+        brd_ee_do = 1;
+    } else {                                                   /* 00: by address bits 9-8 */
+        switch (addr >> 8) {
+        case 0: brd_ee_wen = 0; break;                         /* EWDS */
+        case 3: brd_ee_wen = 1; break;                         /* EWEN */
+        case 2: if (brd_ee_wen) memset(brd_eeprom, 0xff, sizeof(brd_eeprom)); break;   /* ERAL */
+        case 1: brd_ee_state = 4; brd_ee_bits = 0; break;      /* WRAL: 16 data bits follow */
+        }
+        brd_ee_do = 1;
+    }
+}
+
+static void brd_ee_clock(int di)
+{
+    switch (brd_ee_state) {
+    case 0: if (di) { brd_ee_state = 1; brd_ee_in = 1; brd_ee_bits = 1; } break;   /* start bit */
+    case 1:
+        brd_ee_in = brd_ee_in << 1 | di;
+        if (++brd_ee_bits == 13) brd_ee_cmd_done();
+        break;
+    case 2: case 4: {                                          /* WRITE / WRAL data */
+        brd_ee_out = brd_ee_out << 1 | di;
+        if (++brd_ee_bits == 16) {
+            if (brd_ee_wen) {
+                if (brd_ee_state == 2) brd_eeprom[brd_ee_in & 0x3ff] = brd_ee_out;
+                else for (int i = 0; i < 1024; i++) brd_eeprom[i] = brd_ee_out;
+            }
+            brd_ee_state = 0; brd_ee_do = 1;
+        }
+        break;
+    }
+    case 3:                                                    /* READ: shift out MSB first */
+        if (brd_ee_out_bits > 0) { brd_ee_do = brd_ee_out >> 15; brd_ee_out <<= 1; brd_ee_out_bits--; }
+        else brd_ee_do = 0;
+        break;
+    }
+}
+
+/* a port latch or direction changed: drive the chips */
+static void brd_port_written(uint32_t a)
+{
+    uint8_t p0 = sub_io[0x00], p2 = sub_io[0x02];
+    int cs = p2 & 0x04;
+    if (cs && !(brd_p2_prev & 0x04)) { brd_ee_state = 0; brd_ee_do = 1; }   /* CS rising: new command */
+    if (cs) {
+        if ((p0 & 0x04) && !(brd_p0_prev & 0x04)) brd_ee_clock((p0 >> 1) & 1);
+    } else {
+        if ((p0 & 0x20) && !(brd_p0_prev & 0x20)) brd_asic_reg = brd_p0_prev & 0x1f;
+        if ((p0 & 0x40) && !(brd_p0_prev & 0x40) && (sub_io[0x400] & 0x0f)) {
+            uint8_t r = brd_asic_reg & 0x0f, nib = brd_p0_prev & 0x0f;
+            if ((brd_asic_reg | brd_p0_prev) & 0x10) brd_asic[r] = (brd_asic[r] & 0x0f) | nib << 4;
+            else brd_asic[r] = (brd_asic[r] & 0xf0) | nib;
+            if (r == 0x0e) brd_af_busy = 40;
+        }
+    }
+    brd_p0_prev = p0;
+    brd_p2_prev = p2;
+}
+
+/* the level of each input pin of a port, as the board drives it */
+static uint8_t brd_port_pins(uint32_t a)
+{
+    /* only ports 0-5, 7 and D have external inputs on this board; the others read back their own
+     * output latch (nothing drives them) */
+    if (!(a <= 5 || a == 7 || a == 0x0D)) return sub_io[a];
+    uint8_t pins = sub_pin_in[a];
+    if (a == 0) {
+        uint8_t p0 = sub_io[0x00];
+        pins |= 0x01;                                          /* P0.0 pull-up */
+        if (sub_io[0x02] & 0x04) {
+            pins = (pins & ~0x01) | (brd_ee_do & 1);
+        } else if (!(p0 & 0x40) && !(sub_io[0x400] & 0x0f)) {
+            uint8_t r = brd_asic_reg & 0x0f, v = brd_asic[r];
+            if (r == 1) {
+                uint8_t sel = brd_asic[5] & 0x70;
+                v = sel == 0x60 ? brd_sw_row[0] : sel == 0x50 ? brd_sw_row[1] : sel == 0x30 ? brd_sw_row[2] : v;
+            }
+            uint8_t nib = ((brd_asic_reg | p0) & 0x10) ? v >> 4 : v & 0x0f;
+            pins = (pins & 0xf0) | nib;
+        }
+    }
+    if (a == 5) pins = brd_af_busy ? (pins & ~0x80) : (pins | 0x80);
+    return pins;
+}
+
+static void brd_init(void)
+{
+    /* input pins idle high (pull-ups); port 1 bit 2 low = power switch ON; port 5 bits 0-2 are the
+     * main CPU's request/power/busy lines (low until it drives them) */
+    memset(sub_pin_in, 0xff, sizeof(sub_pin_in));
+    sub_pin_in[1] = 0xfb;
+    sub_pin_in[5] &= ~0x07;
+    memset(brd_asic, 0xff, sizeof(brd_asic));
+    brd_asic[3] &= ~0x90;                                      /* power OK, AC adapter */
+    brd_eeprom[0x3e0] = brd_eeprom[0x3e1] = brd_eeprom[0x3e2] = 0x0505;
+    const char *e = getenv("FRN_COMPANION_EEPROM");
+    FILE *f = e ? fopen(e, "rb") : NULL;
+    if (f) {
+        uint8_t b[2048];
+        size_t n = fread(b, 1, sizeof(b), f);
+        fclose(f);
+        for (size_t i = 0; i + 1 < n; i += 2) brd_eeprom[i / 2] = b[i] << 8 | b[i + 1];
+        fprintf(stderr, "[companion] EEPROM: %zu bytes from %s\n", n, e);
+    }
+    const char *bm = getenv("FRN_BOOT_MENU");                 /* hold MENU from power-on */
+    if (bm && atoi(bm)) brd_sw_row[0] &= ~0x80;
+}
+
+/*
+ * ---- the link to the main CPU ----
+ *
+ * Handshake lines (main GPIO byte 0x50000106): the main drives bits 5/6/7 (power / request / busy),
+ * which reach the companion as port 5 bits 1/0/2; the request also drives external interrupt bank 1
+ * channel 0 (vector 37). The companion drives port A bits 7/6 (power-ack / busy) back as main bits
+ * 0/1, and port 3 bit 0 (SO0, high at power-on while MENU is held) as main bit 3. A busy rising edge
+ * outside a transfer is the main's vector 31 (the companion has a message); a power-ack rising edge
+ * is the main's vector 30 (capture/release sync).
+ *
+ * Serial link: the companion's channel 3 (0xC0, clock-synchronous) clocks it. Per byte (measured on
+ * the lines): the companion raises busy, the main preloads its SPI data register (0x5c004043) and
+ * raises request; the companion's request interrupt loads its SODR, which clocks the byte -- its
+ * byte to the main, the main's preloaded byte into its SIDR; then busy drops, request drops. A transfer is "in progress" from the first byte until the
+ * companion re-arms its request interrupt (ENIR1 bit 0 written 1).
+ */
+static uint8_t lk_main_lines, lk_main_tx, lk_main_rx, lk_pa_prev;
+static bool lk_in_txn, lk_irq31, lk_irq30;
+
+static uint8_t lk_out(uint32_t a)               /* a port's driven output levels (DDR = 1 bits) */
+{
+    return sub_io[a] & sub_io[0x400 + a];
+}
+
+uint8_t k10d_companion_link_lines(uint8_t stored)
+{
+    uint8_t pa = lk_out(0x0A), v = stored & 0xf4;
+    if (pa & 0x80) v |= 0x01;
+    if (pa & 0x40) v |= 0x02;
+    if (lk_out(0x03) & 0x01) v |= 0x08;
+    static int last = -1;
+    if (getenv("FRN_COMPANION_UARTLOG") && v != last)
+        fprintf(stderr, "[companion] link main reads lines 0x%02x (pa out 0x%02x ddr 0x%02x)\n", v, pa, sub_io[0x40A]);
+    last = v;
+    return v;
+}
+
+void k10d_companion_link_main_write(uint8_t v)
+{
+    if (getenv("FRN_COMPANION_UARTLOG") && v != lk_main_lines)
+        fprintf(stderr, "[companion] link main writes lines 0x%02x\n", v);
+    lk_main_lines = v;
+    k10d_companion_set_pin(5, 0, (v >> 6) & 1);              /* request */
+    k10d_companion_set_pin(5, 1, (v >> 5) & 1);              /* power */
+    k10d_companion_set_pin(5, 2, (v >> 7) & 1);              /* busy */
+    k10d_companion_extint(1, 0, (v >> 6) & 1);
+}
+
+void k10d_companion_link_txn_start(void) { }
+
+/* the main's data write only preloads its shift register; the companion clocks the byte */
+void k10d_companion_link_tx(uint8_t byte)
+{
+    lk_main_tx = byte;
+}
+
+void k10d_companion_link_clock(void) { }
+
+/* channel 3's other end: the companion clocks a byte out of its SODR and the main's preloaded byte in */
+static uint8_t lk_xfer(void *opaque, uint8_t comp_tx)
+{
+    lk_main_rx = comp_tx;
+    lk_in_txn = true;
+    if (getenv("FRN_COMPANION_UARTLOG"))
+        fprintf(stderr, "[companion] link main->comp 0x%02x comp->main 0x%02x\n", lk_main_tx, comp_tx);
+    return lk_main_tx;
+}
+
+uint8_t k10d_companion_link_rx(void) { return lk_main_rx; }
+
+int k10d_companion_link_irq31(void) { int r = lk_irq31; lk_irq31 = false; return r; }
+int k10d_companion_link_irq30(void) { int r = lk_irq30; lk_irq30 = false; return r; }
+
+/* port A or its direction changed: edges on the lines to the main */
+static void lk_port_a_changed(void)
+{
+    uint8_t pa = lk_out(0x0A), rise = pa & ~lk_pa_prev;
+    if ((rise & 0x40) && getenv("FRN_COMPANION_UARTLOG"))
+        fprintf(stderr, "[companion] link busy rises (main req %d, in txn %d) -> vec31 %s\n",
+                !!(lk_main_lines & 0x40), lk_in_txn, (!(lk_main_lines & 0x40) && !lk_in_txn) ? "yes" : "no");
+    if ((rise & 0x40) && !(lk_main_lines & 0x40) && !lk_in_txn) lk_irq31 = true;
+    if (rise & 0x80) lk_irq30 = true;
+    lk_pa_prev = pa;
 }
 
 static int sub_iolog_left(void)
@@ -222,6 +460,7 @@ void k10d_companion_tick(void)
         if ((sub_io[u->base + 3] >> 6) == 2) { u->rx = in; u->rdrf = true; }   /* clock-synchronous */
         dirty = true;
     }
+    if (brd_af_busy) brd_af_busy--;
     if (dirty) sub_irq_update();
 }
 
@@ -229,7 +468,7 @@ static uint8_t sub_rd8(uint32_t a)
 {
     if (a < 0x10) {                                        /* PDR0-F; DDR at 0x400+ (1 = output) */
         uint8_t ddr = sub_io[0x400 + a];
-        return (sub_io[a] & ddr) | (sub_pin_in[a] & ~ddr);
+        return (sub_io[a] & ddr) | (brd_port_pins(a) & ~ddr);
     }
     for (int i = 0; i < SUB_NTMR; i++) {                   /* TMR: the running count; TRG reads 0 */
         SubTimer *t = &sub_tmr[i];
@@ -264,7 +503,12 @@ static void sub_wr8(uint32_t a, uint8_t v)
     for (int i = 0; i < SUB_NUART; i++) {
         SubUart *u = &sub_uart[i];
         if (a == u->base) { sub_io[a] = v & 0x07; sub_irq_update(); return; }   /* BDS RIE TIE */
-        if (a == u->base + 1) { u->tx = v; u->tdre = false; u->busy = SUB_UART_INSNS; sub_irq_update(); return; }
+        if (a == u->base + 1) {
+            u->tx = v; u->tdre = false;
+            u->busy = SUB_UART_INSNS;
+            sub_irq_update();
+            return;
+        }
     }
     if (a == 0x482) {                                      /* TBCR: TBIF write 0 clears, 1 keeps */
         sub_io[a] = (v & ~0x80) | ((v & 0x80) ? (sub_io[a] & 0x80) : 0);
@@ -278,6 +522,14 @@ static void sub_wr8(uint32_t a, uint8_t v)
     }
     if (a == 0x40 || a == 0xD0) { sub_io[a] &= v; sub_irq_update(); return; }   /* EIRR: write 0 clears */
     sub_io[a] = v;
+    if (a < 0x10 || (a >= 0x400 && a < 0x410)) brd_port_written(a);             /* PDR, DDR */
+    if (a == 0x0A || a == 0x40A) lk_port_a_changed();
+    if (a == 0xD1 && (v & 0x01) && lk_in_txn) {
+        /* the transfer is over; a busy edge it masked (the companion already has its reply) is
+         * announced now, while busy is still up and the main is not requesting */
+        lk_in_txn = false;
+        if ((lk_out(0x0A) & 0x40) && !(lk_main_lines & 0x40)) lk_irq31 = true;
+    }
     if ((a >= 0x440 && a < 0x470) || a == 0x41 || a == 0xD1) sub_irq_update();  /* ICR, ENIR */
 }
 
@@ -345,6 +597,8 @@ void k10d_companion_init(const char *cpu_type, const uint8_t *image, size_t imag
     if (cpi && atoi(cpi) > 0) sub_cpi = atoi(cpi);
     memset(sub_io + 0x440, 0x1f, 0x30);              /* ICRs reset to level 31 (disabled) */
     for (int i = 0; i < SUB_NUART; i++) sub_uart[i].tdre = true;   /* SSR reset 00001000B */
+    brd_init();
+    sub_uart[3].peer = (K10dCompanionUartPeer){ .xfer = lk_xfer };
     memory_region_init_io(&sub_flctl, NULL, &sub_flctl_ops, NULL, "k10d.companion.flctl",
                           SUB_FLCTL_SIZE);
     memory_region_add_subregion(&sub_root, SUB_FLCTL_BASE, &sub_flctl);
