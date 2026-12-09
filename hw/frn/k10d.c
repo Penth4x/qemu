@@ -22,6 +22,7 @@
 #include "k10d_sd.h"
 #include "k10d_subcpu.h"
 #include "hw/block/flash.h"
+#include "k10d_companion.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/frn/frn_env.h"   /* last: caches every getenv */
 uint8_t *k10d_host_lowram, *k10d_host_rom, *k10d_host_sdram, *k10d_host_wram;
@@ -853,6 +854,13 @@ static void k10d_init(MachineState *machine)
                        MIN(len - lo, (gsize)K10D_ROM_SIZE / 2));
             }
             sz = len;
+            /* FRN_COMPANION=1: the companion MCU as a second FR CPU, its program from this image */
+            if (k10d_companion_enabled() && k10d_subcpu_enabled()) {
+                error_report("k10d: FRN_COMPANION and FRN_SUBCPU are two models of the same chip;"
+                             " set one");
+                exit(1);
+            }
+            k10d_companion_init(machine->cpu_type, (const uint8_t *)img, len);
             g_free(img);
         }
     }
