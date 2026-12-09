@@ -20,6 +20,7 @@
 #include "k10d_imgproc.h"
 #include "k10d_capture.h"
 #include "system/runstate.h"
+#include "system/memory.h"
 #include "hw/frn/frn_env.h"   /* last: caches every getenv */
 
 /* Direct host access to the board's plain-RAM regions (hw/frn/k10d.c sets these). The
@@ -1207,9 +1208,22 @@ static inline void wr32_raw(CPUFRNState *e, uint32_t a, uint32_t v);
 /* FR data accesses ignore the low address bits below the access size (halfword: bit 0, word: bits
  * 1-0) -- an sth to an odd address writes the aligned halfword. Instruction-stream reads (IFETCH,
  * etr_nest raised: ldi:32's immediate sits at pc+2) are not aligned. */
+/* The main flash chip while it is out of read-array mode (command / status / CFI): read through the
+ * address space, not the softmmu TLB. Leaving romd mode flushes the TLB only when the CPU next leaves
+ * its execution loop (tcg_commit is deferred), and the interpreter can run long before that -- a page
+ * read just before an erase then keeps returning the (already erased) backing store instead of the
+ * chip's status, so a DQ7 poll sees "done" at once and the erase is aborted by the next command. */
+static uint32_t frn_flash_dev_rd(CPUFRNState *e, uint32_t a, int w)
+{
+    AddressSpace *as = env_cpu(e)->as;
+    return w == 8 ? address_space_ldub(as, a, MEMTXATTRS_UNSPECIFIED, NULL)
+         : w == 16 ? address_space_lduw_be(as, a, MEMTXATTRS_UNSPECIFIED, NULL)
+         : address_space_ldl_be(as, a, MEMTXATTRS_UNSPECIFIED, NULL);
+}
 #define ETR_RD(W) static inline uint32_t rd##W(CPUFRNState *e, uint32_t a) { \
     if (!etr_nest) a &= ~(uint32_t)(W / 8 - 1); \
-    etr_nest++; uint32_t v = rd##W##_raw(e, a); etr_nest--; \
+    etr_nest++; uint32_t v = unlikely(a - 0x10000000u < 0x00800000u) && e->board_main && !k10d_flash_array_mode() \
+        ? frn_flash_dev_rd(e, a, W) : rd##W##_raw(e, a); etr_nest--; \
     if (unlikely(etr_on > 0) && frn_main_active && !etr_nest) etr_mem(e, 0, W / 8, a, v); return v; }
 static void etr_taskvar(CPUFRNState *e) {
     uint32_t cur = etr_tvsz == 1 ? cpu_ldub_data(e, etr_tv) : etr_tvsz == 2 ? cpu_lduw_be_data(e, etr_tv)
@@ -1700,6 +1714,11 @@ static void frn_dma_d60_start(CPUFRNState *e)
 }
 static inline void wr16_raw(CPUFRNState *e, uint32_t a, uint32_t v)
 {
+    if (unlikely(a - 0x10000000u < 0x00800000u) && e->board_main) {     /* FRN_FLASH_WRLOG: main flash writes */
+        static int fl = -1; if (fl < 0) fl = getenv("FRN_FLASH_WRLOG") ? 1 : 0;
+        if (fl) fprintf(stderr, "[flashwr] 0x%06x = 0x%04x pc 0x%08x ic %llu\n", a - 0x10000000u, v & 0xffff, e->pc,
+                        (unsigned long long)e->icount);
+    }
     if (!e->board_main) { cpu_stw_be_data(e, a, v); return; }
     if (a < 0x50) { wr8(e, a, v >> 8); wr8(e, a + 1, v); return; }
     frn_ft_mem('W', a, v, 2);
