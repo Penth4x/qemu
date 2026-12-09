@@ -470,11 +470,15 @@ uint8_t k10d_companion_link_rx(void) { return lk_main_rx; }
  * companion's clock has shifted the byte */
 int k10d_companion_link_busy(void) { return lk_main_busy; }
 
-/* The main CPU's power: the program drives port D bit 0 high (DDRD/PDRD bit 0, 0x000E7B0C) when it
- * powers the main processor up. Until then the main CPU does not run. */
+/* The main CPU's start: the program drives port D bit 0 high (DDRD/PDRD bit 0, 0x000E7B0C) in the
+ * routine that powers the main processor up; the main CPU starts on that first rise. The pin later
+ * drops while the main keeps running (the language screen stays up on the camera), so it is not
+ * simply the main's supply -- what the later levels mean is not known, and they are ignored. */
 int k10d_companion_main_power(void)
 {
-    return (sub_io[0x0D] & sub_io[0x40D] & 0x01) != 0;
+    static bool started;
+    if (!started && (sub_io[0x0D] & sub_io[0x40D] & 0x01)) started = true;
+    return started;
 }
 
 int k10d_companion_link_irq31(void) { int r = lk_irq31; lk_irq31 = false; return r; }
