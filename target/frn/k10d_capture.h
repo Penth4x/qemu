@@ -1,7 +1,7 @@
 /*
  * K10D Milbeaut M-4 Capture, B2Y Develop, RAW (PEF/DNG) and JPEG Codec Model.
  *
- * Opt-in: active when FRN_SUBCPU=1 (dual-CPU mode) or FRN_CAP_MODEL=1, leaving
+ * Opt-in: active when FRN_CAP_MODEL=1, leaving
  * the default single-CPU path byte-for-byte identical to frn-publish.
  *
  * SPDX-License-Identifier: LGPL-2.0-or-later

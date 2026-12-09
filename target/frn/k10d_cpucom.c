@@ -53,7 +53,6 @@
  */
 #include "qemu/osdep.h"
 #include "k10d_cpucom.h"
-#include "k10d_subcpu.h"
 #include "hw/frn/frn_env.h"   /* last: caches every getenv */
 
 #define MAXMSG 80
@@ -157,10 +156,6 @@ void k10d_cpucom_post_key_record(const uint8_t *payload9)
 {
     if (k10d_companion_enabled()) {
         k10d_companion_post_key_record(payload9);
-        return;
-    }
-    if (k10d_subcpu_enabled()) {
-        k10d_subcpu_post_key_record(payload9);
         return;
     }
     unsigned w = key_w;

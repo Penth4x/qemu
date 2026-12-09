@@ -20,7 +20,6 @@
 #include "cpu.h"
 #include "k10d_display.h"
 #include "k10d_sd.h"
-#include "k10d_subcpu.h"
 #include "hw/block/flash.h"
 #include "k10d_companion.h"
 #include "hw/core/qdev-properties.h"
@@ -50,16 +49,14 @@ static void k10d_flash_save(void)
 {
     const char *p = getenv("FRN_FLASH_SAVE");
     const uint8_t *fl = memory_region_get_ram_ptr(k10d_flash_mr);
-    const uint8_t *sub = k10d_companion_enabled() ? k10d_companion_flash()
-                       : k10d_subcpu_enabled() ? k10d_subcpu_get_rom() : NULL;
-    int dirty = memcmp(fl, k10d_flash_orig, K10D_FLASH_SIZE) != 0 ||
-                (sub && (k10d_companion_enabled() ? k10d_companion_flash_dirty() : k10d_subcpu_rom_dirty()));
+    const uint8_t *sub = k10d_companion_enabled() ? k10d_companion_flash() : NULL;
+    int dirty = memcmp(fl, k10d_flash_orig, K10D_FLASH_SIZE) != 0 || (sub && k10d_companion_flash_dirty());
     FILE *f = (p && dirty) ? fopen(p, "wb") : NULL;
     if (!f) return;
     fwrite(fl, 1, K10D_FLASH_SIZE, f);
     fwrite(sub ? sub : k10d_host_rom_hi, 1, K10D_IMG_SIZE - K10D_FLASH_SIZE, f);
     fclose(f);
-    fprintf(stderr, "[flash] image saved to %s%s\n", p, sub ? " (main+subcpu)" : "");
+    fprintf(stderr, "[flash] image saved to %s%s\n", p, sub ? " (main+companion)" : "");
 }
 
 /*
@@ -855,12 +852,7 @@ static void k10d_init(MachineState *machine)
                        MIN(len - lo, (gsize)K10D_ROM_SIZE / 2));
             }
             sz = len;
-            /* FRN_COMPANION=1: the companion MCU as a second FR CPU, its program from this image */
-            if (k10d_companion_enabled() && k10d_subcpu_enabled()) {
-                error_report("k10d: FRN_COMPANION and FRN_SUBCPU are two models of the same chip;"
-                             " set one");
-                exit(1);
-            }
+            /* the companion MCU as a second FR CPU, its program from this image (FRN_COMPANION=0: off) */
             k10d_companion_init(machine->cpu_type, (const uint8_t *)img, len);
             g_free(img);
         }
@@ -882,10 +874,6 @@ static void k10d_init(MachineState *machine)
     if (getenv("FRN_FLASH_SAVE")) atexit(k10d_flash_save);
     k10d_host_sdram = memory_region_get_ram_ptr(sdram);
     k10d_host_wram = memory_region_get_ram_ptr(wram);
-
-    /* Optional 0xC0000 companion CPU (FRN_SUBCPU=1 or FRN_SUBCPU_ONLY=1) */
-    k10d_subcpu_init(machine->firmware);
-    k10d_subcpu_run_standalone();
 
     /* FRN_ENTRY=hex: start elsewhere, e.g. 0x100F0000 = the boot block (reset path). */
     cpu->env.pc = getenv("FRN_ENTRY") ? (uint32_t)strtoul(getenv("FRN_ENTRY"), NULL, 16)

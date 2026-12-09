@@ -1,7 +1,7 @@
 /*
  * K10D Milbeaut M-4 Capture, Deinterlace, B2Y Develop, RAW (PEF/DNG) and JPEG Codec Model.
  *
- * Models the K10D Milbeaut M-4 imaging pipeline blocks (opt-in via FRN_SUBCPU=1 or
+ * Models the K10D Milbeaut M-4 imaging pipeline blocks (opt-in via
  * FRN_CAP_MODEL=1; default single-CPU mode stays byte-for-byte identical):
  *   - 0x40000000..0x4000ffff (vec 36, ICR20 @ 0x454): CCD/AFE 4-ch 2-field readout & OB
  *   - 0x400d0000..0x400dffff (vec 42, ICR26 @ 0x45a): 2-field CCD deinterlace -> 12-bit RAW
@@ -23,7 +23,6 @@
 #include <jpeglib.h>
 #endif
 #include "k10d_capture.h"
-#include "k10d_subcpu.h"
 #include "hw/frn/frn_env.h"
 
 /* Direct SDRAM backing pointer from hw/frn/k10d.c (256 MiB at 0x80000000) */
@@ -752,7 +751,7 @@ int k10d_cap_enabled(void)
         if (e && atoi(e) == 0) {
             cap_on = 0;
         } else {
-            cap_on = (k10d_subcpu_enabled() || (e && atoi(e) != 0)) ? 1 : 0;
+            cap_on = (e && atoi(e) != 0) ? 1 : 0;
         }
         cap_log = getenv("FRN_CAP_LOG") ? 1 : 0;
     }

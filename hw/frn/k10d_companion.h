@@ -43,4 +43,7 @@ int k10d_companion_main_power(void);                  /* port D bit 0: main CPU 
 int k10d_companion_link_irq31(void);                  /* read-and-clear */
 int k10d_companion_link_irq30(void);
 
+/* hw/frn/k10d.c: 1 while the main flash chip is in read-array mode (its storage may be read directly) */
+int k10d_flash_array_mode(void);
+
 #endif
