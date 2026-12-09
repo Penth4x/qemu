@@ -33,6 +33,7 @@ extern int k10d_flash_array_mode(void);
  * main-board hooks, traces and debug knobs act only for the main CPU. One vCPU thread at a time. */
 static int frn_main_active = 1;
 extern CPUFRNState *k10d_companion_env;   /* hw/frn/k10d_companion.c, NULL unless FRN_COMPANION */
+void k10d_companion_tick(void);
 static inline const uint8_t *frn_host(uint32_t a, unsigned n)
 {
     if (a - 0x80000000u <= 0x10000000u - n) return k10d_host_sdram ? k10d_host_sdram + (a - 0x80000000u) : NULL;
@@ -3355,6 +3356,7 @@ void HELPER(frn_interp)(CPUFRNState *env)
                             c->ilm, c->i_flag);
                 }
                 frn_exec_insn(c);
+                k10d_companion_tick();
             }
             frn_main_active = 1;
         }
