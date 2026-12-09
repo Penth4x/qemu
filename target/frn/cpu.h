@@ -72,6 +72,23 @@ typedef struct CPUArchState {
      * firmware needs that fremu/our base lacked is the IRQ actually firing. */
     uint32_t wc_div;
     uint32_t wc_pending;
+
+    /* instructions this CPU has executed (the K10D main board's own time base is frn_ic) */
+    uint64_t icount;
+
+    /*
+     * Interrupt request from the board's interrupt controller device, for a CPU without the
+     * built-in K10D main-board model: level-triggered (it stays while the source is pending, the
+     * handler clears the source), ext_irq_level 31 = none. Taken at an instruction boundary when
+     * I = 1 and ILM > level, through the TBR vector table, like the main CPU's sources.
+     */
+    uint32_t ext_irq_vec;
+    uint32_t ext_irq_level;
+
+    /* Fields below survive CPU reset: set by the board when it creates the CPU. */
+    struct {} end_reset_fields;
+    bool board_main;             /* the K10D main CPU: runs the built-in main-board model */
+    uint32_t code_lo, code_hi;   /* valid interrupt / INT handler addresses [lo, hi) */
 } CPUFRNState;
 
 struct ArchCPU {

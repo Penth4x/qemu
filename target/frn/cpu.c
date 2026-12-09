@@ -91,10 +91,11 @@ static void frn_cpu_reset_hold(Object *obj, ResetType type)
         fcc->parent_phases.hold(obj, type);
     }
 
-    memset(env, 0, sizeof(*env));
+    memset(env, 0, offsetof(CPUFRNState, end_reset_fields));
     /* FR reset state (fremu.py): ILM = 0x0f; the board sets pc + r15 after
      * loading the firmware image (K10D: entry 0x10008000, r15 0x8003F000). */
     env->ilm = 0x0f;
+    env->ext_irq_level = 31;
 }
 
 static void frn_disas_set_info(const CPUState *cpu, disassemble_info *info)

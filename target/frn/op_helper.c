@@ -29,6 +29,9 @@
  * debug hooks still run before the load. */
 extern uint8_t *k10d_host_lowram, *k10d_host_rom, *k10d_host_rom_hi, *k10d_host_sdram, *k10d_host_wram;
 extern int k10d_flash_array_mode(void);
+/* 1 while the K10D main CPU executes, 0 for a CPU without the main-board model (the companion):
+ * main-board hooks, traces and debug knobs act only for the main CPU. One vCPU thread at a time. */
+static int frn_main_active = 1;
 static inline const uint8_t *frn_host(uint32_t a, unsigned n)
 {
     if (a - 0x80000000u <= 0x10000000u - n) return k10d_host_sdram ? k10d_host_sdram + (a - 0x80000000u) : NULL;
@@ -629,6 +632,7 @@ static void fb_dump(void)
 }
 static void fb_record(uint32_t pc, uint32_t target, int take)
 {
+    if (!frn_main_active) return;
     if (fb_on < 0) {
         fb_path = getenv("FRN_BRANCHES"); fb_on = (fb_path && fb_path[0]) ? 1 : 0;
         if (fb_on) { fb_tab = calloc(fb_cap, sizeof(FbEnt)); if (!fb_tab) fb_on = 0; else atexit(fb_dump); }
@@ -726,6 +730,7 @@ static int frn_steer_lookup(FrnSteer *tab, int n, uint32_t pc, uint32_t *out)
 
 static int frn_steer_branch(uint32_t pc, int natural, int *take)
 {
+    if (!frn_main_active) return 0;
     if (frn_steer_br_n < 0) frn_steer_br_n = frn_steer_parse(getenv("FRN_STEER"), frn_steer_br, 0);
     uint32_t v;
     if (!frn_steer_br_n || !frn_steer_lookup(frn_steer_br, frn_steer_br_n, pc, &v)) return 0;
@@ -738,6 +743,7 @@ static int frn_steer_branch(uint32_t pc, int natural, int *take)
 
 static uint32_t frn_steer_call(uint32_t pc, uint32_t natural)
 {
+    if (!frn_main_active) return natural;
     if (frn_steer_cl_n < 0) frn_steer_cl_n = frn_steer_parse(getenv("FRN_STEER_CALL"), frn_steer_cl, 1);
     uint32_t v;
     if (!frn_steer_cl_n || !frn_steer_lookup(frn_steer_cl, frn_steer_cl_n, pc, &v)) return natural;
@@ -952,6 +958,7 @@ static bool frn_cc_ok(uint32_t t)
 /* check one indirect transfer target; halt at the first bad one (single-cycle derail capture) */
 static inline void frn_cc_check(CPUFRNState *e, uint32_t target, const char *kind)
 {
+    if (!frn_main_active) return;
     if (frn_cc_on < 0) frn_cc_load();
     if (!frn_cc_on) return;
     if (!frn_cc_ok(target)) {
@@ -1085,8 +1092,8 @@ void frn_etr_hw(int w, uint32_t a, uint32_t v) {
 static inline void etr_mem(CPUFRNState *e, int store, int w, uint32_t a, uint32_t v) {
     etr_tsk(e); uint8_t *q = etr_room(9); q[0] = (store ? 0x10 : 0) | w; etr_u32(q + 1, a); etr_u32(q + 5, v);
 }
-static inline void etr_ev5(CPUFRNState *e, uint8_t t, uint32_t a) { etr_tsk(e); uint8_t *q = etr_room(5); q[0] = t; etr_u32(q + 1, a); }
-static inline void etr_ev6(CPUFRNState *e, uint8_t t, uint8_t b, uint32_t a) { etr_tsk(e); uint8_t *q = etr_room(6); q[0] = t; q[1] = b; etr_u32(q + 2, a); }
+static inline void etr_ev5(CPUFRNState *e, uint8_t t, uint32_t a) { if (!frn_main_active) return; etr_tsk(e); uint8_t *q = etr_room(5); q[0] = t; etr_u32(q + 1, a); }
+static inline void etr_ev6(CPUFRNState *e, uint8_t t, uint8_t b, uint32_t a) { if (!frn_main_active) return; etr_tsk(e); uint8_t *q = etr_room(6); q[0] = t; q[1] = b; etr_u32(q + 2, a); }
 /* called at the top of every instruction: resolve a pending CALL/RET once control ARRIVES */
 static inline void etr_step(CPUFRNState *e) {
     if (etr_pkind && e->pc == etr_ptgt) {
@@ -1102,7 +1109,7 @@ static inline void etr_step(CPUFRNState *e) {
     if (((uint32_t)frn_ic & 0xffffu) == 0 && frn_ic != etr_lastic) { etr_lastic = frn_ic; uint8_t *q = etr_room(9); q[0] = 0x31; uint64_t c = frn_ic; memcpy(q + 1, &c, 8);
         if (etr_maxinsn && frn_ic >= etr_maxinsn) { etr_flush(); fprintf(stderr, "[etrace] max insns reached\n"); exit(0); } }
 }
-static inline void etr_pend(int kind, uint32_t tgt, uint32_t ret) { if (etr_on > 0) { etr_pkind = kind; etr_ptgt = tgt; etr_pret = ret; } }
+static inline void etr_pend(int kind, uint32_t tgt, uint32_t ret) { if (etr_on > 0 && frn_main_active) { etr_pkind = kind; etr_ptgt = tgt; etr_pret = ret; } }
 
 /* ---- FRN_ARITY=<file> (with FRN_ETRACE): observed argument arity of every executed function ----
  * Each call frame keeps `pend`: which of r4..r7 still hold the value they had when the frame was
@@ -1151,7 +1158,7 @@ static inline void ar_push(CPUFRNState *e, uint32_t va) {      /* va == 0: inter
     s->f[s->sp].va = va; s->f[s->sp].pend = va ? 0xf : 0; s->sp++;
     if (va) { int h = ar_slot(va); if (h >= 0) ar_tab[h].calls++; }
 }
-static inline void ar_pop(CPUFRNState *e, int to_barrier) {
+static inline void ar_pop(CPUFRNState *e, int to_barrier) { if (!frn_main_active) return;
     ar_stack_t *s = ar_cur(e); if (!s) return;
     while (s->sp > 0) { uint32_t va = s->f[--s->sp].va; if (!to_barrier || va == 0) break; }
 }
@@ -1172,7 +1179,7 @@ static inline uint32_t ar_rd(CPUFRNState *e, int k) {
     if (unlikely(ar_on > 0) && (unsigned)(k - 4) < 4) ar_read(e, k);
     return e->regs[k];
 }
-static inline void ar_wr(CPUFRNState *e, int k, uint32_t v) {
+static inline void ar_wr(CPUFRNState *e, int k, uint32_t v) { if (!frn_main_active) return;
     if (unlikely(ar_on > 0) && (unsigned)(k - 4) < 4) ar_write(e, k);
     e->regs[k] = v;
 }
@@ -1186,7 +1193,7 @@ static inline void wr16_raw(CPUFRNState *e, uint32_t a, uint32_t v);
 static inline void wr32_raw(CPUFRNState *e, uint32_t a, uint32_t v);
 #define ETR_RD(W) static inline uint32_t rd##W(CPUFRNState *e, uint32_t a) { \
     etr_nest++; uint32_t v = rd##W##_raw(e, a); etr_nest--; \
-    if (unlikely(etr_on > 0) && !etr_nest) etr_mem(e, 0, W / 8, a, v); return v; }
+    if (unlikely(etr_on > 0) && frn_main_active && !etr_nest) etr_mem(e, 0, W / 8, a, v); return v; }
 static void etr_taskvar(CPUFRNState *e) {
     uint32_t cur = etr_tvsz == 1 ? cpu_ldub_data(e, etr_tv) : etr_tvsz == 2 ? cpu_lduw_be_data(e, etr_tv)
                                                             : cpu_ldl_be_data(e, etr_tv);
@@ -1194,9 +1201,9 @@ static void etr_taskvar(CPUFRNState *e) {
     etr_tvcur = cur; uint8_t *q = etr_room(3); q[0] = 0x32; uint16_t c16 = cur; memcpy(q + 1, &c16, 2);
 }
 #define ETR_WR(W) static inline void wr##W(CPUFRNState *e, uint32_t a, uint32_t v) { \
-    if (unlikely(etr_on > 0) && !etr_nest) etr_mem(e, 1, W / 8, a, W == 32 ? v : v & ((1u << W) - 1)); \
+    if (unlikely(etr_on > 0) && frn_main_active && !etr_nest) etr_mem(e, 1, W / 8, a, W == 32 ? v : v & ((1u << W) - 1)); \
     etr_nest++; wr##W##_raw(e, a, v); etr_nest--; \
-    if (unlikely(etr_on > 0) && !etr_nest && a < etr_tv + etr_tvsz && a + W / 8 > etr_tv) etr_taskvar(e); }
+    if (unlikely(etr_on > 0) && frn_main_active && !etr_nest && a < etr_tv + etr_tvsz && a + W / 8 > etr_tv) etr_taskvar(e); }
 ETR_RD(8) ETR_RD(16) ETR_RD(32) ETR_WR(8) ETR_WR(16) ETR_WR(32)
 /* instruction-stream reads: not effects */
 #define IFETCH(expr) ({ etr_nest++; uint32_t _v = (expr); etr_nest--; _v; })
@@ -1296,6 +1303,7 @@ static int frn_tmr_irq(CPUFRNState *e)
 
 static inline uint32_t rd8_raw(CPUFRNState *e, uint32_t a)
 {
+    if (!e->board_main) return cpu_ldub_data(e, a);
     if (a == 0x5c004023u || a == 0x5c004024u) return 0xffu;      /* serial channel 2 RX (idle bus) */
     if (a == 0x5c004003u || a == 0x5c004004u) return 0xffu;      /* SR actuator SPI RX (idle) */
 
@@ -1457,6 +1465,7 @@ static inline void frn_wr_watch(CPUFRNState *e, uint32_t a, uint32_t v)
 
 static inline void wr8_raw(CPUFRNState *e, uint32_t a, uint32_t v)
 {
+    if (!e->board_main) { cpu_stb_data(e, a, v); return; }
     if ((a == 0x5c004023u || a == 0x5c004024u)) { static int lg = -1, n; if (lg < 0) lg = getenv("FRN_CH2_LOG") ? 1 : 0;
         if (lg && n++ < 400) fprintf(stderr, "[ch2] tx 0x%02x (reg %x) pc~0x%08x\n", v & 0xff, a & 0xff, e->pc); }
 
@@ -1512,6 +1521,7 @@ static inline void wr8_raw(CPUFRNState *e, uint32_t a, uint32_t v)
 }
 static inline uint32_t rd16_raw(CPUFRNState *e, uint32_t a)
 {
+    if (!e->board_main) return cpu_lduw_be_data(e, a);
     /* Serial channel 2 at 0x5c004020 (same layout as the companion link at 0x5c004040:
      * +0 control/status, bit 0x100 start, bit 0x800 transfer done; data +3). The capture
      * task's start-up (0x1041dc02 -> 0x104115ec) talks to a device on it and busy-waits on
@@ -1567,6 +1577,7 @@ static inline uint32_t rd16_raw(CPUFRNState *e, uint32_t a)
 }
 static inline uint32_t rd32_raw(CPUFRNState *e, uint32_t a)
 {
+    if (!e->board_main) return cpu_ldl_be_data(e, a);
     if (a < 0x50) return (rd8(e, a) << 24) | (rd8(e, a + 1) << 16)
                        | (rd8(e, a + 2) << 8) | rd8(e, a + 3);
     fa_mem(a);
@@ -1663,6 +1674,7 @@ static void frn_dma_d60_start(CPUFRNState *e)
 }
 static inline void wr16_raw(CPUFRNState *e, uint32_t a, uint32_t v)
 {
+    if (!e->board_main) { cpu_stw_be_data(e, a, v); return; }
     if (a < 0x50) { wr8(e, a, v >> 8); wr8(e, a + 1, v); return; }
     frn_ft_mem('W', a, v, 2);
     frn_wr_hist(a); frn_wr_watch(e, a, v);
@@ -1700,6 +1712,7 @@ uint64_t frn_lcd_writes;      /* debug: count of LCD-reg writes */
 uint32_t frn_lcd_scanout;     /* debug: scanout base once programmed */
 static inline void wr32_raw(CPUFRNState *e, uint32_t a, uint32_t v)
 {
+    if (!e->board_main) { cpu_stl_be_data(e, a, v); return; }
     /* the main flash chip (hw/frn/k10d.c) has a 16-bit bus: a word store is two bus cycles */
     if (a - 0x10000000u < 0x00800000u) { wr16_raw(e, a, v >> 16); wr16_raw(e, a + 2, v & 0xffff); return; }
     if (a < 0x50) { wr8(e, a, v >> 24); wr8(e, a + 1, v >> 16);
@@ -1856,7 +1869,7 @@ static inline void push32(CPUFRNState *e, uint32_t v) {
  * ON BY DEFAULT and halts at the first one. FRN_BADPC_NOHALT=1 logs and keeps going;
  * FRN_BADPC_OFF=1 disables it entirely. */
 static inline void frn_badpc_check(CPUFRNState *e, uint32_t target, const char *kind) {
-    if (likely(target >= 0x10000000u)) return;
+    if (likely(target >= 0x10000000u) || !frn_main_active) return;
     static int cfg = -1;   /* -1 unset, 0 off, 1 log-only, 2 halt */
     if (cfg < 0) cfg = getenv("FRN_BADPC_OFF") ? 0 : getenv("FRN_BADPC_NOHALT") ? 1 : 2;
     if (cfg == 0) return;
@@ -1892,6 +1905,7 @@ static inline void do_call(CPUFRNState *e, uint32_t target, uint32_t ret, int de
 #define FRN_IP_CODEBASE 0x10622400u
 static void frn_inplace_check(CPUFRNState *e, uint32_t src, uint32_t target, const char *kind)
 {
+    if (!frn_main_active) return;
     static int ip_init = 0, ip_on = 0, ip_halt = 0;
     if (!ip_init) { ip_init = 1; ip_on = getenv("FRN_INPLACE") != NULL;
                     ip_halt = getenv("FRN_INPLACE_HALT") != NULL; }
@@ -2390,6 +2404,8 @@ static inline void frn_input_step(CPUFRNState *env, uint32_t pc)
     }
 }
 
+static void frn_exec_insn(CPUFRNState *env);
+
 static void frn_interp_one(CPUFRNState *env)
 {
     uint32_t *r = env->regs;
@@ -2887,6 +2903,16 @@ static void frn_interp_one(CPUFRNState *env)
             fprintf(frn_tr_out, "\n");
         }
     }
+    frn_exec_insn(env);
+}
+
+/* One FR instruction: fetch, decode, execute, and complete a pending delayed branch. Generic FR;
+ * the K10D main-board behaviour is in frn_interp_one (before this) and in the rd*_raw / wr*_raw
+ * address hooks, which a CPU without the main-board model (board_main = 0) bypasses. */
+static void frn_exec_insn(CPUFRNState *env)
+{
+    uint32_t *r = env->regs;
+    uint32_t pc = env->pc;
     uint32_t w = frn_host(pc, 2) ? frn_ld16(env, pc) : IFETCH(rd16(env, pc));   /* fetch: RAM fast path */
     uint32_t pending = env->delay_armed ? env->delay_pc : 0xffffffffu;
     int had_pending = env->delay_armed;
@@ -3221,7 +3247,7 @@ static void frn_interp_one(CPUFRNState *env)
         }
         uint32_t ea = env->tbr + 0x3FC - (td * 4);
         uint32_t vec = rd32(env, ea);
-        if (vec >= FW_BASE && vec < FW_END) {
+        if (vec >= env->code_lo && vec < env->code_hi) {
             uint32_t saved_ps = pack_ps(env);  /* FR: save pre-trap PS (user S=1) BEFORE entering system mode */
             set_sflag(env, 0);
             push32(env, saved_ps);
@@ -3286,9 +3312,33 @@ static void frn_interp_one(CPUFRNState *env)
  * Every instruction still runs all per-instruction hooks (timers, interrupt delivery,
  * traces); batching only removes QEMU's block dispatch between instructions, which cost
  * about as much as the interpretation itself. QEMU regains control after each batch. */
+/* A CPU without the K10D main-board model (the companion MCU): its interrupt controller is a device
+ * on its own bus that drives ext_irq_vec / ext_irq_level; the request is taken here at an
+ * instruction boundary (not in a delay slot) with the FR rule -- I = 1 and ILM > level -- through
+ * the TBR vector table, exactly as the main CPU takes its sources (frn_deliver). */
+static void frn_take_ext_irq(CPUFRNState *e)
+{
+    if (e->delay_armed || !e->i_flag || e->ext_irq_level >= 31 || !(e->ilm > e->ext_irq_level)) return;
+    uint32_t handler = rd32(e, e->tbr + 0x3FC - e->ext_irq_vec * 4);
+    if (!(handler >= e->code_lo && handler < e->code_hi)) return;
+    uint32_t saved_ps = pack_ps(e);
+    set_sflag(e, 0);
+    push32(e, saved_ps);
+    push32(e, e->pc);
+    e->ilm = e->ext_irq_level;
+    e->pc = handler;
+}
+
 void HELPER(frn_interp)(CPUFRNState *env)
 {
     static int batch = -1;
     if (batch < 0) { const char *b = getenv("FRN_BATCH"); batch = b ? atoi(b) : 64; if (batch < 1) batch = 1; }
-    for (int i = 0; i < batch; i++) frn_interp_one(env);
+    if (env->board_main) {
+        frn_main_active = 1;
+        for (int i = 0; i < batch; i++) { env->icount++; frn_interp_one(env); }
+    } else {
+        frn_main_active = 0;
+        for (int i = 0; i < batch; i++) { env->icount++; frn_take_ext_irq(env); frn_exec_insn(env); }
+        frn_main_active = 1;
+    }
 }

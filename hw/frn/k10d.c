@@ -882,6 +882,10 @@ static void k10d_init(MachineState *machine)
     cpu->env.pc = getenv("FRN_ENTRY") ? (uint32_t)strtoul(getenv("FRN_ENTRY"), NULL, 16)
                                       : K10D_ENTRY;
     cpu->env.regs[15] = K10D_SP;
+    /* the main CPU runs the built-in main-board model; its handlers live in the ROM window */
+    cpu->env.board_main = true;
+    cpu->env.code_lo = K10D_ROM_BASE;
+    cpu->env.code_hi = K10D_ROM_BASE + K10D_ROM_SIZE;
     
     /* Framebuffer dump timer: FRN_FB_DUMP=/tmp/screen.ppm */
     if (getenv("FRN_FB_DUMP")) {
