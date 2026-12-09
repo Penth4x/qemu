@@ -50,9 +50,10 @@ static void k10d_flash_save(void)
 {
     const char *p = getenv("FRN_FLASH_SAVE");
     const uint8_t *fl = memory_region_get_ram_ptr(k10d_flash_mr);
-    const uint8_t *sub = k10d_subcpu_enabled() ? k10d_subcpu_get_rom() : NULL;
+    const uint8_t *sub = k10d_companion_enabled() ? k10d_companion_flash()
+                       : k10d_subcpu_enabled() ? k10d_subcpu_get_rom() : NULL;
     int dirty = memcmp(fl, k10d_flash_orig, K10D_FLASH_SIZE) != 0 ||
-                (sub && k10d_subcpu_rom_dirty());
+                (sub && (k10d_companion_enabled() ? k10d_companion_flash_dirty() : k10d_subcpu_rom_dirty()));
     FILE *f = (p && dirty) ? fopen(p, "wb") : NULL;
     if (!f) return;
     fwrite(fl, 1, K10D_FLASH_SIZE, f);
