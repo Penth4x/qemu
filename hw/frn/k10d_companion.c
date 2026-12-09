@@ -884,7 +884,7 @@ static const MemoryRegionOps sub_flctl_ops = {
 int k10d_companion_enabled(void)
 {
     static int on = -1;
-    if (on < 0) on = getenv("FRN_COMPANION") && getenv("FRN_COMPANION")[0] != '0';
+    if (on < 0) on = !(getenv("FRN_COMPANION") && getenv("FRN_COMPANION")[0] == '0');   /* default on */
     return on;
 }
 

@@ -16,7 +16,6 @@
 #include "exec/helper-proto.h"
 #include "accel/tcg/cpu-ldst.h"
 #include "k10d_cpucom.h"
-#include "k10d_subcpu.h"
 #include "k10d_imgproc.h"
 #include "k10d_capture.h"
 #include "system/runstate.h"
@@ -1224,7 +1223,8 @@ static uint32_t frn_flash_dev_rd(CPUFRNState *e, uint32_t a, int w)
     if (!etr_nest) a &= ~(uint32_t)(W / 8 - 1); \
     etr_nest++; uint32_t v = unlikely(a - 0x10000000u < 0x00800000u) && e->board_main && !k10d_flash_array_mode() \
         ? frn_flash_dev_rd(e, a, W) : rd##W##_raw(e, a); etr_nest--; \
-    if (unlikely(etr_on > 0) && frn_main_active && !etr_nest) etr_mem(e, 0, W / 8, a, v); return v; }
+    if (unlikely(etr_on > 0) && frn_main_active && !etr_nest) etr_mem(e, 0, W / 8, a, v); \
+    return v; }
 static void etr_taskvar(CPUFRNState *e) {
     uint32_t cur = etr_tvsz == 1 ? cpu_ldub_data(e, etr_tv) : etr_tvsz == 2 ? cpu_lduw_be_data(e, etr_tv)
                                                             : cpu_ldl_be_data(e, etr_tv);
@@ -1362,8 +1362,17 @@ static inline uint32_t rd8_raw(CPUFRNState *e, uint32_t a)
         if (g == -2) { const char *e = getenv("FRN_GPIO107"); g = e ? (int)strtol(e, NULL, 16) : 0x80; }
         if (g) return cpu_ldub_data(e, a) | (uint32_t)g; }
     if (a == 0x50000106u) { frn_spi_init();
-        if (k10d_companion_env) return k10d_companion_link_lines(cpu_ldub_data(e, a));
-        if (k10d_subcpu_enabled()) return k10d_subcpu_main_gpio106_read(cpu_ldub_data(e, a));
+        if (k10d_companion_env) {
+            /* FRN_STRAP_BITS / FRN_RECOVERY_STRAPS containing 3: force bit 3 (the companion's P3.0)
+             * high -- a test override for the boot block's recovery gate, which samples it at reset,
+             * before the companion first drives it (when the main leaves reset after the companion
+             * enables it is not known) */
+            static int s3 = -1;
+            if (s3 < 0) { const char *sb = getenv("FRN_STRAP_BITS");
+                if (!sb && getenv("FRN_RECOVERY_STRAPS")) sb = "36";
+                s3 = sb && strchr(sb, '3'); }
+            return k10d_companion_link_lines(cpu_ldub_data(e, a)) | (s3 ? 0x08u : 0);
+        }
         if (frn_spi_on) { uint32_t b = cpu_ldub_data(e, a);
             /* Companion handshake lines (code-derived): the main CPU drives request bits
              * 0x20/0x40/0x80; the companion answers on 0x01/0x02/0x04. A transfer step is
@@ -1396,8 +1405,6 @@ static inline uint32_t rd8_raw(CPUFRNState *e, uint32_t a)
                                            && !getenv("FRN_SPI_R01") && !getenv("FRN_SPI_REPLY");
             if (k10d_companion_env) {
                 b = k10d_companion_link_rx();
-            } else if (k10d_subcpu_enabled()) {
-                b = k10d_subcpu_spi_rx(frn_tr_out ? frn_tr_out : stderr);
             } else if (use_model) {
                 b = k10d_cpucom_rx(frn_tr_out ? frn_tr_out : stderr);
             } else if (cmd == 0x01) {
@@ -1520,8 +1527,6 @@ static inline void wr8_raw(CPUFRNState *e, uint32_t a, uint32_t v)
     } else if (a == 0x50000106u) {
         if (k10d_companion_env) {
             k10d_companion_link_main_write(v & 0xff);
-        } else if (k10d_subcpu_enabled()) {
-            k10d_subcpu_main_gpio106_write(v & 0xff);
         } else {
         /* DSP handshake: a req bit (0x20/0x40/0x80) rising schedules one ack pulse
          * (req>>5) that the next read of this reg will deliver then consume. */
@@ -1542,8 +1547,6 @@ static inline void wr8_raw(CPUFRNState *e, uint32_t a, uint32_t v)
         frn_spi_init();
         if (k10d_companion_env) {
             k10d_companion_link_tx(v & 0xff);
-        } else if (k10d_subcpu_enabled()) {
-            k10d_subcpu_spi_tx(v & 0xff, frn_tr_out ? frn_tr_out : stderr);
         } else if (frn_spi_on && frn_spi_txlen < (int)sizeof frn_spi_tx) {
             frn_spi_tx[frn_spi_txlen++] = v & 0xff;
             k10d_cpucom_tx(v & 0xff);
@@ -1740,11 +1743,9 @@ static inline void wr16_raw(CPUFRNState *e, uint32_t a, uint32_t v)
                 "[spi] txn start (status<-0x%04x) reset pos\n", v & 0xffff);
             frn_spi_pos = 0; frn_spi_txlen = 0;
             if (k10d_companion_env) k10d_companion_link_txn_start();
-            else if (k10d_subcpu_enabled()) k10d_subcpu_spi_txn_start(frn_tr_out ? frn_tr_out : stderr);
             else k10d_cpucom_txn_start(frn_tr_out ? frn_tr_out : stderr); }
         if (v & 0x100) {
             if (k10d_companion_env) k10d_companion_link_clock();
-            else if (k10d_subcpu_enabled()) k10d_subcpu_spi_clock(frn_tr_out ? frn_tr_out : stderr);
             else frn_spi_busy = 1;   /* bit8 start -> transfer in progress */
         }
     } }
@@ -2120,18 +2121,18 @@ static void frn_deliver(CPUFRNState *e)
         lev[n] = frn_icr(e, 0x440 + (FRN_TMR_VEC - 16)) & 0x1F;
         vec[n] = FRN_TMR_VEC; kind[n] = 3; n++;
     }
-    /* Companion-CPU attention line (k10d_subcpu.c or k10d_cpucom.c): vector 31, level from ICR15. */
+    /* Companion-CPU attention line (k10d_companion.c, or the k10d_cpucom.c message model): vector 31,
+     * level from ICR15. */
     static int cpucom_attn = 0;
     if (!cpucom_attn) {
         if (k10d_companion_env) { if (k10d_companion_link_irq31()) cpucom_attn = 1; }
-        else if (k10d_subcpu_enabled() && k10d_subcpu_main_irq31()) cpucom_attn = 1;
-        else if (!k10d_subcpu_enabled() && k10d_cpucom_enabled() && k10d_cpucom_attention()) cpucom_attn = 1;
+        else if (k10d_cpucom_enabled() && k10d_cpucom_attention()) cpucom_attn = 1;
     }
     if (cpucom_attn) { lev[n] = frn_icr(e, 0x44f) & 0x1F; vec[n] = 31; kind[n] = 4; n++; }
     /* Companion-CPU capture sync line (P0A.7 -> 0x50000106 bit 0): vector 30, ICR14 (0x44e). */
     static int subcpu_rel_irq = 0;
-    if (k10d_subcpu_enabled() || k10d_companion_env) {
-        if ((k10d_companion_env ? k10d_companion_link_irq30() : k10d_subcpu_main_irq30())
+    if (k10d_companion_env) {
+        if (k10d_companion_link_irq30()
             && (frn_icr(e, 0x44e) & 0x1F) < 0x1F) {
             subcpu_rel_irq = 1;
         }
@@ -2146,7 +2147,7 @@ static void frn_deliver(CPUFRNState *e)
     /* Resolution converters (k10d_imgproc.c): vectors 39 / 40, levels ICR23 / ICR24. */
     for (int u = 0; u < 2; u++)
         if (k10d_rc_irq(u)) { lev[n] = frn_icr(e, 0x457 + u) & 0x1F; vec[n] = 39 + u; kind[n] = 6; n++; }
-    /* Milbeaut M-4 capture/develop/codec blocks (k10d_capture.c): opt-in (FRN_SUBCPU=1 / FRN_CAP_MODEL=1). */
+    /* Milbeaut M-4 capture/develop/codec blocks (k10d_capture.c): opt-in (FRN_CAP_MODEL=1). */
     if (k10d_cap_enabled()) {
         if (k10d_cap_irq34()) { lev[n] = frn_icr(e, 0x452) & 0x1F; vec[n] = 34; kind[n] = 8; n++; }
         if (k10d_cap_irq36()) { lev[n] = frn_icr(e, 0x454) & 0x1F; vec[n] = 36; kind[n] = 8; n++; }
@@ -2354,7 +2355,7 @@ static void frn_poke_tick(CPUFRNState *e)
  * Every step logs "[input] step <i> <trigger>:<action> ic=<n>" on stderr.
  * FRN_INPUT_TASKVAR=addr (default 0x6a003758, halfword) is the variable idle= watches.
  * FRN_INPUT_IDLE_IGNORE=<id,id,...> lists RTOS task IDs whose switches into and out of do not
- * reset idle='s counter (e.g. companion-CPU CPUCOM tasks woken periodically under FRN_SUBCPU=1). */
+ * reset idle='s counter (e.g. companion-CPU CPUCOM tasks woken periodically with the companion CPU modelled). */
 bool k10d_key_inject(const char *name, bool down);       /* hw/frn/k10d_display.c */
 typedef struct { int pc_trig; uint32_t pc; long n, limit; char trig[48], act[32]; } FrnInStep;
 static FrnInStep frn_in[64];
@@ -2625,8 +2626,7 @@ static void frn_interp_one(CPUFRNState *env)
         k10d_img_env = env; k10d_cap_set_mem(k10d_img_ld8, k10d_img_st8);
         k10d_cap_tick();
     }
-    if (k10d_subcpu_enabled()) k10d_subcpu_tick();    /* 0xC0000 companion FR core */
-    else k10d_cpucom_tick();                          /* timed companion-CPU messages */
+    k10d_cpucom_tick();                               /* timed companion-CPU messages */
     frn_input_step(env, pc);                          /* FRN_INPUT: state-triggered keys */
     { /* FRN_DUMP_REG: once at ic 120M, dump the companion response registry (0x80048318, 255 ptrs)
        * so candidate vs stock can be diffed for a DROPPED handler registration. */
@@ -3413,6 +3413,14 @@ void HELPER(frn_interp)(CPUFRNState *env)
                 k10d_companion_tick();
             }
             frn_main_active = 1;
+        }
+        {   /* FRN_PC_SAMPLE=n: print the main CPU's pc every n of its instructions */
+            static long long every = -1, next;
+            if (every < 0) { const char *v = getenv("FRN_PC_SAMPLE"); every = v ? atoll(v) : 0; next = every; }
+            if (every && (long long)env->icount >= next) {
+                next += every;
+                fprintf(stderr, "[pc] main 0x%08x ic %llu\n", env->pc, (unsigned long long)env->icount);
+            }
         }
     } else {
         frn_main_active = 0;

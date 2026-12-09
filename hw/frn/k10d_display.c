@@ -18,9 +18,9 @@
  * M / Esc = MENU, I = INFO (byte 2 0x10), F = Fn (byte 5 0x08), V / D = DISP (byte 2 0x20);
  * S = shutter half-press, A = AF, E = AEL, G = GREEN, W = PRV, Z = XV/AVSET, R = RAW,
  * X = SR, Backspace/Delete = ERASE, U = flash pop-up, C = card door (bits listed below).
- * The shutter full press (SWR, byte 0 0x02, Space) is only bound when FRN_SUBCPU=1
- * (k10d_subcpu_enabled()): the capture path needs the control CPU and wedges the
- * firmware without it.
+ * The shutter full press (SWR, byte 0 0x02, Space) is only bound with the companion
+ * CPU modelled (k10d_companion_enabled()): the capture path needs the control CPU and
+ * wedges the firmware without it.
  * P = power off (an all-zero 'A' record, which drives the firmware into its
  * power-off path, where it saves settings to flash; see the flash chip in k10d.c / FRN_FLASH_SAVE).
  * Each change of button state is handed to the companion-CPU model, which queues the
@@ -37,7 +37,7 @@
 #include "hw/frn/frn_env.h"   /* last: caches every getenv */
 
 void k10d_cpucom_post_key_record(const uint8_t *payload9);   /* target/frn/k10d_cpucom.c */
-int  k10d_subcpu_enabled(void);                              /* target/frn/k10d_subcpu.c */
+int  k10d_companion_enabled(void);                           /* hw/frn/k10d_companion.c */
 
 #define W 640
 #define H 480
@@ -186,8 +186,8 @@ static void k10d_key_apply(int q, bool down)
      * clearing each record bit in turn and reading which label lit up. Active-low like the rest. */
     case Q_KEY_CODE_S:     byte = 0; bit = 0x01; break;   /* SWS: shutter half-press */
     case Q_KEY_CODE_SPC:
-        if (!k10d_subcpu_enabled()) return;
-        byte = 0; bit = 0x02; break;   /* SWR: shutter full-press (FRN_SUBCPU=1 only) */
+        if (!k10d_companion_enabled()) return;
+        byte = 0; bit = 0x02; break;   /* SWR: shutter full-press (companion CPU only) */
     case Q_KEY_CODE_A:     byte = 0; bit = 0x08; break;   /* AFSTART (AF button) */
     case Q_KEY_CODE_E:     byte = 2; bit = 0x01; break;   /* AEL */
     case Q_KEY_CODE_G:     byte = 2; bit = 0x02; break;   /* GREEN */
