@@ -34,6 +34,15 @@ extern int k10d_flash_array_mode(void);
 static int frn_main_active = 1;
 extern CPUFRNState *k10d_companion_env;   /* hw/frn/k10d_companion.c, NULL unless FRN_COMPANION */
 void k10d_companion_tick(void);
+/* the main CPU's side of the link to the companion (hw/frn/k10d_companion.c, FRN_COMPANION) */
+uint8_t k10d_companion_link_lines(uint8_t stored);
+void k10d_companion_link_main_write(uint8_t v);
+void k10d_companion_link_txn_start(void);
+void k10d_companion_link_tx(uint8_t byte);
+void k10d_companion_link_clock(void);
+uint8_t k10d_companion_link_rx(void);
+int k10d_companion_link_irq31(void);
+int k10d_companion_link_irq30(void);
 static inline const uint8_t *frn_host(uint32_t a, unsigned n)
 {
     if (a - 0x80000000u <= 0x10000000u - n) return k10d_host_sdram ? k10d_host_sdram + (a - 0x80000000u) : NULL;
@@ -1332,6 +1341,7 @@ static inline uint32_t rd8_raw(CPUFRNState *e, uint32_t a)
         if (g == -2) { const char *e = getenv("FRN_GPIO107"); g = e ? (int)strtol(e, NULL, 16) : 0x80; }
         if (g) return cpu_ldub_data(e, a) | (uint32_t)g; }
     if (a == 0x50000106u) { frn_spi_init();
+        if (k10d_companion_env) return k10d_companion_link_lines(cpu_ldub_data(e, a));
         if (k10d_subcpu_enabled()) return k10d_subcpu_main_gpio106_read(cpu_ldub_data(e, a));
         if (frn_spi_on) { uint32_t b = cpu_ldub_data(e, a);
             /* Companion handshake lines (code-derived): the main CPU drives request bits
@@ -1363,7 +1373,9 @@ static inline uint32_t rd8_raw(CPUFRNState *e, uint32_t a)
             static int use_model = -1;
             if (use_model < 0) use_model = k10d_cpucom_enabled() && !getenv("FRN_SPI_INJ")
                                            && !getenv("FRN_SPI_R01") && !getenv("FRN_SPI_REPLY");
-            if (k10d_subcpu_enabled()) {
+            if (k10d_companion_env) {
+                b = k10d_companion_link_rx();
+            } else if (k10d_subcpu_enabled()) {
                 b = k10d_subcpu_spi_rx(frn_tr_out ? frn_tr_out : stderr);
             } else if (use_model) {
                 b = k10d_cpucom_rx(frn_tr_out ? frn_tr_out : stderr);
@@ -1485,7 +1497,9 @@ static inline void wr8_raw(CPUFRNState *e, uint32_t a, uint32_t v)
     } else if (a >= 0x48 && a <= 0x4F) {
         frn_timer_reg_written(e);
     } else if (a == 0x50000106u) {
-        if (k10d_subcpu_enabled()) {
+        if (k10d_companion_env) {
+            k10d_companion_link_main_write(v & 0xff);
+        } else if (k10d_subcpu_enabled()) {
             k10d_subcpu_main_gpio106_write(v & 0xff);
         } else {
         /* DSP handshake: a req bit (0x20/0x40/0x80) rising schedules one ack pulse
@@ -1505,7 +1519,9 @@ static inline void wr8_raw(CPUFRNState *e, uint32_t a, uint32_t v)
         /* CPUCOM TX byte: record it so the per-command responder can see which
          * command the firmware is sending. [0]=Cmd, [1]=OutSize, [2..]=data. */
         frn_spi_init();
-        if (k10d_subcpu_enabled()) {
+        if (k10d_companion_env) {
+            k10d_companion_link_tx(v & 0xff);
+        } else if (k10d_subcpu_enabled()) {
             k10d_subcpu_spi_tx(v & 0xff, frn_tr_out ? frn_tr_out : stderr);
         } else if (frn_spi_on && frn_spi_txlen < (int)sizeof frn_spi_tx) {
             frn_spi_tx[frn_spi_txlen++] = v & 0xff;
@@ -1553,6 +1569,7 @@ static inline uint32_t rd16_raw(CPUFRNState *e, uint32_t a)
         return r; } }
     if (a == SPI_STATUS) { frn_spi_init();
         uint32_t r = cpu_lduw_be_data(e, a);
+        if (k10d_companion_env) return r & ~0x0400u;   /* companion link: the exchange happens at the clock */
         if (frn_spi_on) r &= ~0x0400u;   /* black-box DSP: transfer completes instantly (busy clear) */
         /* Hold BUSY for N status reads after each start (FRN_SPI_BUSY=N, default 20;
          * 0 = instant completion). Real transfers take time; while BUSY the firmware
@@ -1696,10 +1713,12 @@ static inline void wr16_raw(CPUFRNState *e, uint32_t a, uint32_t v)
         if (v & 0x200) { if (getenv("FRN_SPI_LOG")) fprintf(frn_tr_out?frn_tr_out:stderr,
                 "[spi] txn start (status<-0x%04x) reset pos\n", v & 0xffff);
             frn_spi_pos = 0; frn_spi_txlen = 0;
-            if (k10d_subcpu_enabled()) k10d_subcpu_spi_txn_start(frn_tr_out ? frn_tr_out : stderr);
+            if (k10d_companion_env) k10d_companion_link_txn_start();
+            else if (k10d_subcpu_enabled()) k10d_subcpu_spi_txn_start(frn_tr_out ? frn_tr_out : stderr);
             else k10d_cpucom_txn_start(frn_tr_out ? frn_tr_out : stderr); }
         if (v & 0x100) {
-            if (k10d_subcpu_enabled()) k10d_subcpu_spi_clock(frn_tr_out ? frn_tr_out : stderr);
+            if (k10d_companion_env) k10d_companion_link_clock();
+            else if (k10d_subcpu_enabled()) k10d_subcpu_spi_clock(frn_tr_out ? frn_tr_out : stderr);
             else frn_spi_busy = 1;   /* bit8 start -> transfer in progress */
         }
     } }
@@ -2078,14 +2097,16 @@ static void frn_deliver(CPUFRNState *e)
     /* Companion-CPU attention line (k10d_subcpu.c or k10d_cpucom.c): vector 31, level from ICR15. */
     static int cpucom_attn = 0;
     if (!cpucom_attn) {
-        if (k10d_subcpu_enabled() && k10d_subcpu_main_irq31()) cpucom_attn = 1;
+        if (k10d_companion_env) { if (k10d_companion_link_irq31()) cpucom_attn = 1; }
+        else if (k10d_subcpu_enabled() && k10d_subcpu_main_irq31()) cpucom_attn = 1;
         else if (!k10d_subcpu_enabled() && k10d_cpucom_enabled() && k10d_cpucom_attention()) cpucom_attn = 1;
     }
     if (cpucom_attn) { lev[n] = frn_icr(e, 0x44f) & 0x1F; vec[n] = 31; kind[n] = 4; n++; }
     /* Companion-CPU capture sync line (P0A.7 -> 0x50000106 bit 0): vector 30, ICR14 (0x44e). */
     static int subcpu_rel_irq = 0;
-    if (k10d_subcpu_enabled()) {
-        if (k10d_subcpu_main_irq30() && (frn_icr(e, 0x44e) & 0x1F) < 0x1F) {
+    if (k10d_subcpu_enabled() || k10d_companion_env) {
+        if ((k10d_companion_env ? k10d_companion_link_irq30() : k10d_subcpu_main_irq30())
+            && (frn_icr(e, 0x44e) & 0x1F) < 0x1F) {
             subcpu_rel_irq = 1;
         }
         if (subcpu_rel_irq) {
