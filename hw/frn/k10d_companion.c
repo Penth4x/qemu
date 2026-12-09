@@ -507,6 +507,9 @@ static int sub_iolog_left(void)
 {
     static int left = -1;
     if (left < 0) { const char *e = getenv("FRN_COMPANION_IOLOG"); left = e ? (atoi(e) > 1 ? atoi(e) : 400) : 0; }
+    static long long from = -1;    /* FRN_COMPANION_IOLOG_FROM=n: start at companion instruction n */
+    if (from < 0) { const char *f = getenv("FRN_COMPANION_IOLOG_FROM"); from = f ? atoll(f) : 0; }
+    if (from && k10d_companion_env && (long long)k10d_companion_env->icount < from) return 0;
     return left > 0 ? left-- : 0;
 }
 
@@ -810,6 +813,14 @@ static void sub_flash_write(void *o, hwaddr off, uint64_t v, unsigned size)
 {
     uint8_t *rom = memory_region_get_ram_ptr(&sub_flash);
     uint32_t a = (SUB_FLASH_BASE + off) & ~1u, d = (size == 1) ? v : (v >> (8 * (size - 2))) & 0xffff;
+    static int fllog = -1;     /* FRN_COMPANION_FLLOG=n: log the first n flash command writes */
+    if (fllog < 0) { const char *e = getenv("FRN_COMPANION_FLLOG"); fllog = e ? atoi(e) : 0; }
+    if (fllog > 0) {
+        fllog--;
+        fprintf(stderr, "[companion] flash wr 0x%05x sz%u = 0x%llx (word 0x%04x) state %d flcr 0x%02x pc 0x%x\n",
+                SUB_FLASH_BASE + (unsigned)off, size, (unsigned long long)v, d, sub_fl_state, sub_flctl_store[0],
+                k10d_companion_env ? k10d_companion_env->pc : 0);
+    }
     if (!(sub_flctl_store[0] & 0x02)) return;                 /* WE off: the array is read-only */
     switch (sub_fl_state) {
     case 0: case 3:
