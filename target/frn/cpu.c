@@ -96,6 +96,11 @@ static void frn_cpu_reset_hold(Object *obj, ResetType type)
      * loading the firmware image (K10D: entry 0x10008000, r15 0x8003F000). */
     env->ilm = 0x0f;
     env->ext_irq_level = 31;
+    /* a board that knows the reset vector (the K10D companion MCU) gets a real FR reset */
+    if (env->reset_state_set) {
+        env->pc = env->reset_pc;
+        env->tbr = env->reset_tbr;
+    }
 }
 
 static void frn_disas_set_info(const CPUState *cpu, disassemble_info *info)

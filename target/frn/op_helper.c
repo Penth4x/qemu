@@ -32,6 +32,7 @@ extern int k10d_flash_array_mode(void);
 /* 1 while the K10D main CPU executes, 0 for a CPU without the main-board model (the companion):
  * main-board hooks, traces and debug knobs act only for the main CPU. One vCPU thread at a time. */
 static int frn_main_active = 1;
+extern CPUFRNState *k10d_companion_env;   /* hw/frn/k10d_companion.c, NULL unless FRN_COMPANION */
 static inline const uint8_t *frn_host(uint32_t a, unsigned n)
 {
     if (a - 0x80000000u <= 0x10000000u - n) return k10d_host_sdram ? k10d_host_sdram + (a - 0x80000000u) : NULL;
@@ -1176,11 +1177,11 @@ static void ar_write(CPUFRNState *e, int k) {
     for (int i = s->sp - 1; i >= 0 && s->f[i].va; i--) s->f[i].pend &= ~b;
 }
 static inline uint32_t ar_rd(CPUFRNState *e, int k) {
-    if (unlikely(ar_on > 0) && (unsigned)(k - 4) < 4) ar_read(e, k);
+    if (unlikely(ar_on > 0) && frn_main_active && (unsigned)(k - 4) < 4) ar_read(e, k);
     return e->regs[k];
 }
-static inline void ar_wr(CPUFRNState *e, int k, uint32_t v) { if (!frn_main_active) return;
-    if (unlikely(ar_on > 0) && (unsigned)(k - 4) < 4) ar_write(e, k);
+static inline void ar_wr(CPUFRNState *e, int k, uint32_t v) {
+    if (unlikely(ar_on > 0) && frn_main_active && (unsigned)(k - 4) < 4) ar_write(e, k);
     e->regs[k] = v;
 }
 #define AR_R(k) ar_rd(env, (k))
@@ -3336,6 +3337,27 @@ void HELPER(frn_interp)(CPUFRNState *env)
     if (env->board_main) {
         frn_main_active = 1;
         for (int i = 0; i < batch; i++) { env->icount++; frn_interp_one(env); }
+        if (k10d_companion_env) {
+            /* the companion MCU (hw/frn/k10d_companion.c): one instruction per four main ones,
+             * stepped here so both stay on the instruction time base (deterministic) */
+            static int owed;
+            CPUFRNState *c = k10d_companion_env;
+            frn_main_active = 0;
+            static long pclog = -1;   /* FRN_COMPANION_PCLOG=n: log its first n instructions */
+            if (pclog < 0) { const char *pl = getenv("FRN_COMPANION_PCLOG"); pclog = pl ? strtol(pl, NULL, 0) : 0; }
+            for (owed += batch; owed >= 4; owed -= 4) {
+                c->icount++;
+                frn_take_ext_irq(c);
+                if (unlikely(pclog > 0)) {
+                    pclog--;
+                    fprintf(stderr, "[companion] #%llu pc 0x%05x sp 0x%05x r4 %08x r12 %08x ilm %u i %u\n",
+                            (unsigned long long)c->icount, c->pc, c->regs[15], c->regs[4], c->regs[12],
+                            c->ilm, c->i_flag);
+                }
+                frn_exec_insn(c);
+            }
+            frn_main_active = 1;
+        }
     } else {
         frn_main_active = 0;
         for (int i = 0; i < batch; i++) { env->icount++; frn_take_ext_irq(env); frn_exec_insn(env); }
