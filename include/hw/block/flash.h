@@ -31,6 +31,10 @@ void pflash_cfi01_legacy_drive(PFlashCFI01 *dev, DriveInfo *dinfo);
 OBJECT_DECLARE_SIMPLE_TYPE(PFlashCFI02, PFLASH_CFI02)
 
 
+/* Use a board clock (ns) for erase/program timing instead of QEMU_CLOCK_VIRTUAL; operations
+ * then complete lazily at the next device access. */
+void pflash_cfi02_set_clock(PFlashCFI02 *pfl, int64_t (*clock_ns)(void));
+
 PFlashCFI02 *pflash_cfi02_register(hwaddr base,
                                    const char *name,
                                    hwaddr size,

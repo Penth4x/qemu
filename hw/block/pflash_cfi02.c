@@ -91,8 +91,20 @@ struct PFlashCFI02 {
     uint16_t ident3;
     uint16_t unlock_addr0;
     uint16_t unlock_addr1;
-    uint8_t cfi_table[0x4d];
+    uint8_t cfi_table[0x50];
+    uint8_t boot_flag;     /* CFI 0x4F: top/bottom boot sector flag (AMD extended query v1.1) */
     QEMUTimer timer;
+    /*
+     * Optional board clock (pflash_cfi02_set_clock): when set, erase/program timing runs on it
+     * instead of QEMU_CLOCK_VIRTUAL, and an expired operation completes at the next access of
+     * the device (lazily) rather than from a QEMU timer -- deterministic for a machine whose
+     * time base is its instruction count. Flash state is only observable through an access,
+     * and while an operation is running the array is not in ROMD mode, so every read reaches
+     * pflash_read() and sees exactly the status a real chip would show.
+     */
+    int64_t (*clock_ns)(void);
+    int64_t deadline_ns;
+    bool deadline_armed;
     /*
      * The device replicates the flash memory across its memory space.  Emulate
      * that by having a container (.mem) filled with an array of aliases
@@ -242,6 +254,35 @@ static inline bool pflash_erase_suspend_mode(PFlashCFI02 *pfl)
     return pfl->erase_time_remaining > 0;
 }
 
+static int64_t pflash_now_ns(PFlashCFI02 *pfl)
+{
+    return pfl->clock_ns ? pfl->clock_ns() : qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+}
+
+static void pflash_timer_arm(PFlashCFI02 *pfl, int64_t expire_ns)
+{
+    if (pfl->clock_ns) {
+        pfl->deadline_ns = expire_ns;
+        pfl->deadline_armed = true;
+    } else {
+        timer_mod(&pfl->timer, expire_ns);
+    }
+}
+
+static void pflash_timer_cancel(PFlashCFI02 *pfl)
+{
+    if (pfl->clock_ns) {
+        pfl->deadline_armed = false;
+    } else {
+        timer_del(&pfl->timer);
+    }
+}
+
+static int64_t pflash_timer_expire_ns(PFlashCFI02 *pfl)
+{
+    return pfl->clock_ns ? pfl->deadline_ns : timer_expire_time_ns(&pfl->timer);
+}
+
 static void pflash_timer(void *opaque)
 {
     PFlashCFI02 *pfl = opaque;
@@ -257,8 +298,7 @@ static void pflash_timer(void *opaque)
         if ((pfl->status & 0x08) == 0) {
             assert_dq3(pfl);
             uint64_t timeout = pflash_erase_time(pfl);
-            timer_mod(&pfl->timer,
-                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + timeout);
+            pflash_timer_arm(pfl, pflash_now_ns(pfl) + timeout);
             trace_pflash_erase_timeout(pfl->name, pfl->sectors_to_erase);
             return;
         }
@@ -276,6 +316,20 @@ static void pflash_timer(void *opaque)
     } else {
         pflash_mode_read_array(pfl);
     }
+}
+
+/* Board clock: complete an operation whose deadline has passed (it may arm the next phase). */
+static void pflash_poll(PFlashCFI02 *pfl)
+{
+    while (pfl->clock_ns && pfl->deadline_armed && pfl->clock_ns() >= pfl->deadline_ns) {
+        pfl->deadline_armed = false;
+        pflash_timer(pfl);
+    }
+}
+
+void pflash_cfi02_set_clock(PFlashCFI02 *pfl, int64_t (*clock_ns)(void))
+{
+    pfl->clock_ns = clock_ns;
 }
 
 /*
@@ -331,6 +385,7 @@ static bool pflash_sector_is_erasing(PFlashCFI02 *pfl, hwaddr offset)
 static uint64_t pflash_read(void *opaque, hwaddr offset, unsigned int width)
 {
     PFlashCFI02 *pfl = opaque;
+    pflash_poll(pfl);
     hwaddr boff;
     uint64_t ret;
 
@@ -449,13 +504,14 @@ static void pflash_sector_erase(PFlashCFI02 *pfl, hwaddr offset)
     ++pfl->sectors_to_erase;
     set_bit(sector_info.num, pfl->sector_erase_map);
     /* Set (or reset) the 50 us timer for additional erase commands.  */
-    timer_mod(&pfl->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 50000);
+    pflash_timer_arm(pfl, pflash_now_ns(pfl) + 50000);
 }
 
 static void pflash_write(void *opaque, hwaddr offset, uint64_t value,
                          unsigned int width)
 {
     PFlashCFI02 *pfl = opaque;
+    pflash_poll(pfl);
     hwaddr boff;
     uint8_t *p;
     uint8_t cmd;
@@ -504,7 +560,7 @@ static void pflash_write(void *opaque, hwaddr offset, uint64_t value,
         if (cmd == 0x30) { /* Erase Resume */
             if (pflash_erase_suspend_mode(pfl)) {
                 /* Resume the erase. */
-                timer_mod(&pfl->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                pflash_timer_arm(pfl, pflash_now_ns(pfl) +
                           pfl->erase_time_remaining);
                 pfl->erase_time_remaining = 0;
                 pfl->wcycle = 6;
@@ -644,7 +700,7 @@ static void pflash_write(void *opaque, hwaddr offset, uint64_t value,
             }
             set_dq7(pfl, 0x00);
             /* Wait the time specified at CFI address 0x22. */
-            timer_mod(&pfl->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+            pflash_timer_arm(pfl, pflash_now_ns(pfl) +
                       (1ULL << pfl->cfi_table[0x22]) * SCALE_MS);
             break;
         case 0x30: /* Sector erase */
@@ -675,13 +731,13 @@ static void pflash_write(void *opaque, hwaddr offset, uint64_t value,
                 if ((pfl->status & 0x08) == 0) {
                     pfl->erase_time_remaining = pflash_erase_time(pfl);
                 } else {
-                    int64_t delta = timer_expire_time_ns(&pfl->timer) -
-                        qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+                    int64_t delta = pflash_timer_expire_ns(pfl) -
+                        pflash_now_ns(pfl);
                     /* Make sure we have a positive time remaining. */
                     pfl->erase_time_remaining = delta <= 0 ? 1 : delta;
                 }
                 reset_dq3(pfl);
-                timer_del(&pfl->timer);
+                pflash_timer_cancel(pfl);
                 pflash_reset_state_machine(pfl);
                 return;
             }
@@ -833,7 +889,11 @@ static void pflash_cfi02_fill_cfi_table(PFlashCFI02 *pfl, int nb_regions)
     pfl->cfi_table[0x0b + pri_ofs] = 0x00;
     /* Page mode not supported. */
     pfl->cfi_table[0x0c + pri_ofs] = 0x00;
-    assert(0x0c + pri_ofs < ARRAY_SIZE(pfl->cfi_table));
+    /* Vpp min/max not supported; top/bottom boot sector flag (0 unless set) */
+    pfl->cfi_table[0x0d + pri_ofs] = 0x00;
+    pfl->cfi_table[0x0e + pri_ofs] = 0x00;
+    pfl->cfi_table[0x0f + pri_ofs] = pfl->boot_flag;
+    assert(0x0f + pri_ofs < ARRAY_SIZE(pfl->cfi_table));
 }
 
 static void pflash_cfi02_realize(DeviceState *dev, Error **errp)
@@ -982,6 +1042,7 @@ static const Property pflash_cfi02_properties[] = {
     DEFINE_PROP_UINT16("id3", PFlashCFI02, ident3, 0),
     DEFINE_PROP_UINT16("unlock-addr0", PFlashCFI02, unlock_addr0, 0),
     DEFINE_PROP_UINT16("unlock-addr1", PFlashCFI02, unlock_addr1, 0),
+    DEFINE_PROP_UINT8("boot-flag", PFlashCFI02, boot_flag, 0),
     DEFINE_PROP_STRING("name", PFlashCFI02, name),
 };
 

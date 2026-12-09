@@ -22,7 +22,7 @@
  * (k10d_subcpu_enabled()): the capture path needs the control CPU and wedges the
  * firmware without it.
  * P = power off (an all-zero 'A' record, which drives the firmware into its
- * power-off path, where it saves settings to flash; see k10d_flash.c / FRN_FLASH_SAVE).
+ * power-off path, where it saves settings to flash; see the flash chip in k10d.c / FRN_FLASH_SAVE).
  * Each change of button state is handed to the companion-CPU model, which queues the
  * message and raises the request interrupt on the CPU thread.
  */
