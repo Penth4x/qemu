@@ -38,7 +38,7 @@ void k10d_companion_tick(void);
 uint8_t k10d_companion_link_lines(uint8_t stored);
 void k10d_companion_link_main_write(uint8_t v);
 void k10d_companion_link_txn_start(void);
-void k10d_companion_link_tx(uint8_t byte);
+void k10d_companion_link_tx(uint8_t byte, uint32_t pc, uint32_t rp, uint64_t ic);
 void k10d_companion_link_clock(void);
 uint8_t k10d_companion_link_rx(void);
 int k10d_companion_link_busy(void);
@@ -1547,7 +1547,7 @@ static inline void wr8_raw(CPUFRNState *e, uint32_t a, uint32_t v)
          * command the firmware is sending. [0]=Cmd, [1]=OutSize, [2..]=data. */
         frn_spi_init();
         if (k10d_companion_env) {
-            k10d_companion_link_tx(v & 0xff);
+            k10d_companion_link_tx(v & 0xff, e->pc, e->rp, e->icount);
         } else if (frn_spi_on && frn_spi_txlen < (int)sizeof frn_spi_tx) {
             frn_spi_tx[frn_spi_txlen++] = v & 0xff;
             k10d_cpucom_tx(v & 0xff);

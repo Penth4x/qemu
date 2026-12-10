@@ -497,11 +497,15 @@ void k10d_companion_link_main_write(uint8_t v)
 void k10d_companion_link_txn_start(void) { }
 
 /* the main's data write only preloads its shift register; the companion clocks the byte */
-void k10d_companion_link_tx(uint8_t byte)
+/* main_ic/pc/rp: the main CPU's state at the data write, so a message can be traced back to the main's
+ * code (the effect trace indexes calls by the main's icount) */
+void k10d_companion_link_tx(uint8_t byte, uint32_t pc, uint32_t rp, uint64_t main_ic)
 {
     lk_main_tx = byte;
     lk_main_busy = true;
-    if (getenv("FRN_COMPANION_UARTLOG")) fprintf(stderr, "[companion] link main preloads 0x%02x\n", byte);
+    if (getenv("FRN_COMPANION_UARTLOG"))
+        fprintf(stderr, "[companion] link main preloads 0x%02x main ic %llu pc 0x%08x rp 0x%08x\n", byte,
+                (unsigned long long)main_ic, pc, rp);
 }
 
 void k10d_companion_link_clock(void)

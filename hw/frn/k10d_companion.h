@@ -35,7 +35,7 @@ void k10d_companion_post_key_record(const uint8_t *rec);  /* 9-byte switch recor
 uint8_t k10d_companion_link_lines(uint8_t stored);   /* main reads 0x50000106 */
 void k10d_companion_link_main_write(uint8_t v);       /* main writes 0x50000106 */
 void k10d_companion_link_txn_start(void);
-void k10d_companion_link_tx(uint8_t byte);
+void k10d_companion_link_tx(uint8_t byte, uint32_t pc, uint32_t rp, uint64_t main_ic);
 void k10d_companion_link_clock(void);
 uint8_t k10d_companion_link_rx(void);
 int k10d_companion_link_busy(void);                   /* main SPI status BUSY */
