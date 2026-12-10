@@ -2504,6 +2504,42 @@ static void frn_interp_one(CPUFRNState *env)
                                              s = (*e == ',') ? e + 1 : NULL; } }
       for (int i = 0; i < xn; i++) if (env->pc == xpc[i]) {
           fprintf(stderr, "[exit] pc 0x%08x reached at ic=%ld\n", env->pc, frn_ic); exit(0); } }
+    /* FRN_STOCK_EXEC=1 | lo-hi[,lo-hi...] (hex): report each distinct point where the main CPU
+     * starts executing inside the given code ranges, coming from outside them (a call, jump or
+     * return into stock code). "1" = the stock image's code outside the boot block:
+     * 0x10008000-0x100F0000 and 0x10100000-0x10622400 (the recompiled firmware links above). For the
+     * recompiled firmware this lists the stock code it still runs; data reads are not reported. */
+    if (env->board_main) {
+        static int si = 0, sn = 0; static uint32_t slo[8], shi[8], sprev;
+        static uint32_t seen[1 << 16]; static int nseen;
+        if (!si) {
+            si = 1; const char *s = getenv("FRN_STOCK_EXEC");
+            if (s && !strcmp(s, "1")) {
+                slo[0] = 0x10008000u; shi[0] = 0x100F0000u; slo[1] = 0x10100000u; shi[1] = 0x10622400u; sn = 2;
+            } else while (s && *s && sn < 8) {
+                char *e; slo[sn] = (uint32_t)strtoul(s, &e, 16);
+                if (*e != '-') break;
+                shi[sn++] = (uint32_t)strtoul(e + 1, &e, 16);
+                s = (*e == ',') ? e + 1 : NULL;
+            }
+        }
+        if (sn) {
+            uint32_t pc = env->pc; int in = 0, was = 0;
+            for (int i = 0; i < sn; i++) {
+                in |= pc - slo[i] < shi[i] - slo[i];
+                was |= sprev - slo[i] < shi[i] - slo[i];
+            }
+            if (in && !was) {
+                uint32_t h = (pc * 2654435761u) >> 16;
+                while (seen[h] && seen[h] != pc) h = (h + 1) & 0xffff;
+                if (!seen[h] && nseen < 60000) {
+                    seen[h] = pc; nseen++;
+                    fprintf(stderr, "[stock-exec] enter 0x%08x from 0x%08x rp 0x%08x ic %ld\n", pc, sprev, env->rp, frn_ic);
+                }
+            }
+            sprev = pc;
+        }
+    }
     /* FRN_PCLOG=<hex>: print ic + r4..r7 every time PC hits <hex> (function entry logger).
      * The LAST line before a derail is the fatal invocation's incoming args. */
     { static int pl=0; static uint32_t plpc=0;
