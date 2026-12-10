@@ -90,6 +90,18 @@ static SubTimer sub_tmr[] = {
 #define SUB_NTMR ((int)(sizeof(sub_tmr) / sizeof(sub_tmr[0])))
 
 /*
+ * 16-bit free-running timer 0 and its output compare unit: TCDT 0xD8 (the count), TCCS 0xDA/0xDB
+ * (low byte: STOP bit 4, MODE bit 3 = clear the count on a compare-0 match, CLR bit 2 = write 1 to
+ * clear, CLK bits 1-0), OCCP1 0xE8, OCCP0 0xEA, OCS1/OCS0 0xEC/0xED (OCS0: IOP1 bit 7 / IOP0 bit 6
+ * match flags, write 0 clears, 1 keeps; IOE1 bit 5 / IOE0 bit 4; CST1 bit 1 / CST0 bit 0 enable the
+ * compares). A compare-1 match with IOE1 requests vector 62, the program's metering and shutter
+ * scheduler: it runs OCCP0 = 0x7D00 as the period and re-arms OCCP1 relative to TCDT. The count
+ * clock for CLK 0-3 is taken as phi/4, /8, /16, /32 (an assumption; the program uses CLK 3).
+ */
+static uint16_t sub_frt;
+static uint32_t sub_frt_pre;                 /* phi cycles toward the next count */
+
+/*
  * PPG channels 0-5 at 0x120 + 8n (FR60 manual chapter "PPG"): PTMR +0 (R), PCSR +2 (cycle), PDUT +4
  * (duty), PCNH +6 (CNTE STGR MDSE RTRG CKS1-0 PGMS), PCNL +7 (EGS1-0 IREN IRQF IRS1-0 - OSEL). A
  * software trigger (STGR) with CNTE loads PCSR into the 16-bit down counter; it counts at phi,
@@ -122,7 +134,8 @@ static SubPpg sub_ppg[6] = {      /* FR60 vector table: PPG 0/1 52, PPG 2/3 53, 
  * (BUSY INT INTE - STS1 STS0 STAR -), ADCT at +2, results ADTH/ADTL at +4 + 2*(channel & 3). STAR
  * starts a conversion (BUSY) that ends after SUB_ADC_INSNS instructions with INT; in scan mode every
  * channel from ACS to the end of its group of four is converted. This variant has a unit at 0x78
- * (standard) and one at 0x84. Inputs: FRN_COMPANION_ADC=ch:value,... (10-bit), else 0x300.
+ * (standard) and one at 0x84. Inputs: FRN_COMPANION_ADC=ch:value,... (10-bit), else 0x300 (channel 1:
+ * 0x080).
  */
 #define SUB_ADC_INSNS 200
 typedef struct { uint32_t base; int busy; } SubAdc;
@@ -195,7 +208,11 @@ void k10d_companion_uart_rx(int ch, uint8_t byte)
  * the button row selected by register 5 bits 6-4 (0x60 row 0, 0x50 row 1, 0x30 row 2; active low;
  * row 0: bit 0 right, 1 left, 2 down, 3 up, 4 OK, 7 MENU). Register 3: bit 7 low = power OK, bit 4
  * low = AC adapter, so the program powers the main CPU. A write to register 0x0E starts an AF
- * sensor integration: port 5 bit 7 goes low until it is done.
+ * sensor integration. The AF module (SAFOX) is also a serial peripheral on channel 1, selected by
+ * port 2 bit 3: its ready line is port 5 bit 7, pulled LOW once it has processed a command (a byte
+ * received on channel 1, or an integration started by register 0x0E) and released high when the
+ * program drops port 2 bit 3 to start the next one. The program checks this at power-up (0x000D003A
+ * waits for the line with a timer); a module that never answers keeps it in standby.
  * Port 0 bit 0 is pulled up as an input (normal boot, no service jig).
  */
 static uint16_t brd_eeprom[1024];
@@ -205,7 +222,16 @@ static uint16_t brd_ee_out;
 static uint8_t brd_ee_do = 1;
 static uint8_t brd_asic[16], brd_asic_reg, brd_sw_row[3] = { 0xff, 0xff, 0xff };
 static uint8_t brd_p0_prev, brd_p2_prev;
-static int brd_af_busy;
+static int brd_af_busy;                   /* instructions until the AF module is ready */
+static bool brd_af_ready;                 /* port 5 bit 7 low */
+
+/* channel 1's other end, the AF module: each command byte makes it busy, then ready */
+static uint8_t brd_af_xfer(void *opaque, uint8_t tx)
+{
+    brd_af_busy = 200;
+    brd_af_ready = false;
+    return 0xff;
+}
 
 /*
  * Button records from the UI / FRN_INPUT (k10d_cpucom_post_key_record): 9 bytes in the layout of the
@@ -223,6 +249,36 @@ void k10d_companion_post_key_record(const uint8_t *rec)
     if (w - brd_key_r >= 16) return;
     memcpy(brd_key_ring[w % 16], rec, 9);
     __atomic_store_n(&brd_key_w, w + 1, __ATOMIC_RELEASE);
+}
+
+/*
+ * Mirror / shutter-charge motor and its cam (one revolution: mirror up, then mirror down and
+ * shutter charge). Port 5 bits 3/4 drive the motor's H-bridge, active low: bit 3 low with bit 4
+ * high runs it forward (the program's release drive, 0xF2 at 0x000ED6A2); any other combination
+ * (brake, coast, the reverse brake pulses) stops it -- no inertia is modelled. The cam's contacts
+ * are ASIC register 3: bit 5 is low while the cam is at 20-60 and 140-180 degrees (mirror), bit 7
+ * high at 200-270 and 300-355 (charge); at rest (0) both read as at power-on. The contact windows
+ * follow Cairn's model (7cecf41791), the arrangement with which the stock program completes a
+ * release. Speed: one degree per FRN_COMPANION_CAM_PHI phi cycles (default 300, ~6.5 ms per turn).
+ */
+static uint32_t brd_cam_pos, brd_cam_acc;
+
+static void brd_cam_tick(void)
+{
+    static long per = -1;
+    if (per < 0) { const char *e = getenv("FRN_COMPANION_CAM_PHI"); per = e && atol(e) > 0 ? atol(e) : 300; }
+    uint8_t drive = (sub_io[0x05] | ~sub_io[0x405]) & 0x18;            /* undriven pins float high */
+    if (drive == 0x10)
+        for (brd_cam_acc += sub_cpi; brd_cam_acc >= (uint32_t)per; brd_cam_acc -= per)
+            if (++brd_cam_pos >= 360) brd_cam_pos = 0;
+    uint32_t c = brd_cam_pos;
+    bool mirror = (c >= 20 && c < 60) || (c >= 140 && c < 180);
+    bool charge = (c >= 200 && c < 270) || (c >= 300 && c < 355);
+    uint8_t r3 = (brd_asic[3] & ~0xa0) | (mirror ? 0 : 0x20) | (charge ? 0x80 : 0);
+    if (r3 != brd_asic[3] && getenv("FRN_COMPANION_PWRLOG"))
+        fprintf(stderr, "[companion] cam %u: asic reg 3 %02x -> %02x at %llu\n", c, brd_asic[3], r3,
+                (unsigned long long)(k10d_companion_env ? k10d_companion_env->icount : 0));
+    brd_asic[3] = r3;
 }
 
 static void brd_key_tick(void)
@@ -313,12 +369,13 @@ static void brd_port_written(uint32_t a)
             uint8_t r = brd_asic_reg & 0x0f, nib = brd_p0_prev & 0x0f;
             if ((brd_asic_reg | brd_p0_prev) & 0x10) brd_asic[r] = (brd_asic[r] & 0x0f) | nib << 4;
             else brd_asic[r] = (brd_asic[r] & 0xf0) | nib;
-            if (r == 0x0e) brd_af_busy = 40;
+            if (r == 0x0e) { brd_af_busy = 40; brd_af_ready = false; }
             if (getenv("FRN_COMPANION_PWRLOG"))
                 fprintf(stderr, "[companion] asic reg %x <- %02x at %llu\n", r, brd_asic[r],
                         (unsigned long long)(k10d_companion_env ? k10d_companion_env->icount : 0));
         }
     }
+    if ((brd_p2_prev & 0x08) && !(p2 & 0x08)) { brd_af_busy = 0; brd_af_ready = false; }
     brd_p0_prev = p0;
     brd_p2_prev = p2;
     if (getenv("FRN_COMPANION_PWRLOG") && a != 0 && a != 0x400) {
@@ -353,7 +410,7 @@ static uint8_t brd_port_pins(uint32_t a)
             pins = (pins & 0xf0) | nib;
         }
     }
-    if (a == 5) pins = brd_af_busy ? (pins & ~0x80) : (pins | 0x80);
+    if (a == 5) pins = brd_af_ready ? (pins & ~0x80) : (pins | 0x80);
     return pins;
 }
 
@@ -538,6 +595,7 @@ static void sub_irq_update(void)
     uint8_t p0 = sub_io[0x40] & sub_io[0x41];
     for (int ch = 0; ch < 8; ch++) if (p0 & (1u << ch)) SUB_REQ(16 + ch);
     if (sub_io[0xD0] & sub_io[0xD1]) SUB_REQ(37);
+    if ((sub_io[0xED] & 0xA0) == 0xA0) SUB_REQ(62);       /* OCU compare 1: IOP1 && IOE1 */
     for (int i = 0; i < SUB_NUART; i++) {
         SubUart *u = &sub_uart[i];
         uint8_t ssr = sub_io[u->base];
@@ -628,6 +686,18 @@ void k10d_companion_tick(void)
             g->ptmr = g->pcsr;
         }
     }
+    if (!(sub_io[0xDB] & 0x10)) {                          /* free-running timer 0 + compares */
+        uint32_t div = 4u << (sub_io[0xDB] & 3);
+        for (sub_frt_pre += sub_cpi; sub_frt_pre >= div; sub_frt_pre -= div) {
+            sub_frt++;
+            uint8_t ocs = sub_io[0xED];
+            if ((ocs & 0x02) && sub_frt == (sub_io[0xE8] << 8 | sub_io[0xE9])) { sub_io[0xED] |= 0x80; dirty = true; }
+            if ((ocs & 0x01) && sub_frt == (sub_io[0xEA] << 8 | sub_io[0xEB])) {
+                sub_io[0xED] |= 0x40;
+                if (sub_io[0xDB] & 0x08) sub_frt = 0;
+            }
+        }
+    }
     for (sub_wt_acc += (uint64_t)sub_cpi * 32768; sub_wt_acc >= SUB_PHI_HZ; sub_wt_acc -= SUB_PHI_HZ) {
         static const uint8_t ws_sh[4] = { 10, 13, 14, 15 };
         sub_wt_count = (sub_wt_count + 1) & 0x7fff;
@@ -637,7 +707,8 @@ void k10d_companion_tick(void)
     for (int i = 0; i < 2; i++)
         if (sub_adc[i].busy && !--sub_adc[i].busy) { sub_adc_done(&sub_adc[i]); dirty = true; }
     brd_key_tick();
-    if (brd_af_busy) brd_af_busy--;
+    brd_cam_tick();
+    if (brd_af_busy && !--brd_af_busy) brd_af_ready = true;
     if (dirty) sub_irq_update();
 }
 
@@ -659,6 +730,8 @@ static uint8_t sub_rd8(uint32_t a)
         if (a == g->base + 1) return g->ptmr & 0xff;
         if (a == g->base + 6) return sub_io[a] & ~0x40;    /* STGR reads 0 */
     }
+    if (a == 0xD8) return sub_frt >> 8;                    /* TCDT: the running count */
+    if (a == 0xD9) return sub_frt & 0xff;
     for (int i = 0; i < SUB_NUART; i++) {
         SubUart *u = &sub_uart[i];
         if (a == u->base) return (sub_io[a] & 0x07) | (u->rdrf ? 0x10 : 0) | (u->tdre ? 0x08 : 0);
@@ -734,6 +807,10 @@ static void sub_wr8(uint32_t a, uint8_t v)
         sub_irq_update();
         return;
     }
+    if (a == 0xD8) { sub_frt = (sub_frt & 0x00ff) | v << 8; return; }   /* TCDT: load the count */
+    if (a == 0xD9) { sub_frt = (sub_frt & 0xff00) | v; return; }
+    if (a == 0xDB) { if (v & 0x04) sub_frt = 0; sub_io[a] = v & ~0x04; return; }   /* TCCS: CLR */
+    if (a == 0xED) { sub_io[a] = (v & 0x3f) | (sub_io[a] & v & 0xc0); sub_irq_update(); return; }
     if (a == 0x48C) {                                      /* WPCR: WIF write 0 clears; WCL 0 clears count */
         sub_io[a] = (v & ~0x80) | ((v & 0x80) ? (sub_io[a] & 0x80) : 0);
         if (!(v & 0x01)) sub_wt_count = 0;
@@ -906,6 +983,7 @@ void k10d_companion_init(const char *cpu_type, const uint8_t *image, size_t imag
     for (int i = 0; i < SUB_NUART; i++) sub_uart[i].tdre = true;   /* SSR reset 00001000B */
     brd_init();
     for (int i = 0; i < 16; i++) sub_adc_in[i] = 0x300;
+    sub_adc_in[1] = 0x080;   /* the power-up check (0x000D0138) rejects a channel-1 reading above 0xF0 */
     for (const char *e = getenv("FRN_COMPANION_ADC"); e && *e; ) {
         char *x; long ch = strtol(e, &x, 0);
         if (*x != ':') break;
@@ -914,6 +992,7 @@ void k10d_companion_init(const char *cpu_type, const uint8_t *image, size_t imag
         e = (*x == ',') ? x + 1 : x;
     }
     sub_uart[3].peer = (K10dCompanionUartPeer){ .xfer = lk_xfer };
+    sub_uart[1].peer = (K10dCompanionUartPeer){ .xfer = brd_af_xfer };
     memory_region_init_io(&sub_flctl, NULL, &sub_flctl_ops, NULL, "k10d.companion.flctl",
                           SUB_FLCTL_SIZE);
     memory_region_add_subregion(&sub_root, SUB_FLCTL_BASE, &sub_flctl);

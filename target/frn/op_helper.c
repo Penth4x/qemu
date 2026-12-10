@@ -1469,8 +1469,9 @@ static inline void frn_wr_watch(CPUFRNState *e, uint32_t a, uint32_t v)
         static int n;
         if (n++ < 2000000) {
             fprintf(frn_tr_out ? frn_tr_out : stderr,
-                    "[wrwatch] write 0x%08x (+0x%lx) = 0x%08x from pc~0x%08x rp 0x%08x\n",
-                    a, (long)(a - frn_wrwatch), v, e->pc, e->rp);
+                    "[wrwatch] %s write 0x%08x (+0x%lx) = 0x%08x from pc~0x%08x rp 0x%08x ic %llu\n",
+                    e->board_main ? "main" : "companion", a, (long)(a - frn_wrwatch), v, e->pc, e->rp,
+                    (unsigned long long)e->icount);
             fflush(frn_tr_out ? frn_tr_out : stderr);
         }
     }
@@ -1507,7 +1508,7 @@ static inline void frn_wr_watch(CPUFRNState *e, uint32_t a, uint32_t v)
 
 static inline void wr8_raw(CPUFRNState *e, uint32_t a, uint32_t v)
 {
-    if (!e->board_main) { cpu_stb_data(e, a, v); return; }
+    if (!e->board_main) { frn_wr_watch(e, a, v); cpu_stb_data(e, a, v); return; }
     if ((a == 0x5c004023u || a == 0x5c004024u)) { static int lg = -1, n; if (lg < 0) lg = getenv("FRN_CH2_LOG") ? 1 : 0;
         if (lg && n++ < 400) fprintf(stderr, "[ch2] tx 0x%02x (reg %x) pc~0x%08x\n", v & 0xff, a & 0xff, e->pc); }
 
@@ -1722,7 +1723,7 @@ static inline void wr16_raw(CPUFRNState *e, uint32_t a, uint32_t v)
         if (fl) fprintf(stderr, "[flashwr] 0x%06x = 0x%04x pc 0x%08x ic %llu\n", a - 0x10000000u, v & 0xffff, e->pc,
                         (unsigned long long)e->icount);
     }
-    if (!e->board_main) { cpu_stw_be_data(e, a, v); return; }
+    if (!e->board_main) { frn_wr_watch(e, a, v); cpu_stw_be_data(e, a, v); return; }
     if (a < 0x50) { wr8(e, a, v >> 8); wr8(e, a + 1, v); return; }
     frn_ft_mem('W', a, v, 2);
     frn_wr_hist(a); frn_wr_watch(e, a, v);
@@ -1760,7 +1761,7 @@ uint64_t frn_lcd_writes;      /* debug: count of LCD-reg writes */
 uint32_t frn_lcd_scanout;     /* debug: scanout base once programmed */
 static inline void wr32_raw(CPUFRNState *e, uint32_t a, uint32_t v)
 {
-    if (!e->board_main) { cpu_stl_be_data(e, a, v); return; }
+    if (!e->board_main) { frn_wr_watch(e, a, v); cpu_stl_be_data(e, a, v); return; }
     /* the main flash chip (hw/frn/k10d.c) has a 16-bit bus: a word store is two bus cycles */
     if (a - 0x10000000u < 0x00800000u) { wr16_raw(e, a, v >> 16); wr16_raw(e, a + 2, v & 0xffff); return; }
     if (a < 0x50) { wr8(e, a, v >> 24); wr8(e, a + 1, v >> 16);
