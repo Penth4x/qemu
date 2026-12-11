@@ -127,14 +127,20 @@ uint32_t k10d_sd_dbg_regs[4];      /* host fills: +0x00 SDMA addr, +0x0c xfer mo
 int k10d_sd_command(uint16_t cmd, uint32_t arg, uint8_t *resp, uint32_t blksize)
 {
     if (!sd_open()) return 0;
-    static int lg = -1, nl;
-    if (lg < 0) lg = getenv("FRN_SD_LOG") ? 1 : 0;
-    if (lg && nl++ < 400) fprintf(stderr, "[sd] %sCMD%d (0x%04x) arg 0x%08x blksz %u  sdma 0x%08x mode 0x%04x cnt %u\n",
-                                  app_cmd ? "A" : "", cmd >> 8, cmd, arg, blksize,
-                                  k10d_sd_dbg_regs[0], k10d_sd_dbg_regs[1], k10d_sd_dbg_regs[2]);
-    if (lg && nl <= 400 && current_cpu && getenv("FRN_SD_LOG_CALLER")) {   /* who issued it: pc, rp */
+    /* FRN_SD_LOG_MAX=n caps the log at n commands (default: no cap -- a silent cap made a long run look as if
+     * the firmware stopped using the card); reaching the cap is logged */
+    static int lg = -1, nl; static long lmax;
+    if (lg < 0) { lg = getenv("FRN_SD_LOG") ? 1 : 0; const char *m = getenv("FRN_SD_LOG_MAX"); lmax = m ? strtol(m, NULL, 0) : 0; }
+    int logit = lg && (!lmax || nl < lmax);
+    if (lg && lmax && nl == lmax) fprintf(stderr, "[sd] (log cap FRN_SD_LOG_MAX=%ld reached; later commands not logged)\n", lmax);
+    if (lg) nl++;
+    if (logit) fprintf(stderr, "[sd] %sCMD%d (0x%04x) arg 0x%08x blksz %u  sdma 0x%08x mode 0x%04x cnt %u\n",
+                       app_cmd ? "A" : "", cmd >> 8, cmd, arg, blksize,
+                       k10d_sd_dbg_regs[0], k10d_sd_dbg_regs[1], k10d_sd_dbg_regs[2]);
+    if (logit && current_cpu && getenv("FRN_SD_LOG_CALLER")) {   /* who issued it: pc, rp, and the issuing CPU's
+                                                                  * icount (the effect trace indexes calls by it) */
         CPUFRNState *ce = cpu_env(current_cpu);
-        fprintf(stderr, "[sd]    from pc 0x%08x rp 0x%08x\n", ce->pc, ce->rp);
+        fprintf(stderr, "[sd]    from pc 0x%08x rp 0x%08x ic %llu\n", ce->pc, ce->rp, (unsigned long long)ce->icount);
     }
     int idx = cmd >> 8, app = app_cmd;
     app_cmd = 0;
