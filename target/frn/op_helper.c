@@ -1049,7 +1049,7 @@ static inline void frn_ui_check(CPUFRNState *e, uint32_t a, int sz){
  *              current task id, identified d-current from get_task_state_or_current + the
  *              stock trace: ids 0..39, one store per dispatch; several tasks share a stack
  *              page, so the SPPG record is NOT a task identity)  (3 B)
- *   0x31 ICNT  u64 instruction count (every 2^16 insns)  (9 B)
+ *   0x31 ICNT  u64 instruction count (every 2^16 insns, and exactly at every TASK switch)  (9 B)
  *   0x27 FRAME u32 frame number u32 low half of its hash -- with FRN_FRAMES, a new screen was captured
  *              here (k10d_display.c: <dir>/frame_NNNN.ppm)  (9 B)
  *   0x26 HWST  u8 width u32 addr u32 val -- a store made by HARDWARE (DMA, image processor, flash
@@ -1229,7 +1229,12 @@ static void etr_taskvar(CPUFRNState *e) {
     uint32_t cur = etr_tvsz == 1 ? cpu_ldub_data(e, etr_tv) : etr_tvsz == 2 ? cpu_lduw_be_data(e, etr_tv)
                                                             : cpu_ldl_be_data(e, etr_tv);
     if (cur == etr_tvcur) return;
-    etr_tvcur = cur; uint8_t *q = etr_room(3); q[0] = 0x32; uint16_t c16 = cur; memcpy(q + 1, &c16, 2);
+    etr_tvcur = cur;
+    /* an exact ICNT before every task switch: the periodic one is every 2^16 instructions, too coarse to
+     * order two tasks that both run inside one such step -- and the order of tasks is what a wake-up
+     * race turns on */
+    { uint8_t *qi = etr_room(9); qi[0] = 0x31; uint64_t c = frn_ic; memcpy(qi + 1, &c, 8); }
+    uint8_t *q = etr_room(3); q[0] = 0x32; uint16_t c16 = cur; memcpy(q + 1, &c16, 2);
 }
 #define ETR_WR(W) static inline void wr##W(CPUFRNState *e, uint32_t a, uint32_t v) { \
     if (!etr_nest) a &= ~(uint32_t)(W / 8 - 1); \
