@@ -60,12 +60,15 @@ FRN_INPUT='<trigger>:<action>;<trigger>:<action>;...'      steps run in order
            pause           stop the VM (QMP STOP): screendump, then `cont`
            exit            flush the effect trace and exit 0
            mark            log only
+           gpio107=HEX     set the 0x50000107 input level (as FRN_GPIO107); the firmware samples it
+                           when the next button record arrives, so follow it with a key press
 ```
 
 | Variable | Meaning |
 |---|---|
 | `FRN_INPUT_TIMEOUT=n` | default per-step deadline (1e9 instructions) |
 | `FRN_INPUT_TASKVAR=addr` | the variable `idle=` watches (default 0x6a003758, halfword) |
+| `FRN_GPIO107=hex` | initial 0x50000107 input level (default 0x80; bit 0x20 = video-out cable detect, active low) |
 | `FRN_KEY_GAP=M` | minimum spacing of button records, in millions of instructions (default 6); shorter holds are stretched |
 
 Every step logs `[input] step <i> <trigger>:<action> ic=<n>` on stderr. The wrapper
