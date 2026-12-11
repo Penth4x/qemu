@@ -1362,7 +1362,11 @@ static inline uint32_t rd8_raw(CPUFRNState *e, uint32_t a)
      * RAM-backed and reads 0 (= all asserted) without this. Default 0x80: item 0x2c released.
      * With it asserted, every companion status update sends the mode controller to mode 0
      * (rear display off) instead of passing keys to the UI. 0x40 is left asserted (with it
-     * released the key messages are not processed); 0x20 unknown. FRN_GPIO107=0 = old behaviour. */
+     * released the key messages are not processed). 0x20 is the video-out cable detect, active
+     * low (k10d-firmware-c issue #7: item 0x2b -> event 30/230 -> 0x1048fbb6 programs the
+     * 0x4004xxxx video block, PAL or NTSC by setting 0xaa); the default leaves it asserted, i.e.
+     * the firmware sees a TV cable plugged in -- FRN_GPIO107=a0 is a camera without one.
+     * FRN_GPIO107=0 = old behaviour. */
     if (a == 0x50000107u) { static int g = -2;
         if (g == -2) { const char *e = getenv("FRN_GPIO107"); g = e ? (int)strtol(e, NULL, 16) : 0x80; }
         if (g) return cpu_ldub_data(e, a) | (uint32_t)g; }
