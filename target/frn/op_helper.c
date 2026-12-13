@@ -74,6 +74,7 @@ static inline uint32_t frn_icr(CPUFRNState *e, uint32_t a)
 void frn_etr_hw(int w, uint32_t a, uint32_t v);      /* FRN_ETRACE hardware store (below) */
 void frn_etr_frame(int n, uint32_t h);               /* FRN_ETRACE FRAME record (below) */
 int k10d_frames_tick(long ic, uint64_t *hash_out);   /* hw/frn/k10d_display.c (FRN_FRAMES) */
+int k10d_frames_final(long ic, uint64_t *hash_out);  /* hw/frn/k10d_display.c: the screen at exit */
 int  k10d_sd_read_cmd_fresh(void);                   /* hw/frn/k10d_sd.c: SDHC command/DMA ordering */
 void k10d_sd_clear_read_fresh(void);
 int  k10d_sd_write_cmd_fresh(void);
@@ -2408,6 +2409,8 @@ static void frn_poke_tick(CPUFRNState *e)
  *                            the firmware only re-runs code it has run before (booted / settled).
  *                            Must exceed the longest boot sleep (K10D stock: three timed waits of
  *                            33M instructions each). Counted from the previous step.
+ *            led=K           the SD access LED (0x5000010E bit 0) turns on for the K-th time since the
+ *                            previous step (the update flasher blinks it once the update is done)
  *            insns=N         N instructions after the previous step (a hold time: relative to a
  *                            firmware state, never an absolute point)
  *   action   key=NAME        press, then release, a rear button by qcode name (up down left right
@@ -2470,6 +2473,7 @@ static void frn_input_init(void)
         if (!strncmp(st, "idle=", 5)) { x->pc_trig = 0; x->n = strtol(st + 5, NULL, 0); }
         else if (!strncmp(st, "insns=", 6)) { x->pc_trig = 2; x->n = strtol(st + 6, NULL, 0); }
         else if (!strncmp(st, "quiet=", 6)) { x->pc_trig = 3; x->n = strtol(st + 6, NULL, 0); }
+        else if (!strncmp(st, "led=", 4)) { x->pc_trig = 4; x->n = strtol(st + 4, NULL, 0); x->pc = UINT32_MAX; }
         else if (!strncmp(st, "pc=", 3)) {
             char *k = strchr(st, '*'); x->pc_trig = 1; x->pc = strtoul(st + 3, NULL, 0);
             x->n = k ? strtol(k + 1, NULL, 0) : 1;
@@ -2498,6 +2502,9 @@ static inline void frn_input_step(CPUFRNState *env, uint32_t pc)
         if (pc != x->pc || ++frn_in_hits < x->n) return;
     } else if (x->pc_trig == 2) {
         if (frn_now() - frn_in_since < x->n) return;
+    } else if (x->pc_trig == 4) {            /* led=K: the K-th time the SD access LED turns on since the step began */
+        if (x->pc == UINT32_MAX) x->pc = k10d_sd_led_ons();
+        if (k10d_sd_led_ons() - x->pc < (unsigned long)x->n) return;
     } else if (x->pc_trig == 3) {
         long q = frn_last_new_fn > frn_in_since ? frn_last_new_fn : frn_in_since;
         if (frn_now() - q < x->n) return;
@@ -2520,6 +2527,7 @@ static inline void frn_input_step(CPUFRNState *env, uint32_t pc)
     } else if (!strcmp(x->act, "pause")) {
         qemu_system_vmstop_request_prepare(); qemu_system_vmstop_request(RUN_STATE_PAUSED);
     } else if (!strcmp(x->act, "exit")) {
+        { uint64_t fh; int fn = k10d_frames_final(frn_now(), &fh); if (fn >= 0) frn_etr_frame(fn, (uint32_t)fh); }
         etr_flush(); fflush(NULL); exit(0);
     }
 }

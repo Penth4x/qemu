@@ -113,6 +113,7 @@ static bool k10d_display_update(void *opaque)
  * alpha plane>" (SDRAM addresses) to <dir>/frames.txt.
  * Returns the new frame's number (for the trace's FRAME record), else -1. */
 static uint8_t cap_rgb[W * H * 4];
+static int frames_final;   /* k10d_frames_final: save the screen as it is now, stable or not */
 int k10d_frames_tick(long ic, uint64_t *hash_out)
 {
     static int on = -1, n = 0;
@@ -137,7 +138,7 @@ int k10d_frames_tick(long ic, uint64_t *hash_out)
     for (int i = 0; i < W * H; i++) { h ^= px[i] & 0xffffff; h *= 0x100000001b3ull; }
     int stable = h == prev_h;
     prev_h = h;
-    if (!stable || (n && h == saved_h)) return -1;
+    if ((!stable && !frames_final) || (n && h == saved_h)) return -1;
     saved_h = h;
     char p[600]; snprintf(p, sizeof p, "%s/frame_%04d.ppm", dir, n);
     FILE *f = fopen(p, "wb");
@@ -244,4 +245,15 @@ void k10d_display_init(void)
     qemu_console_resize(con, W, H);
     QemuInputHandlerState *hs = qemu_input_handler_register(NULL, &k10d_key_handler);
     qemu_input_handler_activate(hs);
+}
+
+/* The run is ending (FRN_INPUT exit): record the screen showing now if it differs from the last saved one,
+ * even if it has not been stable for a full sample -- a scenario that exits right after its final screen
+ * appears (user_update: COMPLETE, then the done-blink) would otherwise lose it. */
+int k10d_frames_final(long ic, uint64_t *hash_out)
+{
+    frames_final = 1;
+    int n = k10d_frames_tick(ic, hash_out);
+    frames_final = 0;
+    return n;
 }
