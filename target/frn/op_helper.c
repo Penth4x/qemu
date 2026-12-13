@@ -910,8 +910,10 @@ static long     frn_ic = 0;              /* global instruction counter */
  *   - any other instruction advances time by 1/E (FRN_CLOCK_E, default 64), so a call-free polling loop
  *     still sees time move.
  * Every time consumer (reload timers, autotimers, watch counter, image/capture engines, companion CPU or
- * its stub, FRN_INPUT triggers) runs on this clock. Unset (default): time = instructions, unchanged. */
-static int      frn_clk_mode = -1;       /* 0 instructions (default), 1 calls */
+ * its stub, FRN_INPUT triggers, FRN_FRAMES sampling) runs on this clock. It is the DEFAULT: an instruction
+ * clock makes any stock-vs-recompiled comparison diverge on timing alone (the recompiled firmware runs ~9%
+ * more instructions for the same work). FRN_CLOCK=insns restores time = instructions (single-build work only). */
+static int      frn_clk_mode = -1;       /* 1 calls (default), 0 instructions (FRN_CLOCK=insns) */
 static long     frn_clk = 0, frn_clk_owed = 0, frn_clk_ecnt = 0, frn_clk_k = 53, frn_clk_e = 64;
 static uint32_t *frn_clk_skip, frn_clk_taskvar = 0x6a003758u;
 static int      frn_clk_nskip;
@@ -919,7 +921,10 @@ static int frn_clk_cmp(const void *a, const void *b) { uint32_t x = *(const uint
 static void frn_clk_init(void)
 {
     const char *m = getenv("FRN_CLOCK");
-    frn_clk_mode = (m && !strcmp(m, "calls")) ? 1 : 0;
+    if (m && *m && strcmp(m, "calls") && strcmp(m, "insns")) {
+        fprintf(stderr, "FRN_CLOCK=%s: expected calls (default) or insns\n", m); exit(2);
+    }
+    frn_clk_mode = (m && !strcmp(m, "insns")) ? 0 : 1;
     if (frn_clk_mode != 1) return;
     const char *s;
     if ((s = getenv("FRN_CLOCK_K"))) frn_clk_k = strtol(s, NULL, 0);
