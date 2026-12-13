@@ -334,12 +334,12 @@ static uint8_t frn_sd_present_bits(void)
 {
     static int st = -1; static int64_t t0 = -1, eject_ms = -2;
     if (st < 0) st = k10d_sd_present() ? 2 : getenv("FRN_SD_PRESENT") ? 1 : 0;
-    /* FRN_SD_EJECT_MS=n: the card is "pulled" n ms (real time) after the first poll. The boot-block
+    /* FRN_SD_EJECT_MS=n: the card is "pulled" n ms of EMULATED time (frn_clock_ns) after the first poll. The boot-block
      * recovery loader waits for card inserted (bit 16) to clear (">>> EJECT SD CARD <<<")
      * before it runs the flasher. */
     if (eject_ms == -2) { const char *e = getenv("FRN_SD_EJECT_MS"); eject_ms = e ? atoi(e) : -1; }
     if (eject_ms >= 0 && st == 2) {
-        int64_t now = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
+        int64_t now = frn_clock_ns() / 1000000;     /* emulated ms: deterministic, unlike the host clock */
         if (t0 < 0) t0 = now;
         if (now - t0 >= eject_ms) return 0xf2;
     }
