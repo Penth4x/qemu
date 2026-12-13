@@ -610,10 +610,22 @@ static uint64_t frn_strap_read(void *opaque, hwaddr off, unsigned size)
                 (unsigned)(0x50000100 + off), size, size * 2, (unsigned)v, frn_cur_pc());
     return v;
 }
+/* The SD-card access LED is port 0x5000010E bit 0 (1 = lit): the update flasher blinks it forever once
+ * the update is done (stock flasher ROM 0x10008512 borl #1 / 0x1000854a bandl #14, after drawing COMPLETE);
+ * the boot-block recovery loader lights it before it runs its flasher. FRN_LED_LOG=1 logs every change. */
+static unsigned k10d_led_ons;
+unsigned k10d_sd_led_ons(void) { return k10d_led_ons; }
 static void frn_strap_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
 {
+    uint8_t led_was = frn_port_mem[0xe] & 1;
     for (unsigned i = 0; i < size; i++)
         frn_port_mem[(off + i) & 0xf] = (val >> (8 * (size - 1 - i))) & 0xff;
+    uint8_t led = frn_port_mem[0xe] & 1;
+    if (led != led_was) {
+        if (led) k10d_led_ons++;
+        if (getenv("FRN_LED_LOG"))
+            fprintf(stderr, "[led] SD access LED %s (#%u) pc 0x%08x\n", led ? "on" : "off", k10d_led_ons, frn_cur_pc());
+    }
     if (frn_port_log())
         fprintf(stderr, "[port] wr 0x%08x sz%u = 0x%0*x pc 0x%08x\n",
                 (unsigned)(0x50000100 + off), size, size * 2, (unsigned)val, frn_cur_pc());
