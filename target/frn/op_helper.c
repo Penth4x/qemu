@@ -1323,13 +1323,14 @@ static inline void frn_ft_mem(char kind, uint32_t a, uint32_t v, int sz)
 static long frn_tmr_deadline[4];
 static uint8_t frn_tmr_run[4], frn_tmr_uf[4];
 static long frn_tmr_ipt = -1;
-/* Nanoseconds on the machine's instruction time base (1 insn = FRN_TMR_IPT^-1 ticks of 33 MHz);
- * the main flash chip times erase/program on it (hw/frn/k10d.c), so runs stay deterministic. */
+/* Nanoseconds of emulated time (frn_now: the call clock by default, instructions under FRN_CLOCK=insns;
+ * 1 unit = FRN_TMR_IPT^-1 ticks of 33 MHz). The main flash chip times erase/program on it (hw/frn/k10d.c),
+ * so it runs on the same clock as every other time consumer and runs stay deterministic. */
 int64_t frn_clock_ns(void)
 {
     if (frn_tmr_ipt < 0) { const char *s = getenv("FRN_TMR_IPT"); frn_tmr_ipt = s ? strtol(s, NULL, 0) : 1;
                            if (frn_tmr_ipt < 1) frn_tmr_ipt = 1; }
-    return (int64_t)frn_ic * 1000 / (33 * frn_tmr_ipt);
+    return (int64_t)frn_now() * 1000 / (33 * frn_tmr_ipt);   /* emulated time: the call clock by default */
 }
 static void frn_tmr_poll(CPUFRNState *e, int ch)
 {
