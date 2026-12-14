@@ -1113,8 +1113,11 @@ static inline void frn_ui_check(CPUFRNState *e, uint32_t a, int sz){
  *              the callee) and every RET record (on arrival back at the caller): the callee-saved
  *              registers, so a call that returns with one of them changed is visible  (17 B)
  * Header "ETR1". Instruction-stream immediates (ldi:20/32, fetch) are not loads and are excluded.
- * FRN_ETRACE_MAXINSN=n exits (flushing) after n instructions. */
+ * FRN_ETRACE_MAXINSN=n exits (flushing) after n instructions.
+ * FRN_ETRACE_FROM=n records nothing before instruction n: a trace of the window that matters, recorded and
+ * decoded in a fraction of the time of a whole run. */
 static int      etr_on = -1, etr_nest = 0;
+static uint64_t etr_from;   /* FRN_ETRACE_FROM: armed (etr_on == -2) until frn_ic reaches it */
 static FILE    *etr_fp;
 static uint8_t *etr_buf; static size_t etr_len;
 static uint32_t etr_task = 0xffffffffu;
@@ -1139,7 +1142,8 @@ static void etr_init(void) {
     const char *tv = getenv("FRN_ETRACE_TASKVAR");
     if (tv && tv[0]) { char *e2; etr_tv = strtoul(tv, &e2, 0); if (*e2 == ':') etr_tvsz = strtoul(e2 + 1, NULL, 0); }
     atexit(etr_flush); signal(SIGTERM, etr_sig); signal(SIGINT, etr_sig);
-    etr_on = 1;
+    const char *fr = getenv("FRN_ETRACE_FROM"); etr_from = fr ? strtoull(fr, NULL, 0) : 0;
+    etr_on = etr_from ? -2 : 1;
 }
 static inline uint8_t *etr_room(size_t n) { if (etr_len + n > ETR_CAP) { fwrite(etr_buf, 1, etr_len, etr_fp); etr_len = 0; }
     uint8_t *q = etr_buf + etr_len; etr_len += n; return q; }
@@ -2547,7 +2551,9 @@ static void frn_dev_tick(CPUFRNState *env)
 static void frn_interp_one(CPUFRNState *env)
 {
     uint32_t *r = env->regs;
-    if (unlikely(etr_on != 0)) { if (etr_on < 0) etr_init();
+    if (unlikely(etr_on != 0)) {
+        if (etr_on == -2) { if (frn_ic >= etr_from) etr_on = 1; }
+        else if (etr_on < 0) etr_init();
         if (etr_on > 0) {
             if (unlikely(ar_on < 0)) ar_init();
             if (ar_on > 0 && etr_pkind && env->pc == etr_ptgt) { if (etr_pkind == 1) ar_push(env, etr_ptgt); else ar_pop(env, 0); }
