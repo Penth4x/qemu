@@ -3569,6 +3569,15 @@ void HELPER(frn_interp)(CPUFRNState *env)
                             (unsigned long long)c->icount, c->pc, c->regs[15], c->regs[4], c->regs[12],
                             c->ilm, c->i_flag);
                 }
+                /* the recompiled companion (FRN_COMPANION_XROM) runs only from its extra ROM: an instruction
+                 * fetched below it is stock code -- a hybrid. This loop calls frn_exec_insn directly, so the
+                 * check in frn_interp_one never saw the companion; it must be here. */
+                if (unlikely(k10d_companion_xrom_base && c->pc < k10d_companion_xrom_base)) {
+                    fprintf(stderr, "\n[companion] *** STOCK CODE EXECUTED at 0x%05x (rp 0x%05x, ic %llu): the "
+                            "recompiled companion must not run stock code ***\n", c->pc, c->rp,
+                            (unsigned long long)c->icount);
+                    exit(3);
+                }
                 frn_exec_insn(c);
                 k10d_companion_tick();
             }
