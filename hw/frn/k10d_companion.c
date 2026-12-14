@@ -685,7 +685,7 @@ void k10d_companion_tick(void)
         u->tdre = true;
         uint8_t in = u->peer.xfer ? u->peer.xfer(u->peer.opaque, u->tx) : 0xff;
         if (getenv("FRN_COMPANION_UARTLOG"))
-            fprintf(stderr, "[companion] uart%d tx 0x%02x rx 0x%02x\n", i, u->tx, in);
+            fprintf(stderr, "[companion] uart%d tx 0x%02x rx 0x%02x at %llu\n", i, u->tx, in, (unsigned long long)(k10d_companion_env ? k10d_companion_env->icount : 0));
         if ((sub_io[u->base + 3] >> 6) == 2) { u->rx = in; u->rdrf = true; }   /* clock-synchronous */
         dirty = true;
     }
