@@ -46,6 +46,11 @@
 #define SUB_FLASH_SIZE  0x00040000u
 #define SUB_TBR_RESET   0x000FFC00u
 #define SUB_IMG_OFFSET  0x00800000u   /* companion program inside FWDC162B.BIN */
+/* FRN_COMPANION_XROM=<file>: an extra code ROM at 0x100000 (up to 1 MiB), right after the flash, for a
+ * recompiled companion whose code does not fit the 256 KiB flash. Emulator-only: the real part has no
+ * memory there. Unset (the default) maps nothing and changes nothing. */
+#define SUB_XROM_BASE   0x00100000u
+#define SUB_XROM_MAX    0x00100000u
 
 CPUFRNState *k10d_companion_env;
 
@@ -1006,6 +1011,25 @@ void k10d_companion_init(const char *cpu_type, const uint8_t *image, size_t imag
                                   SUB_FLASH_SIZE, &error_fatal);
     memory_region_add_subregion(&sub_root, SUB_FLASH_BASE, &sub_flash);
     memcpy(memory_region_get_ram_ptr(&sub_flash), image + SUB_IMG_OFFSET, SUB_FLASH_SIZE);
+    uint32_t code_end = SUB_FLASH_BASE + SUB_FLASH_SIZE;
+    const char *xrom = getenv("FRN_COMPANION_XROM");
+    if (xrom && *xrom) {
+        static MemoryRegion sub_xrom;
+        gchar *buf = NULL; gsize n = 0; GError *err = NULL;
+        if (!g_file_get_contents(xrom, &buf, &n, &err) || n == 0 || n > SUB_XROM_MAX) {
+            error_report("k10d: FRN_COMPANION_XROM=%s: %s", xrom,
+                         err ? err->message : (n ? "larger than 1 MiB" : "empty"));
+            exit(1);
+        }
+        uint32_t sz = ((uint32_t)n + 0xfffu) & ~0xfffu;
+        memory_region_init_rom(&sub_xrom, NULL, "k10d.companion.xrom", sz, &error_fatal);
+        memset(memory_region_get_ram_ptr(&sub_xrom), 0xff, sz);
+        memcpy(memory_region_get_ram_ptr(&sub_xrom), buf, n);
+        memory_region_add_subregion(&sub_root, SUB_XROM_BASE, &sub_xrom);
+        g_free(buf);
+        code_end = SUB_XROM_BASE + sz;     /* contiguous with the flash: one handler range */
+        fprintf(stderr, "[companion] extra code ROM: %s, %u bytes at 0x%06x\n", xrom, (unsigned)n, SUB_XROM_BASE);
+    }
 
     /* the reset state lives in the CPU (survives reset); FR reset loads PC from the vector */
     Object *obj = object_new(cpu_type);
@@ -1016,7 +1040,7 @@ void k10d_companion_init(const char *cpu_type, const uint8_t *image, size_t imag
     env->reset_state_set = true;
     env->board_main = false;
     env->code_lo = SUB_FLASH_BASE;
-    env->code_hi = SUB_FLASH_BASE + SUB_FLASH_SIZE;
+    env->code_hi = code_end;
     object_property_set_link(obj, "memory", OBJECT(&sub_root), &error_fatal);
     object_property_set_bool(obj, "start-powered-off", true, &error_fatal);
     qdev_realize(DEVICE(obj), NULL, &error_fatal);
