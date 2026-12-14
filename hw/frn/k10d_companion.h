@@ -11,6 +11,7 @@
 
 /* set when FRN_COMPANION=1: the companion CPU's state, stepped by the main CPU's interpreter */
 extern CPUFRNState *k10d_companion_env;
+extern uint32_t k10d_companion_xrom_base;   /* nonzero: FRN_COMPANION_XROM is loaded at this address */
 
 /* a serial channel's other end: xfer gets each transmitted byte and returns the byte clocked back in
  * (clock-synchronous mode; ignored in asynchronous mode) */

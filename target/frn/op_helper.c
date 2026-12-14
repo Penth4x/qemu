@@ -33,6 +33,7 @@ extern int k10d_flash_array_mode(void);
  * main-board hooks, traces and debug knobs act only for the main CPU. One vCPU thread at a time. */
 static int frn_main_active = 1;
 extern CPUFRNState *k10d_companion_env;   /* hw/frn/k10d_companion.c, NULL unless FRN_COMPANION */
+extern uint32_t k10d_companion_xrom_base; /* hw/frn/k10d_companion.c: nonzero when a recompiled companion is loaded */
 void k10d_companion_tick(void);
 /* the main CPU's side of the link to the companion (hw/frn/k10d_companion.c, FRN_COMPANION) */
 uint8_t k10d_companion_link_lines(uint8_t stored);
@@ -2551,6 +2552,13 @@ static void frn_dev_tick(CPUFRNState *env)
 static void frn_interp_one(CPUFRNState *env)
 {
     uint32_t *r = env->regs;
+    /* A recompiled companion (FRN_COMPANION_XROM) runs only from its extra ROM: fetching an instruction from
+     * the stock companion flash below it means stock code is running -- a hybrid. Halt, loudly. */
+    if (unlikely(!env->board_main && k10d_companion_xrom_base && env->pc < k10d_companion_xrom_base)) {
+        fprintf(stderr, "\n[companion] *** STOCK CODE EXECUTED at 0x%05x (rp 0x%05x, ic %llu): the recompiled "
+                "companion must not run stock code ***\n", env->pc, env->rp, (unsigned long long)env->icount);
+        exit(3);
+    }
     if (unlikely(etr_on != 0)) {
         if (etr_on == -2) { if (frn_ic >= etr_from) etr_on = 1; }
         else if (etr_on < 0) etr_init();

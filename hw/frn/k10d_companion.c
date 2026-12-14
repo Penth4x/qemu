@@ -51,6 +51,9 @@
  * memory there. Unset (the default) maps nothing and changes nothing. */
 #define SUB_XROM_BASE   0x00100000u
 #define SUB_XROM_MAX    0x00100000u
+/* with FRN_COMPANION_XROM loaded, the companion's code is ALL in the extra ROM: an instruction fetched from
+ * the stock flash below it means stock code ran (a hybrid). target/frn/op_helper.c halts on it. 0 = no XROM. */
+uint32_t k10d_companion_xrom_base;
 
 CPUFRNState *k10d_companion_env;
 
@@ -1028,6 +1031,7 @@ void k10d_companion_init(const char *cpu_type, const uint8_t *image, size_t imag
         memory_region_add_subregion(&sub_root, SUB_XROM_BASE, &sub_xrom);
         g_free(buf);
         code_end = SUB_XROM_BASE + sz;     /* contiguous with the flash: one handler range */
+        k10d_companion_xrom_base = SUB_XROM_BASE;
         fprintf(stderr, "[companion] extra code ROM: %s, %u bytes at 0x%06x\n", xrom, (unsigned)n, SUB_XROM_BASE);
     }
 
