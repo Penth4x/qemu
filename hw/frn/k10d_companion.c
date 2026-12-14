@@ -857,16 +857,18 @@ static uint64_t sub_io_read(void *o, hwaddr off, unsigned size)
     uint64_t v = 0;
     for (unsigned i = 0; i < size; i++) v = (v << 8) | sub_rd8(off + i);
     if (sub_iolog_left())
-        fprintf(stderr, "[companion] rd io 0x%03x sz%u = 0x%0*llx pc 0x%05x\n", (unsigned)off, size,
-                size * 2, (unsigned long long)v, k10d_companion_env ? k10d_companion_env->pc : 0);
+        fprintf(stderr, "[companion] rd io 0x%03x sz%u = 0x%0*llx pc 0x%05x rp 0x%05x\n", (unsigned)off, size,
+                size * 2, (unsigned long long)v, k10d_companion_env ? k10d_companion_env->pc : 0,
+                k10d_companion_env ? k10d_companion_env->rp : 0);
     return v;
 }
 
 static void sub_io_write(void *o, hwaddr off, uint64_t v, unsigned size)
 {
     if (sub_iolog_left())
-        fprintf(stderr, "[companion] wr io 0x%03x sz%u = 0x%0*llx pc 0x%05x\n", (unsigned)off, size,
-                size * 2, (unsigned long long)v, k10d_companion_env ? k10d_companion_env->pc : 0);
+        fprintf(stderr, "[companion] wr io 0x%03x sz%u = 0x%0*llx pc 0x%05x rp 0x%05x\n", (unsigned)off, size,
+                size * 2, (unsigned long long)v, k10d_companion_env ? k10d_companion_env->pc : 0,
+                k10d_companion_env ? k10d_companion_env->rp : 0);
     for (unsigned i = 0; i < size; i++) sub_wr8(off + i, v >> (8 * (size - 1 - i)));
 }
 
