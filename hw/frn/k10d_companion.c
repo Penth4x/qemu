@@ -315,10 +315,17 @@ void k10d_companion_button_row(int row, uint8_t active_low)
     if (row >= 0 && row < 3) brd_sw_row[row] = active_low;
 }
 
+/* FRN_COMPANION_EELOG=1: every EEPROM command (read with the word returned, write with the word stored) */
+static int brd_ee_log(void) { static int on = -1; if (on < 0) on = getenv("FRN_COMPANION_EELOG") ? 1 : 0; return on; }
+
 static void brd_ee_cmd_done(void)
 {
     uint32_t op = (brd_ee_in >> 10) & 3, addr = brd_ee_in & 0x3ff;
     brd_ee_state = 0;
+    if (brd_ee_log())
+        fprintf(stderr, "[companion] eeprom %s 0x%03x%s%s\n", op == 2 ? "READ" : op == 1 ? "WRITE" : op == 3 ? "ERASE" : "CTRL",
+                addr, op == 2 ? " -> " : "", op == 2 ? (char[8]){0} : "");
+    if (brd_ee_log() && op == 2) fprintf(stderr, "[companion] eeprom   = 0x%04x\n", brd_eeprom[addr]);
     if (op == 2) {                                             /* READ */
         brd_ee_out = brd_eeprom[addr]; brd_ee_out_bits = 16; brd_ee_do = 0; brd_ee_state = 3;
     } else if (op == 1) {                                      /* WRITE: 16 data bits follow */
@@ -349,6 +356,8 @@ static void brd_ee_clock(int di)
         brd_ee_out = brd_ee_out << 1 | di;
         if (++brd_ee_bits == 16) {
             if (brd_ee_wen) {
+                if (brd_ee_log()) fprintf(stderr, "[companion] eeprom   %s 0x%03x <- 0x%04x\n",
+                                          brd_ee_state == 2 ? "store" : "store-all", brd_ee_in & 0x3ff, brd_ee_out);
                 if (brd_ee_state == 2) brd_eeprom[brd_ee_in & 0x3ff] = brd_ee_out;
                 else for (int i = 0; i < 1024; i++) brd_eeprom[i] = brd_ee_out;
             }
