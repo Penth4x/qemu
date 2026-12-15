@@ -34,6 +34,7 @@ extern int k10d_flash_array_mode(void);
 static int frn_main_active = 1;
 extern CPUFRNState *k10d_companion_env;   /* hw/frn/k10d_companion.c, NULL unless FRN_COMPANION */
 extern uint32_t k10d_companion_xrom_base; /* hw/frn/k10d_companion.c: nonzero when a recompiled companion is loaded */
+int k10d_companion_ours_in_ram(uint32_t pc);
 void k10d_companion_tick(void);
 /* the main CPU's side of the link to the companion (hw/frn/k10d_companion.c, FRN_COMPANION) */
 uint8_t k10d_companion_link_lines(uint8_t stored);
@@ -2554,7 +2555,8 @@ static void frn_interp_one(CPUFRNState *env)
     uint32_t *r = env->regs;
     /* A recompiled companion (FRN_COMPANION_XROM) runs only from its extra ROM: fetching an instruction from
      * the stock companion flash below it means stock code is running -- a hybrid. Halt, loudly. */
-    if (unlikely(!env->board_main && k10d_companion_xrom_base && env->pc < k10d_companion_xrom_base)) {
+    if (unlikely(!env->board_main && k10d_companion_xrom_base && env->pc < k10d_companion_xrom_base
+                 && !k10d_companion_ours_in_ram(env->pc))) {
         fprintf(stderr, "\n[companion] *** STOCK CODE EXECUTED at 0x%05x (rp 0x%05x, ic %llu): the recompiled "
                 "companion must not run stock code ***\n", env->pc, env->rp, (unsigned long long)env->icount);
         exit(3);
@@ -3572,7 +3574,8 @@ void HELPER(frn_interp)(CPUFRNState *env)
                 /* the recompiled companion (FRN_COMPANION_XROM) runs only from its extra ROM: an instruction
                  * fetched below it is stock code -- a hybrid. This loop calls frn_exec_insn directly, so the
                  * check in frn_interp_one never saw the companion; it must be here. */
-                if (unlikely(k10d_companion_xrom_base && c->pc < k10d_companion_xrom_base)) {
+                if (unlikely(k10d_companion_xrom_base && c->pc < k10d_companion_xrom_base)
+                    && !k10d_companion_ours_in_ram(c->pc)) {
                     fprintf(stderr, "\n[companion] *** STOCK CODE EXECUTED at 0x%05x (rp 0x%05x, ic %llu): the "
                             "recompiled companion must not run stock code ***\n", c->pc, c->rp,
                             (unsigned long long)c->icount);
