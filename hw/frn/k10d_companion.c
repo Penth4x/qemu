@@ -54,10 +54,33 @@
 /* with FRN_COMPANION_XROM loaded, the companion's code is ALL in the extra ROM: an instruction fetched from
  * the stock flash below it means stock code ran (a hybrid). target/frn/op_helper.c halts on it. 0 = no XROM. */
 uint32_t k10d_companion_xrom_base;
+static const uint8_t *sub_xrom_ptr; static uint32_t sub_xrom_size;
+static MemoryRegion sub_ram;
+
+/* FRN_COMPANION_RAMCODE=run,size,load: the recompiled companion copies code (its RAM flasher) from its extra
+ * ROM at load to RAM at run and executes it there. An instruction fetched in [run, run+size) is ours only if
+ * the bytes at pc still equal the XROM image at load+(pc-run): anything else in that RAM (stale data, stock
+ * code) is still reported by the stock-code guard. Returns 1 when pc is such a verified RAM copy. */
+int k10d_companion_ours_in_ram(uint32_t pc)
+{
+    static int init; static uint32_t run, size, load;
+    if (!init) {
+        const char *v = getenv("FRN_COMPANION_RAMCODE"); init = 1;
+        if (v && sscanf(v, "%i,%i,%i", (int *)&run, (int *)&size, (int *)&load) != 3) {
+            error_report("k10d: FRN_COMPANION_RAMCODE=%s: want run,size,load", v); exit(1);
+        }
+    }
+    if (!size || !sub_xrom_ptr || pc < run || pc >= run + size || pc < SUB_RAM_BASE || run + size > SUB_RAM_BASE + SUB_RAM_SIZE)
+        return 0;
+    if (load < SUB_XROM_BASE || load - SUB_XROM_BASE + size > sub_xrom_size) return 0;
+    const uint8_t *ram = memory_region_get_ram_ptr(&sub_ram);
+    uint32_t n = run + size - pc; if (n > 6) n = 6;      /* the longest FR instruction (LDI:32) */
+    return memcmp(ram + (pc - SUB_RAM_BASE), sub_xrom_ptr + (load - SUB_XROM_BASE) + (pc - run), n) == 0;
+}
 
 CPUFRNState *k10d_companion_env;
 
-static MemoryRegion sub_root, sub_ram, sub_flash, sub_io_mr, sub_flctl;
+static MemoryRegion sub_root, sub_flash, sub_io_mr, sub_flctl;
 static uint8_t sub_flctl_store[SUB_FLCTL_SIZE];
 
 /*
@@ -1043,6 +1066,7 @@ void k10d_companion_init(const char *cpu_type, const uint8_t *image, size_t imag
         g_free(buf);
         code_end = SUB_XROM_BASE + sz;     /* contiguous with the flash: one handler range */
         k10d_companion_xrom_base = SUB_XROM_BASE;
+        sub_xrom_ptr = memory_region_get_ram_ptr(&sub_xrom); sub_xrom_size = sz;
         fprintf(stderr, "[companion] extra code ROM: %s, %u bytes at 0x%06x\n", xrom, (unsigned)n, SUB_XROM_BASE);
     }
 
