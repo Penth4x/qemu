@@ -3391,7 +3391,7 @@ static void frn_exec_insn(CPUFRNState *env)
     if (op == 0xBB) { uint32_t res = (AR_R(ri) & 0xffff) * (AR_R(rj) & 0xffff); resflags(env, res, 32); env->mdl = res; break; }
 
     /* ---- shifts ---- */
-    if (op == 0xB6) { int sh = AR_R(rj) & 0xf; env->cc_c = (((uint64_t)0x100000000ULL >> sh) & AR_R(ri)) != 0; AR_W(ri, (sh >= 32) ? 0 : (AR_R(ri) << sh)); resflags(env, AR_R(ri), 32); break; }
+    if (op == 0xB6) { int sh = AR_R(rj) & 0x1f; env->cc_c = (((uint64_t)0x100000000ULL >> sh) & AR_R(ri)) != 0; AR_W(ri, (sh >= 32) ? 0 : (AR_R(ri) << sh)); resflags(env, AR_R(ri), 32); break; }
     if (op == 0xB4) { int sh = xc; env->cc_c = (((uint64_t)0x100000000ULL >> sh) & AR_R(ri)) != 0; AR_W(ri, (sh >= 32) ? 0 : (AR_R(ri) << sh)); resflags(env, AR_R(ri), 32); break; }
     if (op == 0xB5) { int sh = xc + 16; env->cc_c = (((uint64_t)0x100000000ULL >> sh) & AR_R(ri)) != 0; AR_W(ri, (sh >= 32) ? 0 : (AR_R(ri) << sh)); resflags(env, AR_R(ri), 32); break; }
     if (op == 0xB2) { AR_W(ri, lsr_op(env, AR_R(ri), AR_R(rj) & 0x1f)); break; }
