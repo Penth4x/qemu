@@ -929,9 +929,35 @@ static inline void sub_ioh_note(uint32_t a, uint8_t v)
     sub_ioh[a].pc = k10d_companion_env ? k10d_companion_env->pc : 0;
 }
 
+/* The companion's clocked serial link to the camera's peripheral controller: data 0xc1, chip select 0xd1 bit 0
+ * (low while selected; toggle_bit_and_call_two_routines), command byte first. FRN_PERIPH_LOG=1 logs each
+ * transaction. Not the beeper: a RAW toggle sends 0x83 whether or not Set-up > Beep > RAW is ticked, and the
+ * whole run's I/O (both CPUs) is identical either way -- the beep is decided before any hardware is told. */
+static void sub_periph_link(uint32_t a, uint8_t v)
+{
+    static bool selected;
+    static uint8_t tx[64]; static int ntx;
+    static int log = -1;
+    if (log < 0) log = getenv("FRN_PERIPH_LOG") ? 1 : 0;
+    if (a == 0xd1) {
+        bool s = !(v & 1);
+        if (s && !selected) ntx = 0;
+        if (!s && selected && log && ntx) {          /* end of a transaction: the bytes sent, command first */
+            fprintf(stderr, "[periph] main %ld sub %llu tx", k10d_main_ic(),
+                    (unsigned long long)(k10d_companion_env ? k10d_companion_env->icount : 0));
+            for (int i = 0; i < ntx; i++) fprintf(stderr, " %02x", tx[i]);
+            fprintf(stderr, "\n");
+        }
+        selected = s;
+    } else if (a == 0xc1 && selected) {
+        if (ntx < (int)sizeof tx) tx[ntx++] = v;
+    }
+}
+
 static void sub_wr8(uint32_t a, uint8_t v)
 {
     sub_ioh_note(a, v); sub_iow_note(a, v);
+    if (a == 0xd1 || a == 0xc1) sub_periph_link(a, v);
     if (a == 1) lcd_select(v);
     if (a == 2 || a == 5 || a == 8) sub_shutter_sound(a, v);
     for (int i = 0; i < SUB_NTMR; i++) {
