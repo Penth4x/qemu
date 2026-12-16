@@ -820,29 +820,43 @@ static inline void sub_iow_note(uint32_t a, uint8_t v)
         fprintf(stderr, "[iow] io 0x%03x = 0x%02x main %ld sub %llu pc 0x%05x\n", a, v, k10d_main_ic(),
                 (unsigned long long)(k10d_companion_env ? k10d_companion_env->icount : 0), k10d_companion_env ? k10d_companion_env->pc : 0);
 }
-/* The segment-LCD driver on companion port 0 (the top LCD and viewfinder segments): a 4/5-bit bus in the low
- * bits, two active-low strobes. companion write_masked_field_and_call_two_routines (0xe31d6): the low 5 bits =
- * register index (bit 4 = high half), strobe bit 5 (latches the index); then the low 5 bits = the value, strobe
- * bit 6 (writes it). 32 registers of 4-5 bits = the segment state. FRN_SEGLOG=1 logs every register change with
- * the main CPU's instruction count. k10d_seg_reg() exposes the registers to the GUI. */
+/* The segment-LCD driver (top LCD + viewfinder display): on the companion's serial channel 0 (clock-synchronous,
+ * SOT0/SCK0 on flex T910), selected by port 1 bit 6 (high). Measured on stock 1.31: with the select high the
+ * program sends address/data pairs, address 0x70-0x7F then one data byte -- 16 bytes (128 segments) of display
+ * memory, sent only when the shown content changes (all zero at power-on, drawn after the setup screens, a few
+ * bits after a shot, all zero in playback). The program also clocks 19-byte reads (0xFF out) with the select
+ * high; they read back 0xFF here, as with nothing connected. Known so far: byte 0x78 bits 4 and 7 = RAW (the
+ * RAW button and the file-format setting toggle both); 0x72 bit 7, 0x76 bit 4, 0x7E bit 5, 0x7F bit 2 are
+ * viewfinder segments lit only while the meter is on (they go dark ~10 s after the last input, with the
+ * viewfinder illumination -- the PPG at 0x13A-0x13F, routed to its pin by 0x42D bit 1 / 0x092 bit 0 -- and
+ * come back on any button). All bytes are zero while the rear screen shows a menu or playback.
+ * k10d_lcd_ram() exposes the memory to the GUI; FRN_LCDLOG=1 logs every change with the main CPU's
+ * instruction count. */
 long k10d_main_ic(void);
-uint8_t k10d_seg_regs[32];
-static uint8_t sub_seg_addr, sub_seg_prev = 0xff;
-uint8_t k10d_seg_reg(int i) { return (i >= 0 && i < 32) ? k10d_seg_regs[i] : 0; }
-static inline void sub_seg_port0(uint8_t v)
+static uint8_t lcd_ram[16];
+static int lcd_sel, lcd_addr = -1;
+uint8_t k10d_lcd_ram(int i) { return (i >= 0 && i < 16) ? lcd_ram[i] : 0; }
+static void lcd_select(uint8_t p1)
+{
+    int sel = (p1 >> 6) & 1;
+    if (sel && !lcd_sel) lcd_addr = -1;                    /* a new transaction: an address comes first */
+    lcd_sel = sel;
+}
+static uint8_t lcd_xfer(void *opaque, uint8_t tx)
 {
     static int log = -1;
-    if (log < 0) log = getenv("FRN_SEGLOG") ? 1 : 0;
-    uint8_t fell = sub_seg_prev & ~v;
-    if (fell & 0x20) sub_seg_addr = v & 0x1f;
-    if (fell & 0x40) {
-        uint8_t old = k10d_seg_regs[sub_seg_addr];
-        k10d_seg_regs[sub_seg_addr] = v & 0x1f;
-        if (log && old != (v & 0x1f))
-            fprintf(stderr, "[seg] r%02d %02x -> %02x main %ld\n", sub_seg_addr, old, v & 0x1f, k10d_main_ic());
+    if (log < 0) log = getenv("FRN_LCDLOG") ? 1 : 0;
+    if (!lcd_sel) return 0xff;
+    if (lcd_addr < 0) {
+        if (tx >= 0x70 && tx <= 0x7f) lcd_addr = tx & 0x0f;
+    } else {
+        if (log && lcd_ram[lcd_addr] != tx)
+            fprintf(stderr, "[lcd] %x: %02x -> %02x main %ld\n", 0x70 + lcd_addr, lcd_ram[lcd_addr], tx, k10d_main_ic());
+        lcd_ram[lcd_addr] = tx; lcd_addr = -1;
     }
-    sub_seg_prev = v;
+    return 0xff;
 }
+
 /* The shutter's sounds, from the companion's drive lines (measured on stock 1.31, capture scenario, main
  * instruction counts): the release is a port 2 bit 2 pulse train (232.95M, 13 pulses), then port 5 bit 1 rises
  * (233.19M) with a ~5 ms burst of bit 3/4 magnet pulses under it -- mirror up, both curtains. The charge motor
@@ -890,7 +904,7 @@ static inline void sub_ioh_note(uint32_t a, uint8_t v)
 static void sub_wr8(uint32_t a, uint8_t v)
 {
     sub_ioh_note(a, v); sub_iow_note(a, v);
-    if (a == 0) sub_seg_port0(v);
+    if (a == 1) lcd_select(v);
     if (a == 2 || a == 5 || a == 8) sub_shutter_sound(a, v);
     for (int i = 0; i < SUB_NTMR; i++) {
         SubTimer *t = &sub_tmr[i];
@@ -1145,6 +1159,7 @@ void k10d_companion_init(const char *cpu_type, const uint8_t *image, size_t imag
     }
     sub_uart[3].peer = (K10dCompanionUartPeer){ .xfer = lk_xfer };
     sub_uart[1].peer = (K10dCompanionUartPeer){ .xfer = brd_af_xfer };
+    sub_uart[0].peer = (K10dCompanionUartPeer){ .xfer = lcd_xfer };
     memory_region_init_io(&sub_flctl, NULL, &sub_flctl_ops, NULL, "k10d.companion.flctl",
                           SUB_FLCTL_SIZE);
     memory_region_add_subregion(&sub_root, SUB_FLCTL_BASE, &sub_flctl);
