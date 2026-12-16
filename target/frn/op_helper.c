@@ -1064,13 +1064,25 @@ static void frn_ft_init(void)
 static uint8_t *frn_ui_map; static int frn_ui_on = -1;
 static inline void frn_ui_init(void){
     if (frn_ui_on >= 0) return;
-    frn_ui_on = getenv("FRN_UNINIT") ? 1 : 0;
+    frn_ui_on = (getenv("FRN_UNINIT") || getenv("FRN_UNINIT_STACK")) ? 1 : 0;
     if (frn_ui_on) frn_ui_map = calloc((FRN_UI_HI - FRN_UI_LO) / 8, 1);
 }
 static inline void frn_ui_mark(uint32_t a, int sz){
     if (frn_ui_on <= 0) return;
     for (int i = 0; i < sz; i++){ uint32_t x = a + i;
         if (x >= FRN_UI_LO && x < FRN_UI_HI){ uint32_t o = x - FRN_UI_LO; frn_ui_map[o>>3] |= (uint8_t)(1u << (o & 7)); } }
+}
+/* FRN_UNINIT_STACK=1 (implies FRN_UNINIT): a stack CANARY. On every RET the memory below the restored sp (the
+ * frames just popped) goes back to "never written", so the next frame's reads of slots nobody wrote since it was
+ * allocated are reported at the read: a callee reading a stack argument its caller did not store (the d349 dead-
+ * stack-arg class), a local read before it is set, a frame struct read past its end. 1 KB below sp per return. */
+static int frn_ui_stack = -1;
+static inline void frn_ui_pop(CPUFRNState *e){
+    if (frn_ui_stack < 0) frn_ui_stack = getenv("FRN_UNINIT_STACK") ? 1 : 0;
+    if (frn_ui_stack <= 0 || frn_ui_on <= 0) return;
+    uint32_t hi = e->regs[15], lo = hi - 1024;
+    if (lo < FRN_UI_LO || hi > FRN_UI_HI) return;
+    for (uint32_t x = lo; x < hi; x++){ uint32_t o = x - FRN_UI_LO; frn_ui_map[o>>3] &= (uint8_t)~(1u << (o & 7)); }
 }
 static inline void frn_ui_check(CPUFRNState *e, uint32_t a, int sz){
     frn_ui_init();
@@ -1111,6 +1123,10 @@ static inline void frn_ui_check(CPUFRNState *e, uint32_t a, int sz){
  *   0x26 HWST  u8 width u32 addr u32 val -- a store made by HARDWARE (DMA, image processor, flash
  *              program/erase, diagnostic poke), not by an instruction: with these the trace's stores
  *              reconstruct RAM exactly  (10 B)
+ *   0x28 STKA  u32 sp u32 w0 w1 w2 w3 -- with FRN_ETRACE_STKARGS=1, right after every CALL record: the stack
+ *              pointer on arrival at the callee and the four words at [sp], where the caller passed arguments 5-8.
+ *              The differ compares only the slots the callee is seen to READ, so callers' locals are not noise.
+ *              (A call whose stack arguments differ is otherwise invisible: d349, a dead-stack-arg bug.)  (21 B)
  *   0x25 REGS  u32 r8 r9 r10 r11 -- with FRN_ETRACE_REGS=1, right after every CALL record (on arrival at
  *              the callee) and every RET record (on arrival back at the caller): the callee-saved
  *              registers, so a call that returns with one of them changed is visible  (17 B)
@@ -1126,7 +1142,8 @@ static uint32_t etr_task = 0xffffffffu;
 static int      etr_pkind; static uint32_t etr_ptgt, etr_pret;
 static long     etr_maxinsn;
 static uint32_t etr_tv = 0x6a003758u, etr_tvsz = 2, etr_tvcur = 0xffffffffu;
-static int      etr_regs;
+static int      etr_regs, etr_stka;
+static inline uint32_t rd32_raw(CPUFRNState *e, uint32_t a);
 #define ETR_CAP (64u << 20)
 static void etr_flush(void) { if (etr_fp && etr_len) { fwrite(etr_buf, 1, etr_len, etr_fp); etr_len = 0; } if (etr_fp) fflush(etr_fp); }
 static void ar_dump(void);
@@ -1141,6 +1158,7 @@ static void etr_init(void) {
     fwrite("ETR1", 1, 4, etr_fp);
     const char *m = getenv("FRN_ETRACE_MAXINSN"); etr_maxinsn = m ? strtol(m, NULL, 0) : 0;
     const char *rg = getenv("FRN_ETRACE_REGS"); etr_regs = rg && rg[0] && rg[0] != '0';
+    const char *sk = getenv("FRN_ETRACE_STKARGS"); etr_stka = sk && sk[0] && sk[0] != '0';
     const char *tv = getenv("FRN_ETRACE_TASKVAR");
     if (tv && tv[0]) { char *e2; etr_tv = strtoul(tv, &e2, 0); if (*e2 == ':') etr_tvsz = strtoul(e2 + 1, NULL, 0); }
     atexit(etr_flush); signal(SIGTERM, etr_sig); signal(SIGINT, etr_sig);
@@ -1176,6 +1194,8 @@ static inline void etr_step(CPUFRNState *e) {
         else { uint8_t *q = etr_room(9); q[0] = 0x21; etr_u32(q + 1, etr_ptgt); etr_u32(q + 5, e->regs[4]); }
         if (etr_regs) { uint8_t *q = etr_room(17); q[0] = 0x25;
             for (int k = 0; k < 4; k++) etr_u32(q + 1 + 4 * k, e->regs[8 + k]); }
+        if (etr_stka && etr_pkind == 1) { uint8_t *q = etr_room(21); q[0] = 0x28; etr_u32(q + 1, e->regs[15]);
+            for (int k = 0; k < 4; k++) etr_u32(q + 5 + 4 * k, rd32_raw(e, e->regs[15] + 4 * k)); }
         etr_pkind = 0;
     }
     static long etr_lastic = -1;
@@ -2607,6 +2627,38 @@ static void frn_interp_one(CPUFRNState *env)
                                              s = (*e == ',') ? e + 1 : NULL; } }
       for (int i = 0; i < xn; i++) if (env->pc == xpc[i]) {
           fprintf(stderr, "[exit] pc 0x%08x reached at ic=%ld\n", env->pc, frn_ic); exit(0); } }
+    /* FRN_CODE_RANGES=<file>: one "lo hi" (hex, inclusive) per line -- the flash ranges that hold the
+     * candidate's own code (an in-place layout's CODE sections). Report each distinct point where the main
+     * CPU starts executing main flash (0x10000000-0x107FFFFF) OUTSIDE those ranges: stale stock code, data,
+     * or erased flash reached by a pointer the build did not convert. Execution from RAM is not reported. */
+    if (env->board_main) {
+        static int ci = 0, cn = 0; static uint32_t *clo, *chi; static uint32_t cprev, cseen[1 << 12]; static int cns;
+        if (!ci) {
+            ci = 1; const char *p = getenv("FRN_CODE_RANGES"); FILE *f = p ? fopen(p, "r") : NULL;
+            if (p && !f) { fprintf(stderr, "FRN_CODE_RANGES: cannot open %s\n", p); exit(1); }
+            if (f) {
+                unsigned a, b; int cap = 1 << 16; clo = g_new(uint32_t, cap); chi = g_new(uint32_t, cap);
+                while (cn < cap && fscanf(f, "%x %x", &a, &b) == 2) { clo[cn] = a; chi[cn] = b; cn++; }
+                fclose(f); fprintf(stderr, "[code-ranges] %d ranges loaded from %s\n", cn, p);
+            }
+        }
+        if (cn) {
+            uint32_t pc = env->pc;
+            if (pc - 0x10000000u < 0x00800000u) {
+                int lo = 0, hi = cn - 1, in = 0;              /* ranges are sorted: binary search */
+                while (lo <= hi) { int m = (lo + hi) / 2; if (pc < clo[m]) hi = m - 1; else if (pc > chi[m]) lo = m + 1; else { in = 1; break; } }
+                if (!in) {
+                    uint32_t h = (pc * 2654435761u) >> 20;
+                    while (cseen[h] && cseen[h] != pc) h = (h + 1) & 0xfff;
+                    if (!cseen[h] && cns < 4000) {
+                        cseen[h] = pc; cns++;
+                        fprintf(stderr, "[outside-code] pc 0x%08x from 0x%08x rp 0x%08x ic %ld\n", pc, cprev, env->rp, frn_ic);
+                    }
+                }
+            }
+            cprev = pc;
+        }
+    }
     /* FRN_STOCK_EXEC=1 | lo-hi[,lo-hi...] (hex): report each distinct point where the main CPU
      * starts executing inside the given code ranges, coming from outside them (a call, jump or
      * return into stock code). "1" = the stock image's code outside the boot block:
@@ -3225,6 +3277,7 @@ static void frn_exec_insn(CPUFRNState *env)
 
     do {
     /* ---- full-word opcodes ---- */
+    if (w == 0x9720 || w == 0x9F20) { frn_ui_init(); frn_ui_pop(env); }
     if (w == 0x9720) { frn_badpc_check(env, env->rp, "ret"); frn_cc_check(env, env->rp, "ret"); etr_pend(2, env->rp, 0); env->pc = env->rp; break; }                 /* ret */
     if (w == 0x9F20) { frn_badpc_check(env, env->rp, "ret:d"); frn_cc_check(env, env->rp, "ret:d"); etr_pend(2, env->rp, 0); go(env, env->rp, 1); break; }             /* ret:D */
     if (w == 0x9730) {                                             /* reti */
