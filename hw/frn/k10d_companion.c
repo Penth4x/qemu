@@ -34,6 +34,7 @@
 #include "system/memory.h"
 #include "cpu.h"
 #include "k10d_companion.h"
+#include "k10d_sound.h"
 #include "hw/frn/frn_env.h"   /* last: caches every getenv */
 
 #define SUB_IO_BASE     0x00000000u
@@ -842,6 +843,41 @@ static inline void sub_seg_port0(uint8_t v)
     }
     sub_seg_prev = v;
 }
+/* The shutter's sounds, from the companion's drive lines (measured on stock 1.31, capture scenario, main
+ * instruction counts): the release is a port 2 bit 2 pulse train (232.95M, 13 pulses), then port 5 bit 1 rises
+ * (233.19M) with a ~5 ms burst of bit 3/4 magnet pulses under it -- mirror up, both curtains. The charge motor
+ * then steps port 8 bits 3-5 through its phases (233.23M, then 236.9M-251.4M, ~0.45 s). A later port 5 bit 1
+ * burst with no port 2 train before it (285.3M) is not a release and makes no sound here. So: the release click
+ * on the port 5 bit 1 rise that follows a port 2 train; the closing click (second curtain, mirror down) and the
+ * motor at the start of the next motor run (the port 8 change ~1.5k instructions after the release is part of
+ * the release, not the motor: changes within ~30 ms of it are ignored); any other motor run (a gap of more than ~0.3 s between phase changes
+ * starts a new one) just whirs. */
+static inline void sub_shutter_sound(uint32_t a, uint8_t v)
+{
+    static uint8_t p2 = 0xff, p5 = 0xff, p8 = 0xff;
+    static long last_p2_pulse = -1000000000L, last_p8_main = -1000000000L, release_main;
+    static int armed;                          /* a release happened: the next motor run closes the shutter */
+    long now = k10d_main_ic();
+    if (a == 2) {
+        if (p2 != 0xff && ((p2 ^ v) & 0x04)) last_p2_pulse = now;
+        p2 = v;
+    } else if (a == 5) {
+        if (p5 != 0xff && !(p5 & 0x02) && (v & 0x02) && now - last_p2_pulse < 2000000L) {
+            k10d_sound_event(K10D_SND_RELEASE, 0, 0); armed = 1; release_main = now;
+        }
+        p5 = v;
+    } else if (a == 8) {
+        if (p8 != 0xff && ((p8 ^ v) & 0x38) && !(armed && now - release_main < 1000000L)) {
+            if (armed) {
+                k10d_sound_event(K10D_SND_CLOSE, 0, 0); k10d_sound_event(K10D_SND_MOTOR, 0, 450); armed = 0;
+            } else if (now - last_p8_main > 10000000L) {
+                k10d_sound_event(K10D_SND_MOTOR, 0, 450);
+            }
+            last_p8_main = now;
+        }
+        p8 = v;
+    }
+}
 static inline void sub_ioh_note(uint32_t a, uint8_t v)
 {
     static int on = -1;
@@ -855,6 +891,7 @@ static void sub_wr8(uint32_t a, uint8_t v)
 {
     sub_ioh_note(a, v); sub_iow_note(a, v);
     if (a == 0) sub_seg_port0(v);
+    if (a == 2 || a == 5 || a == 8) sub_shutter_sound(a, v);
     for (int i = 0; i < SUB_NTMR; i++) {
         SubTimer *t = &sub_tmr[i];
         if (a == t->base + 0) { t->tmrlr = (t->tmrlr & 0x00ff) | v << 8; sub_io[a] = v; return; }

@@ -20,6 +20,7 @@
 #include "cpu.h"
 #include "k10d_display.h"
 #include "k10d_sd.h"
+#include "k10d_sound.h"
 #include "hw/block/flash.h"
 #include "k10d_companion.h"
 #include "hw/core/qdev-properties.h"
@@ -713,6 +714,8 @@ static void k10d_init(MachineState *machine)
     MemoryRegion *wram = g_new(MemoryRegion, 1);
     FRNCPU *cpu;
     int sz;
+
+    k10d_sound_init();
 
     cpu = FRN_CPU(cpu_create(machine->cpu_type));
 
