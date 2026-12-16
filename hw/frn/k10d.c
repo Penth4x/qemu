@@ -547,9 +547,11 @@ static const MemoryRegionOps frn_wc_ops = {
 static uint8_t frn_sdcard_mem[0x200];
 static uint64_t frn_sdcard_read(void *opaque, hwaddr off, unsigned size)
 {
-    /* Status registers always return 0x00 (door closed, no card) */
+    /* Status registers: 0x00 by default; FRN_SDDOOR=<value> overrides (experiment: which bit is card-present) */
     if ((off == 0x106 || off == 0x126) && size <= 2) {
-        return 0;
+        static int init; static long v;
+        if (!init) { const char *s = getenv("FRN_SDDOOR"); v = s ? strtol(s, NULL, 0) : 0; init = 1; }
+        return v;
     }
     if (size == 1) return frn_sdcard_mem[off];
     if (size == 2) return (frn_sdcard_mem[off] << 8) | frn_sdcard_mem[off+1];
