@@ -819,6 +819,29 @@ static inline void sub_iow_note(uint32_t a, uint8_t v)
         fprintf(stderr, "[iow] io 0x%03x = 0x%02x main %ld sub %llu pc 0x%05x\n", a, v, k10d_main_ic(),
                 (unsigned long long)(k10d_companion_env ? k10d_companion_env->icount : 0), k10d_companion_env ? k10d_companion_env->pc : 0);
 }
+/* The segment-LCD driver on companion port 0 (the top LCD and viewfinder segments): a 4/5-bit bus in the low
+ * bits, two active-low strobes. companion write_masked_field_and_call_two_routines (0xe31d6): the low 5 bits =
+ * register index (bit 4 = high half), strobe bit 5 (latches the index); then the low 5 bits = the value, strobe
+ * bit 6 (writes it). 32 registers of 4-5 bits = the segment state. FRN_SEGLOG=1 logs every register change with
+ * the main CPU's instruction count. k10d_seg_reg() exposes the registers to the GUI. */
+long k10d_main_ic(void);
+uint8_t k10d_seg_regs[32];
+static uint8_t sub_seg_addr, sub_seg_prev = 0xff;
+uint8_t k10d_seg_reg(int i) { return (i >= 0 && i < 32) ? k10d_seg_regs[i] : 0; }
+static inline void sub_seg_port0(uint8_t v)
+{
+    static int log = -1;
+    if (log < 0) log = getenv("FRN_SEGLOG") ? 1 : 0;
+    uint8_t fell = sub_seg_prev & ~v;
+    if (fell & 0x20) sub_seg_addr = v & 0x1f;
+    if (fell & 0x40) {
+        uint8_t old = k10d_seg_regs[sub_seg_addr];
+        k10d_seg_regs[sub_seg_addr] = v & 0x1f;
+        if (log && old != (v & 0x1f))
+            fprintf(stderr, "[seg] r%02d %02x -> %02x main %ld\n", sub_seg_addr, old, v & 0x1f, k10d_main_ic());
+    }
+    sub_seg_prev = v;
+}
 static inline void sub_ioh_note(uint32_t a, uint8_t v)
 {
     static int on = -1;
@@ -831,6 +854,7 @@ static inline void sub_ioh_note(uint32_t a, uint8_t v)
 static void sub_wr8(uint32_t a, uint8_t v)
 {
     sub_ioh_note(a, v); sub_iow_note(a, v);
+    if (a == 0) sub_seg_port0(v);
     for (int i = 0; i < SUB_NTMR; i++) {
         SubTimer *t = &sub_tmr[i];
         if (a == t->base + 0) { t->tmrlr = (t->tmrlr & 0x00ff) | v << 8; sub_io[a] = v; return; }
