@@ -597,12 +597,20 @@ static uint64_t frn_strap_read(void *opaque, hwaddr off, unsigned size)
         force = e != NULL;
         s3 = e && strchr(e, '3') ? 1 : 0; s6 = e && strchr(e, '6') ? 1 : 0;
     }
+    /* FRN_PORT9_IN="0xf0" / "0x10": drive port 9 (0x50000109) input pins bits 4-7
+     * (DDR9 = 0x05 -> bits 4-7 are hardware board-revision strap inputs). */
+    static int p9_in = -2;
+    if (p9_in == -2) {
+        const char *e = getenv("FRN_PORT9_IN");
+        p9_in = e ? (int)(strtoul(e, NULL, 0) & 0xf0) : -1;
+    }
     uint64_t v = 0;
     for (unsigned i = 0; i < size; i++) {
         unsigned a = (off + i) & 0xf;
         uint8_t b = frn_port_mem[a];
         if (force && a == 6) b = s3 ? (b | 0x08) : (b & ~0x08);
         if (force && a == 7) b = s6 ? (b & ~0x40) : (b | 0x40);
+        if (p9_in >= 0 && a == 9) b = (b & 0x0f) | (uint8_t)p9_in;
         v = (v << 8) | b;
     }
     if (frn_port_log() || getenv("FRN_LOG_STRAPS"))
