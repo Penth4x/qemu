@@ -1622,7 +1622,7 @@ static inline void mmioh_note(CPUFRNState *e, uint32_t a, uint32_t v)
 {
     static int on = -1;
     if (on < 0) { on = getenv("FRN_MMIO_HIST") ? 1 : 0; if (on) { mmioh = calloc(MMIOH_N, sizeof *mmioh); atexit(mmioh_dump); } }
-    if (!on || a < 0x40000000u || a >= 0x80000000u || !e->board_main) return;
+    if (!on || !e->board_main || (a >= 0x1000u && (a < 0x40000000u || a >= 0x80000000u))) return;   /* on-chip I/O + external peripherals */
     uint32_t h = (a * 2654435761u) >> 16;
     for (int p = 0; p < MMIOH_N; p++, h = (h + 1) & (MMIOH_N - 1)) {
         if (mmioh[h].n && mmioh[h].a != a) continue;
