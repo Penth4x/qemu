@@ -156,10 +156,14 @@ void k10d_sound_init(void)
 
 void k10d_sound_event(int ev, int hz, int len_ms)
 {
+    k10d_sound_event_at(ev, hz, len_ms, frn_clock_ns());
+}
+
+void k10d_sound_event_at(int ev, int hz, int len_ms, int64_t t)
+{
     static float buf[RATE * 2];
     static const char *const name[] = { "release", "close", "motor", "beep" };
     size_t len = render(ev, hz, len_ms, buf, ARRAY_SIZE(buf));
-    int64_t t = frn_clock_ns();
     if (snd_log)
         fprintf(stderr, "[sound] %s%s at %.3f s emulated (%zu samples)\n", ev >= 0 && ev < 4 ? name[ev] : "?",
                 ev == K10D_SND_BEEP ? "" : "", (double)t / 1e9, len);

@@ -3271,10 +3271,32 @@ static inline void comp_fh_note(CPUFRNState *env, uint32_t pc)
     if (!*s) *s = (uint64_t)frn_now() + 1;
 }
 
+/* FRN_MAIN_FIRSTHIT=N: the same for the main CPU's flash code (0x10000000-0x105fffff), listed as [mfirsthit] */
+static uint64_t *main_fh; static uint64_t main_fh_from;
+static void main_fh_dump(void)
+{
+    for (uint32_t i = 0; i < 0x300000; i++)
+        if (main_fh[i] && main_fh[i] - 1 >= main_fh_from)
+            fprintf(stderr, "[mfirsthit] 0x%08x %" PRIu64 "\n", 0x10000000u + 2 * i, main_fh[i] - 1);
+}
+static inline void main_fh_note(CPUFRNState *env, uint32_t pc)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *s = getenv("FRN_MAIN_FIRSTHIT");
+        on = s != NULL;
+        if (on) { main_fh_from = strtoull(s, NULL, 0); main_fh = calloc(0x300000, sizeof *main_fh); atexit(main_fh_dump); }
+    }
+    if (!on || !env->board_main || pc - 0x10000000u >= 0x600000u) return;
+    uint64_t *s = &main_fh[(pc - 0x10000000u) >> 1];
+    if (!*s) *s = (uint64_t)frn_now() + 1;
+}
+
 static void frn_exec_insn(CPUFRNState *env)
 {
     uint32_t pc = env->pc;
     comp_fh_note(env, pc);
+    main_fh_note(env, pc);
     uint32_t w = frn_host(pc, 2) ? frn_ld16(env, pc) : IFETCH(rd16(env, pc));   /* fetch: RAM fast path */
     uint32_t pending = env->delay_armed ? env->delay_pc : 0xffffffffu;
     int had_pending = env->delay_armed;

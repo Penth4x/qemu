@@ -343,6 +343,22 @@ void k10d_companion_button_row(int row, uint8_t active_low)
 /* FRN_COMPANION_EELOG=1: every EEPROM command (read with the word returned, write with the word stored) */
 static int brd_ee_log(void) { static int on = -1; if (on < 0) on = getenv("FRN_COMPANION_EELOG") ? 1 : 0; return on; }
 
+/* The beeper: ASIC register 7 bit 0 (the companion's 4-bit field 7, shadow 0x3c008 bits 0-1). Measured on
+ * stock: a beep-enabled RAW toggle makes toggle_state_bit_and_call_handler write 1, and manage_flag_8_state
+ * writes 0 when its countdown (0x3c028/0x3c029) ends; with Set-up > Beep > RAW unticked neither runs (the
+ * companion gates on 0x3c3ed, copied from the setting). The tone is emitted when the bit falls, placed at the
+ * rise, for the time it was on. */
+static void brd_beeper(int on)
+{
+    static int64_t t0 = -1;
+    if (on && t0 < 0) t0 = frn_clock_ns();
+    else if (!on && t0 >= 0) {
+        int ms = (int)((frn_clock_ns() - t0) / 1000000);
+        k10d_sound_event_at(K10D_SND_BEEP, 0, ms > 0 ? ms : 1, t0);
+        t0 = -1;
+    }
+}
+
 static void brd_ee_cmd_done(void)
 {
     uint32_t op = (brd_ee_in >> 10) & 3, addr = brd_ee_in & 0x3ff;
@@ -412,6 +428,7 @@ static void brd_port_written(uint32_t a)
             if ((brd_asic_reg | brd_p0_prev) & 0x10) brd_asic[r] = (brd_asic[r] & 0x0f) | nib << 4;
             else brd_asic[r] = (brd_asic[r] & 0xf0) | nib;
             if (r == 0x0e) { brd_af_busy = 40; brd_af_ready = false; }
+            if (r == 0x07) brd_beeper(brd_asic[7] & 0x01);
             if (getenv("FRN_COMPANION_PWRLOG"))
                 fprintf(stderr, "[companion] asic reg %x <- %02x at %llu\n", r, brd_asic[r],
                         (unsigned long long)(k10d_companion_env ? k10d_companion_env->icount : 0));
