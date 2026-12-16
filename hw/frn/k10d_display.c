@@ -38,6 +38,7 @@
 
 void k10d_cpucom_post_key_record(const uint8_t *payload9);   /* target/frn/k10d_cpucom.c */
 int  k10d_companion_enabled(void);                           /* hw/frn/k10d_companion.c */
+void k10d_companion_dial(int dial, int detents);              /* hw/frn/k10d_companion.c */
 
 #define W 640
 #define H 480
@@ -263,6 +264,11 @@ static void k10d_key_apply(int q, bool down)
 {
     int byte; uint8_t bit;
     switch (q) {
+    /* the e-dials (the companion's up/down counters): one detent per key press */
+    case Q_KEY_CODE_COMMA:        if (down) k10d_companion_dial(0, -1); return;   /* front e-dial */
+    case Q_KEY_CODE_DOT:          if (down) k10d_companion_dial(0, +1); return;
+    case Q_KEY_CODE_BRACKET_LEFT: if (down) k10d_companion_dial(1, -1); return;   /* rear e-dial */
+    case Q_KEY_CODE_BRACKET_RIGHT: if (down) k10d_companion_dial(1, +1); return;
     case Q_KEY_CODE_RIGHT: byte = 3; bit = 0x01; break;
     case Q_KEY_CODE_LEFT:  byte = 3; bit = 0x02; break;
     case Q_KEY_CODE_DOWN:  byte = 3; bit = 0x04; break;

@@ -30,7 +30,9 @@ int k10d_companion_flash_dirty(void);          /* programmed/erased since power-
 void k10d_companion_tick(void);                       /* one companion instruction elapsed */
 void k10d_companion_extint(int bank, int ch, int level);  /* external interrupt pin */
 void k10d_companion_set_pin(int port, int bit, int level);  /* port input pin */
-void k10d_companion_button_row(int row, uint8_t active_low);  /* switch-matrix row 0-2 */
+void k10d_companion_button_row(int row, uint8_t active_low);
+void k10d_companion_dial(int dial, int detents);
+uint8_t k10d_lcd_ram(int i);                         /* the top-LCD driver's display memory, bytes 0-15 */    /* e-dial 0 = front, 1 = rear; detents +/- */  /* switch-matrix row 0-2 */
 void k10d_companion_post_key_record(const uint8_t *rec);  /* 9-byte switch record */
 
 /* the main CPU's side of the link (target/frn/op_helper.c) */

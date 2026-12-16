@@ -757,8 +757,21 @@ void k10d_companion_tick(void)
     if (dirty) sub_irq_update();
 }
 
+/* The e-dials: the program reads the FR60 up/down counters' count registers, channel 0 at 0xB3 (front
+ * e-dial -> its switch report byte 7) and channel 1 at 0xB2 (rear e-dial -> byte 8), every switch scan
+ * (update_two_counter_deltas, 0x3c043/0x3c044): the change since the last scan divided by 2 is the number of
+ * detents turned (an odd count takes its resync path), so a detent is 2 counts here. The counters' quadrature
+ * inputs are not modelled; k10d_companion_dial() turns a dial by whole detents. */
+static uint8_t sub_udc[2];
+void k10d_companion_dial(int dial, int detents)
+{
+    if (dial == 0 || dial == 1) __atomic_add_fetch(&sub_udc[dial], (uint8_t)(2 * detents), __ATOMIC_RELAXED);
+}
+
 static uint8_t sub_rd8(uint32_t a)
 {
+    if (a == 0xB3) return __atomic_load_n(&sub_udc[0], __ATOMIC_RELAXED);
+    if (a == 0xB2) return __atomic_load_n(&sub_udc[1], __ATOMIC_RELAXED);
     if (a < 0x10) {                                        /* PDR0-F; DDR at 0x400+ (1 = output) */
         uint8_t ddr = sub_io[0x400 + a];
         return (sub_io[a] & ddr) | (brd_port_pins(a) & ~ddr);
@@ -832,7 +845,6 @@ static inline void sub_iow_note(uint32_t a, uint8_t v)
  * come back on any button). All bytes are zero while the rear screen shows a menu or playback.
  * k10d_lcd_ram() exposes the memory to the GUI; FRN_LCDLOG=1 logs every change with the main CPU's
  * instruction count. */
-long k10d_main_ic(void);
 static uint8_t lcd_ram[16];
 static int lcd_sel, lcd_addr = -1;
 uint8_t k10d_lcd_ram(int i) { return (i >= 0 && i < 16) ? lcd_ram[i] : 0; }
