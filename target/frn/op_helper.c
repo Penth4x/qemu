@@ -1598,8 +1598,43 @@ static inline void frn_wr_watch(CPUFRNState *e, uint32_t a, uint32_t v)
     }
 }
 
+/* FRN_MMIO_HIST=1: the MAIN CPU's writes to its peripheral space 0x40000000-0x7fffffff, per address: count,
+ * distinct low-byte values, last value, PC of the last write -- printed at exit, most-written first. The census of
+ * the main CPU's output devices (LED/GPIO registers, display-driver serial, PWM) the emulator doesn't show. */
+#define MMIOH_N 65536
+static struct { uint32_t a; uint64_t n; uint32_t last, pc; uint8_t seen[32]; } *mmioh;
+static void mmioh_dump(void)
+{
+    if (!mmioh) return;
+    int k = 0; static int idx[MMIOH_N];
+    for (int i = 0; i < MMIOH_N; i++) if (mmioh[i].n) idx[k++] = i;
+    for (int i = 1; i < k; i++) for (int j = i; j > 0 && mmioh[idx[j]].n > mmioh[idx[j - 1]].n; j--) {
+        int x = idx[j]; idx[j] = idx[j - 1]; idx[j - 1] = x; }
+    fprintf(stderr, "[mmio-hist] %d peripheral addresses written\n", k);
+    for (int i = 0; i < k; i++) {
+        int s = idx[i], d = 0;
+        for (int b = 0; b < 256; b++) d += (mmioh[s].seen[b >> 3] >> (b & 7)) & 1;
+        fprintf(stderr, "[mmio-hist] 0x%08x writes %llu distinct %d last 0x%08x pc 0x%08x\n", mmioh[s].a,
+                (unsigned long long)mmioh[s].n, d, mmioh[s].last, mmioh[s].pc);
+    }
+}
+static inline void mmioh_note(CPUFRNState *e, uint32_t a, uint32_t v)
+{
+    static int on = -1;
+    if (on < 0) { on = getenv("FRN_MMIO_HIST") ? 1 : 0; if (on) { mmioh = calloc(MMIOH_N, sizeof *mmioh); atexit(mmioh_dump); } }
+    if (!on || a < 0x40000000u || a >= 0x80000000u || !e->board_main) return;
+    uint32_t h = (a * 2654435761u) >> 16;
+    for (int p = 0; p < MMIOH_N; p++, h = (h + 1) & (MMIOH_N - 1)) {
+        if (mmioh[h].n && mmioh[h].a != a) continue;
+        mmioh[h].a = a; mmioh[h].n++; mmioh[h].last = v; mmioh[h].pc = e->pc;
+        mmioh[h].seen[(v & 0xff) >> 3] |= 1u << (v & 7);
+        return;
+    }
+}
+
 static inline void wr8_raw(CPUFRNState *e, uint32_t a, uint32_t v)
 {
+    mmioh_note(e, a, v);
     if (!e->board_main) { frn_wr_watch(e, a, v); cpu_stb_data(e, a, v); return; }
     if ((a == 0x5c004023u || a == 0x5c004024u)) { static int lg = -1, n; if (lg < 0) lg = getenv("FRN_CH2_LOG") ? 1 : 0;
         if (lg && n++ < 400) fprintf(stderr, "[ch2] tx 0x%02x (reg %x) pc~0x%08x\n", v & 0xff, a & 0xff, e->pc); }
@@ -1806,6 +1841,7 @@ static void frn_dma_d60_start(CPUFRNState *e)
 }
 static inline void wr16_raw(CPUFRNState *e, uint32_t a, uint32_t v)
 {
+    mmioh_note(e, a, v);
     if (unlikely(a - 0x10000000u < 0x00800000u) && e->board_main) {     /* FRN_FLASH_WRLOG: main flash writes */
         static int fl = -1; if (fl < 0) fl = getenv("FRN_FLASH_WRLOG") ? 1 : 0;
         if (fl) fprintf(stderr, "[flashwr] 0x%06x = 0x%04x pc 0x%08x ic %llu\n", a - 0x10000000u, v & 0xffff, e->pc,
@@ -1849,6 +1885,7 @@ uint64_t frn_lcd_writes;      /* debug: count of LCD-reg writes */
 uint32_t frn_lcd_scanout;     /* debug: scanout base once programmed */
 static inline void wr32_raw(CPUFRNState *e, uint32_t a, uint32_t v)
 {
+    mmioh_note(e, a, v);
     if (!e->board_main) { frn_wr_watch(e, a, v); cpu_stl_be_data(e, a, v); return; }
     /* the main flash chip (hw/frn/k10d.c) has a 16-bit bus: a word store is two bus cycles */
     if (a - 0x10000000u < 0x00800000u) { wr16_raw(e, a, v >> 16); wr16_raw(e, a + 2, v & 0xffff); return; }
