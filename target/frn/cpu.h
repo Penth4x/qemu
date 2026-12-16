@@ -42,6 +42,7 @@ typedef struct CPUArchState {
     uint32_t sf;              /* S: stack select */
     uint32_t i_flag;          /* I: interrupt enable */
     uint32_t ilm;             /* interrupt level mask (reset 0x0f) */
+    uint32_t d0, d1;          /* SCR division bits D0 (PS bit 9) / D1 (PS bit 10): step-division state */
 
     /*
      * Branch delay slot. FR delayed transfers (ret:D, call:D, jmp:D, bra:D,
@@ -127,6 +128,7 @@ static inline uint32_t frn_pack_ps(const CPUFRNState *env)
     return ((env->sf & 1) << 5) | ((env->i_flag & 1) << 4)
          | ((env->cc_n & 1) << 3) | ((env->cc_z & 1) << 2)
          | ((env->cc_v & 1) << 1) | (env->cc_c & 1)
+         | ((env->d1 & 1) << 10) | ((env->d0 & 1) << 9)
          | ((env->ilm & 0x1f) << 16);
 }
 
@@ -139,6 +141,8 @@ static inline void frn_unpack_ps(CPUFRNState *env, uint32_t ps)
     env->cc_v   = (ps >> 1) & 1;
     env->cc_c   = ps & 1;
     env->ilm    = (ps >> 16) & 0x1f;
+    env->d0     = (ps >> 9) & 1;
+    env->d1     = (ps >> 10) & 1;
 }
 
 

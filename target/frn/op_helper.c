@@ -1960,12 +1960,34 @@ static void unpack_ccr(CPUFRNState *e, uint32_t v) {
     e->cc_n = (v >> 3) & 1; e->cc_z = (v >> 2) & 1;
     e->cc_v = (v >> 1) & 1; e->cc_c = v & 1;
 }
-static uint32_t pack_ps(CPUFRNState *e) { return (e->ilm << 16) | pack_ccr(e); }
+static uint32_t pack_ps(CPUFRNState *e) { return (e->ilm << 16) | ((e->d1 & 1) << 10) | ((e->d0 & 1) << 9) | pack_ccr(e); }
 static void unpack_ps(CPUFRNState *e, uint32_t v) {
     uint32_t new_ilm = (v >> 16) & 0x1f;
     if ((e->ilm >> 4) & 1) { new_ilm |= 0x10; }  /* FR ilm4-sticky */
     e->ilm = new_ilm;
+    e->d0 = (v >> 9) & 1; e->d1 = (v >> 10) & 1;
     unpack_ccr(e, v & 0x3f);
+}
+
+/* FR step division, exactly as binutils cpu/fr30.cpu defines it (MDH = h-dr 4, MDL = h-dr 5): DIV0S/DIV0U set
+   up D0/D1 and MDH, each DIV1 is one shift-and-subtract step of the 64-bit MDH:MDL register, DIV2 / DIV3 / DIV4S
+   correct the remainder / quotient. Firmware relies on the steps, not just on a complete 32-step sequence: lib911's
+   float divide runs DIV1 24 times over a mantissa it loads into MDH itself. */
+static void div1_op(CPUFRNState *e, uint32_t ri) {
+    e->mdh = (e->mdh << 1) | ((e->mdl >> 31) & 1);
+    e->mdl <<= 1;
+    uint32_t tmp, c;
+    if (e->d1) { tmp = e->mdh + ri; c = tmp < e->mdh; }        /* add-cflag: carry out */
+    else       { tmp = e->mdh - ri; c = e->mdh < ri; }         /* sub-cflag: borrow */
+    e->cc_c = c;
+    if (!((e->d0 ^ e->d1) ^ c)) { e->mdh = tmp; e->mdl |= 1; }
+    e->cc_z = e->mdh == 0;
+}
+static void div2_op(CPUFRNState *e, uint32_t ri) {
+    uint32_t tmp;
+    if (e->d1) { tmp = e->mdh + ri; e->cc_c = tmp < e->mdh; }
+    else       { tmp = e->mdh - ri; e->cc_c = e->mdh < ri; }
+    if (tmp == 0) { e->cc_z = 1; e->mdh = 0; } else e->cc_z = 0;
 }
 
 static uint32_t get_sr(CPUFRNState *e, int idx) {
@@ -3295,7 +3317,9 @@ static void frn_exec_insn(CPUFRNState *env)
     if (w == 0x9F90) { AR_W(15, AR_R(14) + 4); AR_W(14, rd32(env, AR_R(15) - 4)); break; } /* leave */
     if (w == 0x0790) { unpack_ps(env, rd32(env, AR_R(15))); AR_W(15, AR_R(15) + (4)); break; }    /* ld @r15+,ps */
     if (w == 0x1790) { push32(env, pack_ps(env)); break; }         /* st ps,@-r15 */
-    if (w == 0x9F60 || w == 0x9F70 || w == 0x9F30) { break; }      /* div3/div4s/u_inte nop */
+    if (w == 0x9F60) { if (env->cc_z) env->mdl += 1; break; }       /* div3 */
+    if (w == 0x9F70) { if (env->d1) env->mdl = -env->mdl; break; }  /* div4s */
+    if (w == 0x9F30) { break; }                                    /* u_inte nop */
 
     /* ---- 12-bit opcodes ---- */
     if (t12 == 0x9F8) { AR_W(ri, IFETCH(rd32(env, pc + 2))); env->pc = pc + 6; break; }    /* ldi:32 */
@@ -3321,9 +3345,10 @@ static void frn_exec_insn(CPUFRNState *env)
     if (t12 == 0x178) { push32(env, get_sr(env, ri)); break; }     /* st Rs,@-r15 */
     if (t12 == 0x171) { AR_W(ri, pack_ps(env)); break; }             /* mov ps,ri */
     if (t12 == 0x071) { unpack_ps(env, AR_R(ri)); break; }            /* mov ri,ps */
-    if (t12 == 0x974) { int32_t num = s32(env->mdl), d = s32(AR_R(ri)); if (d) { env->mdl = num / d; env->mdh = num % d; } break; } /* div0s */
-    if (t12 == 0x975) { uint32_t num = env->mdl, d = AR_R(ri); if (d) { env->mdl = num / d; env->mdh = num % d; } break; } /* div0u */
-    if (t12 == 0x976 || t12 == 0x977) { break; }                   /* div1/div2 nop */
+    if (t12 == 0x974) { env->d0 = s32(env->mdl) < 0; env->d1 = env->d0 ^ (s32(AR_R(ri)) < 0); env->mdh = env->d0 ? 0xffffffffu : 0; break; } /* div0s */
+    if (t12 == 0x975) { env->d0 = 0; env->d1 = 0; env->mdh = 0; break; }   /* div0u */
+    if (t12 == 0x976) { div1_op(env, AR_R(ri)); break; }           /* div1 */
+    if (t12 == 0x977) { div2_op(env, AR_R(ri)); break; }           /* div2 */
     if (t12 == 0x978) { AR_W(ri, sext(AR_R(ri), 8)); break; }           /* extsb */
     if (t12 == 0x979) { AR_W(ri, AR_R(ri) & 0xff); break; }             /* extub */
     if (t12 == 0x97A) { AR_W(ri, sext(AR_R(ri), 16)); break; }          /* extsh */
