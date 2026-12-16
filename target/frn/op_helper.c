@@ -1606,7 +1606,8 @@ static inline void frn_wr_watch(CPUFRNState *e, uint32_t a, uint32_t v)
     }
 }
 
-/* FRN_MMIO_HIST=1: the MAIN CPU's writes to its peripheral space 0x40000000-0x7fffffff, per address: count,
+/* FRN_MMIO_HIST=1: the MAIN CPU's writes to its on-chip I/O and peripheral space 0x40000000-0x7fffffff, and the
+ * companion CPU's writes to its on-chip I/O (listed as 0xc0000000 + address), per address: count,
  * distinct low-byte values, last value, PC of the last write -- printed at exit, most-written first. The census of
  * the main CPU's output devices (LED/GPIO registers, display-driver serial, PWM) the emulator doesn't show. */
 #define MMIOH_N 65536
@@ -1629,8 +1630,21 @@ static void mmioh_dump(void)
 static inline void mmioh_note(CPUFRNState *e, uint32_t a, uint32_t v)
 {
     static int on = -1;
-    if (on < 0) { on = getenv("FRN_MMIO_HIST") ? 1 : 0; if (on) { mmioh = calloc(MMIOH_N, sizeof *mmioh); atexit(mmioh_dump); } }
-    if (!on || !e->board_main || (a >= 0x1000u && (a < 0x40000000u || a >= 0x80000000u))) return;   /* on-chip I/O + external peripherals */
+    if (on < 0) { on = (getenv("FRN_MMIO_HIST") || getenv("FRN_IOLOG_WIN")) ? 1 : 0; if (on) { mmioh = calloc(MMIOH_N, sizeof *mmioh); atexit(mmioh_dump); } }
+    if (!on) return;
+    {   /* FRN_IOLOG_WIN=start:end (instruction counts): also log each such write inside the window */
+        static int w = -1; static uint64_t w0, w1;
+        if (w < 0) { const char *s = getenv("FRN_IOLOG_WIN"); w = s && sscanf(s, "%" SCNu64 ":%" SCNu64, &w0, &w1) == 2; }
+        if (w && (e->board_main || a < 0x1000u) && (!e->board_main || a < 0x1000u || (a >= 0x40000000u && a < 0x80000000u))) {
+            uint64_t n = frn_now();
+            if (n >= w0 && n < w1)
+                fprintf(stderr, "[iolog] %" PRIu64 " %s 0x%08x <- 0x%08x pc 0x%08x\n", n, e->board_main ? "main" : "comp", a, v, e->pc);
+        }
+    }
+    if (!e->board_main) {                     /* the companion CPU: its on-chip I/O, listed as 0xc000xxxx */
+        if (a >= 0x1000u) return;
+        a |= 0xc0000000u;
+    } else if (a >= 0x1000u && (a < 0x40000000u || a >= 0x80000000u)) return;   /* on-chip I/O + external peripherals */
     uint32_t h = (a * 2654435761u) >> 16;
     for (int p = 0; p < MMIOH_N; p++, h = (h + 1) & (MMIOH_N - 1)) {
         if (mmioh[h].n && mmioh[h].a != a) continue;
@@ -3235,9 +3249,32 @@ static void frn_interp_one(CPUFRNState *env)
 /* One FR instruction: fetch, decode, execute, and complete a pending delayed branch. Generic FR;
  * the K10D main-board behaviour is in frn_interp_one (before this) and in the rd*_raw / wr*_raw
  * address hooks, which a CPU without the main-board model (board_main = 0) bypasses. */
+/* FRN_COMP_FIRSTHIT=N: per companion code address (0xc0000-0xfffff), the time it first executed; at exit,
+ * the addresses first executed at or after time N -- the code an event at N woke (with the time). */
+static uint64_t *comp_fh; static uint64_t comp_fh_from;
+static void comp_fh_dump(void)
+{
+    for (uint32_t i = 0; i < 0x20000; i++)
+        if (comp_fh[i] && comp_fh[i] - 1 >= comp_fh_from)
+            fprintf(stderr, "[firsthit] 0x%05x %" PRIu64 "\n", 0xc0000 + 2 * i, comp_fh[i] - 1);
+}
+static inline void comp_fh_note(CPUFRNState *env, uint32_t pc)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *s = getenv("FRN_COMP_FIRSTHIT");
+        on = s != NULL;
+        if (on) { comp_fh_from = strtoull(s, NULL, 0); comp_fh = calloc(0x20000, sizeof *comp_fh); atexit(comp_fh_dump); }
+    }
+    if (!on || env->board_main || pc - 0xc0000u >= 0x40000u) return;
+    uint64_t *s = &comp_fh[(pc - 0xc0000u) >> 1];
+    if (!*s) *s = (uint64_t)frn_now() + 1;
+}
+
 static void frn_exec_insn(CPUFRNState *env)
 {
     uint32_t pc = env->pc;
+    comp_fh_note(env, pc);
     uint32_t w = frn_host(pc, 2) ? frn_ld16(env, pc) : IFETCH(rd16(env, pc));   /* fetch: RAM fast path */
     uint32_t pending = env->delay_armed ? env->delay_pc : 0xffffffffu;
     int had_pending = env->delay_armed;
