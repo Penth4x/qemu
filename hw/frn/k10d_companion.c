@@ -101,6 +101,7 @@ static uint8_t sub_flctl_store[SUB_FLCTL_SIZE];
 
 static uint8_t sub_io[SUB_IO_SIZE];          /* every register's latched byte */
 static uint8_t sub_pin_in[16];               /* external pin levels, ports 0-F (the board drives them) */
+static uint8_t brd_slot_mask(void);           /* the SD card-slot switch (port 1 bit 5), see brd_init */
 static uint32_t sub_cpi = 2;
 static uint64_t sub_tb;                      /* time-base counter, in phi cycles */
 static uint8_t sub_ctbr_armed;               /* CTBR: A5H written, waiting for 5AH */
@@ -322,7 +323,7 @@ static void brd_key_tick(void)
     if (gap < 0) { const char *g = getenv("FRN_KEY_GAP"); gap = (g ? atol(g) : 6) * 1000000L / 4; }
     const uint8_t *r = brd_key_ring[brd_key_r % 16];
     int off = !r[0] && !r[2] && !r[3];
-    sub_pin_in[1] = off ? 0xff : (r[0] & 0xfb);
+    sub_pin_in[1] = off ? 0xff : (r[0] & 0xfb & brd_slot_mask());
     brd_asic[0] = r[2];
     brd_sw_row[0] = r[3];
     brd_sw_row[1] = r[4];
@@ -455,12 +456,27 @@ static uint8_t brd_port_pins(uint32_t a)
     return pins;
 }
 
+/* The SD card-slot switch: companion port 1 bit 5, low while a card is in the slot (the switch record's
+ * byte 0 bit 0x20 -> the program's "card present", which enables the top-LCD shot counter -- without it the
+ * counter reads "----" as with no card -- and the reading of MODSET.TXT). Opt-in for now, FRN_CARD_SLOT=1:
+ * closed whenever FRN_SD gives a card image. (Off by default because the scenario scripts were written for
+ * the camera's no-card boot path.) */
+static uint8_t brd_slot_mask(void)
+{
+    static int m = -1;
+    if (m < 0) {
+        const char *s = getenv("FRN_CARD_SLOT"), *sd = getenv("FRN_SD");
+        m = (s && atoi(s) && sd && *sd) ? 0xdf : 0xff;
+    }
+    return m;
+}
+
 static void brd_init(void)
 {
     /* input pins idle high (pull-ups); port 1 bit 2 low = power switch ON; port 5 bits 0-2 are the
      * main CPU's request/power/busy lines (low until it drives them) */
     memset(sub_pin_in, 0xff, sizeof(sub_pin_in));
-    sub_pin_in[1] = 0xfb;
+    sub_pin_in[1] = 0xfb & brd_slot_mask();
     sub_pin_in[5] &= ~0x07;
     /* FRN_COMPANION_PINS=port:value,... overrides input pin levels (hex port 0-F, byte value) */
     for (const char *e = getenv("FRN_COMPANION_PINS"); e && *e; ) {
