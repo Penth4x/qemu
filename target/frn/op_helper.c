@@ -1296,6 +1296,14 @@ static inline void wr32_raw(CPUFRNState *e, uint32_t a, uint32_t v);
 static uint32_t frn_flash_dev_rd(CPUFRNState *e, uint32_t a, int w)
 {
     AddressSpace *as = env_cpu(e)->as;
+    if (w == 32 && (a & 3)) {
+        /* 16-bit flash bus: an ldi:32 immediate at pc+2 with (pc+2)%4==2 must be
+         * split into two 16-bit reads, as pflash_cfi02_ops rejects unaligned 32-bit
+         * accesses (returning 0) while rom_mode is false (lazy ROMD threshold = 42). */
+        uint32_t hi = address_space_lduw_be(as, a, MEMTXATTRS_UNSPECIFIED, NULL);
+        uint32_t lo = address_space_lduw_be(as, a + 2, MEMTXATTRS_UNSPECIFIED, NULL);
+        return (hi << 16) | lo;
+    }
     return w == 8 ? address_space_ldub(as, a, MEMTXATTRS_UNSPECIFIED, NULL)
          : w == 16 ? address_space_lduw_be(as, a, MEMTXATTRS_UNSPECIFIED, NULL)
          : address_space_ldl_be(as, a, MEMTXATTRS_UNSPECIFIED, NULL);
