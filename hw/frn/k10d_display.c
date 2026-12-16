@@ -97,10 +97,36 @@ static void k10d_compose(uint8_t *dst, int stride)
     }
 }
 
+/* Status panel under the rear screen: the camera's segment displays (top LCD + viewfinder), driven by the
+ * companion's segment driver (k10d_companion.c, port 0). Raw view for now: one column per driver register
+ * (0..31), one row per bit (0..4), a lit cell per set bit; the glyph layout replaces it once the segments are
+ * mapped. Drawn only on the live console -- captured frames (FRN_FRAMES, the scenario hashes) stay 640x480. */
+#define PANEL_H 72
+uint8_t k10d_seg_reg(int i);
+static void k10d_draw_panel(uint8_t *dst, int stride)
+{
+    for (int y = 0; y < PANEL_H; y++) {
+        uint32_t *row = (uint32_t *)(dst + (size_t)(H + y) * stride);
+        for (int x = 0; x < W; x++) row[x] = 0x101010;
+    }
+    for (int r = 0; r < 32; r++) {
+        uint8_t v = k10d_seg_reg(r);
+        for (int b = 0; b < 5; b++) {
+            uint32_t c = (v >> b & 1) ? 0x30e030 : 0x303030;
+            int x0 = 8 + r * 19, y0 = 8 + (4 - b) * 12;
+            for (int y = 0; y < 10; y++) {
+                uint32_t *row = (uint32_t *)(dst + (size_t)(H + y0 + y) * stride);
+                for (int x = 0; x < 15; x++) row[x0 + x] = c;
+            }
+        }
+    }
+}
+
 static bool k10d_display_update(void *opaque)
 {
     DisplaySurface *s = qemu_console_surface(con);
     k10d_compose(surface_data(s), surface_stride(s));
+    k10d_draw_panel(surface_data(s), surface_stride(s));
     qemu_console_update_full(con);
     return true;
 }
@@ -242,7 +268,7 @@ static const QemuInputHandler k10d_key_handler = {
 void k10d_display_init(void)
 {
     con = qemu_graphic_console_create(NULL, 0, &k10d_display_ops, NULL);
-    qemu_console_resize(con, W, H);
+    qemu_console_resize(con, W, H + PANEL_H);
     QemuInputHandlerState *hs = qemu_input_handler_register(NULL, &k10d_key_handler);
     qemu_input_handler_activate(hs);
 }
