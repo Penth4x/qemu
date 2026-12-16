@@ -950,6 +950,7 @@ static void frn_clk_init(void)
             frn_clk_k, frn_clk_e, frn_clk_nskip);
 }
 static inline long frn_now(void) { return frn_clk_mode == 1 ? frn_clk : frn_ic; }
+long k10d_main_ic(void) { return frn_ic; }   /* the main CPU's instruction count, for device logs */
 /* FRN_INPUT quiet=N: N instructions since a function was called for the FIRST time (any context).
  * A booted / settled firmware only re-runs code it has run before; one bit per halfword of the
  * firmware window records every call target seen. */

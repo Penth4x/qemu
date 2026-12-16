@@ -784,8 +784,53 @@ static uint8_t sub_rd8(uint32_t a)
     return sub_io[a];
 }
 
+/* FRN_COMPANION_IOHIST=1: per on-chip I/O byte, how often the companion firmware writes it, how many distinct
+ * values, the last value and the PC of the last write -- printed at exit, most-written first. The census of the
+ * firmware's OUTPUTS (port data registers toggling LEDs/segments, PWM/PPG setups, serial display traffic): an
+ * address written with changing values that no model consumes is an output device the emulator doesn't show. */
+#define SUB_IOH_N 0x800
+static struct { uint64_t n; uint32_t pc; uint8_t last; uint8_t seen[32]; } *sub_ioh;
+static void sub_ioh_dump(void)
+{
+    if (!sub_ioh) return;
+    int idx[SUB_IOH_N], k = 0;
+    for (int a = 0; a < SUB_IOH_N; a++) if (sub_ioh[a].n) idx[k++] = a;
+    for (int i = 1; i < k; i++) for (int j = i; j > 0 && sub_ioh[idx[j]].n > sub_ioh[idx[j - 1]].n; j--) {
+        int x = idx[j]; idx[j] = idx[j - 1]; idx[j - 1] = x; }
+    fprintf(stderr, "[companion-iohist] %d I/O bytes written\n", k);
+    for (int i = 0; i < k; i++) {
+        int a = idx[i], d = 0;
+        for (int b = 0; b < 256; b++) d += (sub_ioh[a].seen[b >> 3] >> (b & 7)) & 1;
+        fprintf(stderr, "[companion-iohist] io 0x%03x writes %llu distinct %d last 0x%02x pc 0x%05x\n", a,
+                (unsigned long long)sub_ioh[a].n, d, sub_ioh[a].last, sub_ioh[a].pc);
+    }
+}
+long k10d_main_ic(void);
+/* FRN_COMPANION_IOWATCH=0x000,0x009,...: log every write to those I/O bytes with the MAIN CPU's instruction count
+ * (the time base the [input] step lines use) and the companion's, so an output pin can be tied to a button press */
+static uint8_t sub_iow[SUB_IOH_N]; static int sub_iow_on = -1;
+static inline void sub_iow_note(uint32_t a, uint8_t v)
+{
+    if (sub_iow_on < 0) {
+        const char *s = getenv("FRN_COMPANION_IOWATCH"); sub_iow_on = s ? 1 : 0;
+        for (; s && *s; ) { char *e; unsigned long x = strtoul(s, &e, 0); if (e == s) break; if (x < SUB_IOH_N) sub_iow[x] = 1; s = *e ? e + 1 : e; }
+    }
+    if (sub_iow_on && a < SUB_IOH_N && sub_iow[a])
+        fprintf(stderr, "[iow] io 0x%03x = 0x%02x main %ld sub %llu pc 0x%05x\n", a, v, k10d_main_ic(),
+                (unsigned long long)(k10d_companion_env ? k10d_companion_env->icount : 0), k10d_companion_env ? k10d_companion_env->pc : 0);
+}
+static inline void sub_ioh_note(uint32_t a, uint8_t v)
+{
+    static int on = -1;
+    if (on < 0) { on = getenv("FRN_COMPANION_IOHIST") ? 1 : 0; if (on) { sub_ioh = calloc(SUB_IOH_N, sizeof *sub_ioh); atexit(sub_ioh_dump); } }
+    if (!on || a >= SUB_IOH_N) return;
+    sub_ioh[a].n++; sub_ioh[a].last = v; sub_ioh[a].seen[v >> 3] |= 1u << (v & 7);
+    sub_ioh[a].pc = k10d_companion_env ? k10d_companion_env->pc : 0;
+}
+
 static void sub_wr8(uint32_t a, uint8_t v)
 {
+    sub_ioh_note(a, v); sub_iow_note(a, v);
     for (int i = 0; i < SUB_NTMR; i++) {
         SubTimer *t = &sub_tmr[i];
         if (a == t->base + 0) { t->tmrlr = (t->tmrlr & 0x00ff) | v << 8; sub_io[a] = v; return; }
