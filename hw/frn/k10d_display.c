@@ -257,12 +257,28 @@ static const GraphicHwOps k10d_display_ops = {
 };
 
 static uint8_t rec[9] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+/* FRN_KEYREC_INIT=byte:value,... presets record bytes (experiments with the switches not bound to keys yet:
+ * the mode dial, the levers); applied before the first key event and posted once at the first key */
+static void k10d_keyrec_init(void)
+{
+    static int done;
+    if (done) return;
+    done = 1;
+    for (const char *e = getenv("FRN_KEYREC_INIT"); e && *e; ) {
+        char *x; long b = strtol(e, &x, 0);
+        if (*x != ':') break;
+        long v = strtol(x + 1, &x, 0);
+        if (b >= 0 && b < 9) rec[b] = v;
+        e = (*x == ',') ? x + 1 : x;
+    }
+}
 
 /* one rear-button change (qcode, down/up) -> the companion-CPU key record. Shared by the live
  * window and the FRN_INPUT script (op_helper.c). */
 static void k10d_key_apply(int q, bool down)
 {
     int byte; uint8_t bit;
+    k10d_keyrec_init();
     switch (q) {
     /* the e-dials (the companion's up/down counters): one detent per key press */
     case Q_KEY_CODE_COMMA:        if (down) k10d_companion_dial(0, -1); return;   /* front e-dial */
