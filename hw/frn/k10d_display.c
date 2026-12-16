@@ -280,6 +280,18 @@ static void k10d_key_apply(int q, bool down)
     int byte; uint8_t bit;
     k10d_keyrec_init();
     switch (q) {
+    /* the mode dial: a 4-bit code in record byte 4 (switch-matrix row 1) bits 1-4 (status item 25); Page Up /
+     * Page Down step the raw code (0..15) while the camera runs -- the position-to-code map is being measured */
+    case Q_KEY_CODE_PGUP: case Q_KEY_CODE_PGDN:
+        if (down) {
+            k10d_keyrec_init();
+            int code = (rec[4] >> 1) & 0x0f;
+            code = (code + (q == Q_KEY_CODE_PGUP ? 1 : 15)) & 0x0f;
+            rec[4] = (rec[4] & ~0x1e) | code << 1;
+            fprintf(stderr, "[k10d] mode dial code %d\n", code);
+            k10d_cpucom_post_key_record(rec);
+        }
+        return;
     /* the e-dials (the companion's up/down counters): one detent per key press */
     case Q_KEY_CODE_COMMA:        if (down) k10d_companion_dial(0, -1); return;   /* front e-dial */
     case Q_KEY_CODE_DOT:          if (down) k10d_companion_dial(0, +1); return;
