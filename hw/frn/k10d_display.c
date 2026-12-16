@@ -97,29 +97,80 @@ static void k10d_compose(uint8_t *dst, int stride)
     }
 }
 
-/* Status panel under the rear screen: the camera's segment displays (top LCD + viewfinder), from the segment
- * driver's 16 bytes of display memory (k10d_companion.c, serial channel 0). Raw view for now: one column per
- * byte (0x70..0x7F), one row per bit (7 at the top), a lit cell per set bit; the glyph layout replaces it once
- * the segments are mapped. Drawn only on the live console -- captured frames (FRN_FRAMES, the scenario hashes)
- * stay 640x480. */
+/* Status panel under the rear screen: the camera's segment displays (top LCD + viewfinder), drawn from the segment
+ * driver's 16 bytes of display memory (k10d_companion.c, serial channel 0). Mapped so far, from the companion
+ * program's own glyph tables (split_value_into_digits + the per-digit tables at 0xFAA82..0xFAB63, OR-ed into
+ * bytes 0/4/8/12): the 4-digit field (the K10D manual p.28 item 13: recordable images / EV comp / ISO / PC-Pb), the 2-digit
+ * aperture field (item 2, bytes 2/6/10/14), and RAW / RAW+ (item 12, byte 8 bits 4/7). The 16 bytes are the TOP LCD
+ * (RAW is shown only there); the viewfinder strip is a second driver, not found yet. The shutter speed (item 1)
+ * is still in the raw grid. The counter shows "----" whenever the main CPU
+ * has not flagged the count as valid (status payload byte 3 bit 5), as the camera does with no card. Unmapped bits
+ * are shown in the raw grid on the right (one column per byte 0x70..0x7F, bit 7 at the top). Drawn only on the
+ * live console -- captured frames (FRN_FRAMES, the scenario hashes) stay 640x480. */
 #define PANEL_H 72
 uint8_t k10d_lcd_ram(int i);
+#define SEG(b, bit) ((b) << 3 | (bit))
+/* counter digits, left (thousands) to right (ones); segments a b c d e f g as byte<<3|bit */
+static const uint8_t k10d_counter_segs[4][7] = {
+    { SEG(8,0), SEG(12,1), SEG(0,1), SEG(4,1), SEG(4,0), SEG(12,0), SEG(0,0) },
+    { SEG(8,3), SEG(12,3), SEG(0,3), SEG(4,2), SEG(0,2), SEG(8,2),  SEG(12,2) },
+    { SEG(8,5), SEG(12,5), SEG(0,5), SEG(4,5), SEG(4,4), SEG(12,4), SEG(0,4) },
+    { SEG(8,6), SEG(12,7), SEG(0,7), SEG(4,7), SEG(4,6), SEG(12,6), SEG(0,6) },
+};
+/* the 2-digit aperture field (tables 0xFAA1A..0xFAA75, OR-ed into bytes 2/6/10/14; index 12 = a dash -- "F--"
+ * with no lens); its two dashes and the F icon follow the ~10 s meter timer */
+static const uint8_t k10d_aperture_segs[2][7] = {
+    { SEG(6,6), SEG(6,7), SEG(14,7), SEG(10,7), SEG(14,6), SEG(2,6), SEG(2,7) },
+    { SEG(6,5), SEG(2,5), SEG(10,5), SEG(10,4), SEG(14,4), SEG(2,4), SEG(14,5) },
+};
+#define K10D_F_ICON SEG(6, 4)   /* inferred: the other meter-timed bit next to the dashes, not from a table */
+static inline int k10d_lcd_bit(int s) { return (k10d_lcd_ram(s >> 3) >> (s & 7)) & 1; }
+static void k10d_fill(uint8_t *dst, int stride, int x0, int y0, int w, int h, uint32_t c)
+{
+    for (int y = 0; y < h; y++) {
+        uint32_t *row = (uint32_t *)(dst + (size_t)(H + y0 + y) * stride);
+        for (int x = 0; x < w; x++) row[x0 + x] = c;
+    }
+}
+#define LCD_ON  0x1a1a1a      /* a lit LCD segment: dark on the light glass */
+#define LCD_OFF 0xb6bea8      /* the unlit glass shows faintly */
+#define LCD_BG  0xc4ccb4
+static void k10d_draw_digit(uint8_t *dst, int stride, int x, int y, const uint8_t *segs)
+{
+    const int w = 16, h = 26, t = 3;           /* a 16 x 26 digit, 3-pixel strokes */
+    const int r[7][4] = {                      /* a b c d e f g: x, y, w, h */
+        { t, 0, w - 2 * t, t }, { w - t, t, t, h / 2 - t }, { w - t, h / 2 + 1, t, h / 2 - t - 1 },
+        { t, h - t, w - 2 * t, t }, { 0, h / 2 + 1, t, h / 2 - t - 1 }, { 0, t, t, h / 2 - t },
+        { t, h / 2 - 1, w - 2 * t, t },
+    };
+    for (int s = 0; s < 7; s++)
+        k10d_fill(dst, stride, x + r[s][0], y + r[s][1], r[s][2], r[s][3],
+                  k10d_lcd_bit(segs[s]) ? LCD_ON : LCD_OFF);
+}
+/* 3x5 letters for the indicator labels */
+static void k10d_draw_text(uint8_t *dst, int stride, int x, int y, const char *s, uint32_t c)
+{
+    static const char *const font[] = { "R", "111101110101101", "A", "010101111101101", "W", "101101101111101", "F", "111100110100100" };
+    for (; *s; s++, x += 8)
+        for (int g = 0; g < 8; g += 2)
+            if (font[g][0] == *s)
+                for (int i = 0; i < 15; i++)
+                    if (font[g + 1][i] == '1') k10d_fill(dst, stride, x + (i % 3) * 2, y + (i / 3) * 2, 2, 2, c);
+}
 static void k10d_draw_panel(uint8_t *dst, int stride)
 {
-    for (int y = 0; y < PANEL_H; y++) {
-        uint32_t *row = (uint32_t *)(dst + (size_t)(H + y) * stride);
-        for (int x = 0; x < W; x++) row[x] = 0x101010;
-    }
+    k10d_fill(dst, stride, 0, 0, W, PANEL_H, 0x101010);
+    /* the top LCD glass */
+    k10d_fill(dst, stride, 8, 8, 260, 56, LCD_BG);
+    for (int d = 0; d < 4; d++) k10d_draw_digit(dst, stride, 20 + d * 22, 22, k10d_counter_segs[d]);
+    k10d_draw_text(dst, stride, 170, 28, "F", k10d_lcd_bit(K10D_F_ICON) ? LCD_ON : LCD_OFF);
+    for (int d = 0; d < 2; d++) k10d_draw_digit(dst, stride, 184 + d * 22, 22, k10d_aperture_segs[d]);
+    k10d_draw_text(dst, stride, 118, 22, "RAW", (k10d_lcd_bit(SEG(8, 4)) || k10d_lcd_bit(SEG(8, 7))) ? LCD_ON : LCD_OFF);
+    /* the raw display memory, for the bits not mapped yet */
     for (int r = 0; r < 16; r++) {
         uint8_t v = k10d_lcd_ram(r);
-        for (int b = 0; b < 8; b++) {
-            uint32_t c = (v >> b & 1) ? 0x30e030 : 0x303030;
-            int x0 = 8 + r * 39, y0 = 4 + (7 - b) * 8;
-            for (int y = 0; y < 6; y++) {
-                uint32_t *row = (uint32_t *)(dst + (size_t)(H + y0 + y) * stride);
-                for (int x = 0; x < 33; x++) row[x0 + x] = c;
-            }
-        }
+        for (int b = 0; b < 8; b++)
+            k10d_fill(dst, stride, 440 + r * 12, 6 + (7 - b) * 8, 9, 6, (v >> b & 1) ? 0x30e030 : 0x303030);
     }
 }
 
