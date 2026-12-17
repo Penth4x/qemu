@@ -1428,8 +1428,51 @@ static int frn_tmr_irq(CPUFRNState *e)
     return any;
 }
 
+/* FRN_IOCENSUS=file: every I/O address either CPU touches -- main on-chip I/O (< 0x1000) and 0x40000000-0x7fffffff,
+ * companion on-chip I/O (< 0x1000) -- with read and write counts, the access widths seen, the first PC of each
+ * kind and the number of distinct written low bytes; written as TSV at exit (cpu, address, reads, writes,
+ * widths, first-read PC, first-write PC, distinct values) for the peripheral map. */
+#define IOC_N 131072
+static struct ioc { uint32_t a; uint8_t comp, widths; uint64_t r, w; uint32_t rpc, wpc; uint8_t seen[32]; } *ioc;
+static const char *ioc_path;
+static void ioc_dump(void)
+{
+    FILE *f = fopen(ioc_path, "w");
+    if (!f) return;
+    fprintf(f, "cpu\taddr\treads\twrites\twidths\tfirst_read_pc\tfirst_write_pc\tdistinct_written\n");
+    for (int i = 0; i < IOC_N; i++) {
+        struct ioc *c = &ioc[i];
+        if (!c->r && !c->w) continue;
+        int d = 0;
+        for (int b = 0; b < 256; b++) d += (c->seen[b >> 3] >> (b & 7)) & 1;
+        fprintf(f, "%s\t0x%08x\t%llu\t%llu\t%s%s%s\t0x%08x\t0x%08x\t%d\n", c->comp ? "comp" : "main", c->a,
+                (unsigned long long)c->r, (unsigned long long)c->w, c->widths & 1 ? "8," : "", c->widths & 2 ? "16," : "",
+                c->widths & 4 ? "32," : "", c->rpc, c->wpc, d);
+    }
+    fclose(f);
+}
+static inline void ioc_note(CPUFRNState *e, uint32_t a, int wr, int width, uint32_t v)
+{
+    static int on = -1;
+    if (on < 0) { ioc_path = getenv("FRN_IOCENSUS"); on = ioc_path != NULL;
+                  if (on) { ioc = calloc(IOC_N, sizeof *ioc); atexit(ioc_dump); } }
+    if (!on) return;
+    uint8_t comp = !e->board_main;
+    if (comp ? a >= 0x1000u : (a >= 0x1000u && (a < 0x40000000u || a >= 0x80000000u))) return;
+    uint32_t h = ((a * 2654435761u) ^ comp) >> 15;
+    for (int p = 0; p < IOC_N; p++, h = (h + 1) & (IOC_N - 1)) {
+        struct ioc *c = &ioc[h];
+        if ((c->r || c->w) && (c->a != a || c->comp != comp)) continue;
+        c->a = a; c->comp = comp; c->widths |= width == 8 ? 1 : width == 16 ? 2 : 4;
+        if (wr) { if (!c->w++) c->wpc = e->pc; c->seen[(v & 0xff) >> 3] |= 1u << (v & 7); }
+        else if (!c->r++) c->rpc = e->pc;
+        return;
+    }
+}
+
 static inline uint32_t rd8_raw(CPUFRNState *e, uint32_t a)
 {
+    ioc_note(e, a, 0, 8, 0);
     if (!e->board_main) return cpu_ldub_data(e, a);
     if (a == 0x5c004023u || a == 0x5c004024u) return 0xffu;      /* serial channel 2 RX (idle bus) */
     if (a == 0x5c004003u || a == 0x5c004004u) return 0xffu;      /* SR actuator SPI RX (idle) */
@@ -1656,6 +1699,7 @@ static inline void mmioh_note(CPUFRNState *e, uint32_t a, uint32_t v)
 
 static inline void wr8_raw(CPUFRNState *e, uint32_t a, uint32_t v)
 {
+    ioc_note(e, a, 1, 8, v);
     mmioh_note(e, a, v);
     if (!e->board_main) { frn_wr_watch(e, a, v); cpu_stb_data(e, a, v); return; }
     if ((a == 0x5c004023u || a == 0x5c004024u)) { static int lg = -1, n; if (lg < 0) lg = getenv("FRN_CH2_LOG") ? 1 : 0;
@@ -1713,6 +1757,7 @@ static inline void wr8_raw(CPUFRNState *e, uint32_t a, uint32_t v)
 }
 static inline uint32_t rd16_raw(CPUFRNState *e, uint32_t a)
 {
+    ioc_note(e, a, 0, 16, 0);
     if (!e->board_main) return cpu_lduw_be_data(e, a);
     /* Serial channel 2 at 0x5c004020 (same layout as the companion link at 0x5c004040:
      * +0 control/status, bit 0x100 start, bit 0x800 transfer done; data +3). The capture
@@ -1770,6 +1815,7 @@ static inline uint32_t rd16_raw(CPUFRNState *e, uint32_t a)
 }
 static inline uint32_t rd32_raw(CPUFRNState *e, uint32_t a)
 {
+    ioc_note(e, a, 0, 32, 0);
     if (!e->board_main) return cpu_ldl_be_data(e, a);
     if (a < 0x50) return (rd8(e, a) << 24) | (rd8(e, a + 1) << 16)
                        | (rd8(e, a + 2) << 8) | rd8(e, a + 3);
@@ -1863,6 +1909,7 @@ static void frn_dma_d60_start(CPUFRNState *e)
 }
 static inline void wr16_raw(CPUFRNState *e, uint32_t a, uint32_t v)
 {
+    ioc_note(e, a, 1, 16, v);
     mmioh_note(e, a, v);
     if (unlikely(a - 0x10000000u < 0x00800000u) && e->board_main) {     /* FRN_FLASH_WRLOG: main flash writes */
         static int fl = -1; if (fl < 0) fl = getenv("FRN_FLASH_WRLOG") ? 1 : 0;
@@ -1907,6 +1954,7 @@ uint64_t frn_lcd_writes;      /* debug: count of LCD-reg writes */
 uint32_t frn_lcd_scanout;     /* debug: scanout base once programmed */
 static inline void wr32_raw(CPUFRNState *e, uint32_t a, uint32_t v)
 {
+    ioc_note(e, a, 1, 32, v);
     mmioh_note(e, a, v);
     if (!e->board_main) { frn_wr_watch(e, a, v); cpu_stl_be_data(e, a, v); return; }
     /* the main flash chip (hw/frn/k10d.c) has a 16-bit bus: a word store is two bus cycles */
