@@ -589,15 +589,16 @@ static uint8_t frn_port_mem[0x10];
 static int frn_port_log(void) { static int on = -1; if (on < 0) on = getenv("FRN_LOG_PORTS") ? 1 : 0; return on; }
 static uint64_t frn_strap_read(void *opaque, hwaddr off, unsigned size)
 {
-    /* FRN_STRAP_BITS="3" / "6" / "36" / "" : force both strap pins, asserting only the listed ones
-     * (3 = 0x106 bit 3 HIGH, 6 = 0x107 bit 6 LOW); FRN_RECOVERY_STRAPS=1 is "36". Unset: the
-     * pins read whatever the firmware wrote, as before (bit 6 reads low, which the application
-     * relies on). */
-    static int force = -1, s3, s6;
-    if (force < 0) {
+    /* FRN_STRAP_BITS="3" / "6" / "36" / "" : assert only the listed recovery/factory straps
+     * (3 = 0x106 bit 3 HIGH, 6 = 0x107 bit 6 LOW); FRN_RECOVERY_STRAPS=1 is "36".
+     * Default (unset): bit 6 reads HIGH (unstrapped real hardware, external pull-up, so normal
+     * boots do not spuriously enter mode-1 KB421B update), while 0x106 bit 3 stays unforced so
+     * the companion's P3.0 link drives it. */
+    static int force3 = -1, s3, s6;
+    if (force3 < 0) {
         const char *e = getenv("FRN_STRAP_BITS");
         if (!e && getenv("FRN_RECOVERY_STRAPS")) e = "36";
-        force = e != NULL;
+        force3 = e != NULL;
         s3 = e && strchr(e, '3') ? 1 : 0; s6 = e && strchr(e, '6') ? 1 : 0;
     }
     /* FRN_PORT9_IN="0xf0" / "0x10": drive port 9 (0x50000109) input pins bits 4-7
@@ -611,8 +612,8 @@ static uint64_t frn_strap_read(void *opaque, hwaddr off, unsigned size)
     for (unsigned i = 0; i < size; i++) {
         unsigned a = (off + i) & 0xf;
         uint8_t b = frn_port_mem[a];
-        if (force && a == 6) b = s3 ? (b | 0x08) : (b & ~0x08);
-        if (force && a == 7) b = s6 ? (b & ~0x40) : (b | 0x40);
+        if (force3 && a == 6) b = s3 ? (b | 0x08) : (b & ~0x08);
+        if (a == 7) b = s6 ? (b & ~0x40) : (b | 0x40);
         if (p9_in >= 0 && a == 9) b = (b & 0x0f) | (uint8_t)p9_in;
         v = (v << 8) | b;
     }
