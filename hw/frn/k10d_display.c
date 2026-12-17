@@ -292,6 +292,22 @@ static void k10d_key_apply(int q, bool down)
             k10d_cpucom_post_key_record(rec);
         }
         return;
+    /* The levers: 2-bit fields whose valid codes the program looks up in 3-entry ROM tables (0x105b5374 /
+     * 0x105b5380: 0x20, 0x60, 0x40; index = position); F5/F6 step them through those three codes.
+     * F5 = metering lever (byte 4 bits 5-6, status item 26): 0x20 shows the spot icon on INFO, 0x60 and 0x40
+     * both show the multi/centre icon without a lens. F6 = AF-point switch (byte 3 bits 5-6, item 22): 0x60
+     * shows the centre point red on INFO, 0x20 and 0x40 white. A lever change closes the INFO screen. */
+    case Q_KEY_CODE_F5: case Q_KEY_CODE_F6:
+        if (down) {
+            static const uint8_t pos[3] = { 0x20, 0x60, 0x40 };
+            int b = q == Q_KEY_CODE_F5 ? 4 : 3, i;
+            k10d_keyrec_init();
+            for (i = 0; i < 3 && pos[i] != (rec[b] & 0x60); i++) { }
+            rec[b] = (rec[b] & ~0x60) | pos[(i + 1) % 3];
+            fprintf(stderr, "[k10d] %s lever code 0x%02x\n", b == 4 ? "metering" : "AF-point", rec[b] & 0x60);
+            k10d_cpucom_post_key_record(rec);
+        }
+        return;
     /* the e-dials (the companion's up/down counters): one detent per key press */
     case Q_KEY_CODE_COMMA:        if (down) k10d_companion_dial(0, -1); return;   /* front e-dial */
     case Q_KEY_CODE_DOT:          if (down) k10d_companion_dial(0, +1); return;
@@ -348,6 +364,18 @@ static void k10d_key_event(DeviceState *dev, QemuConsole *src, QemuInputEvent *e
  * Returns false for an unknown name. */
 bool k10d_key_inject(const char *name, bool down)
 {
+    /* rec<byte>_<mask>_<value> (hex): set a switch-record field directly (levers, dials, any bit) -- applied on
+     * the down event, e.g. key=rec4_60_20 sets byte 4 bits 5-6 to 0x20 */
+    unsigned b, m, v;
+    if (sscanf(name, "rec%u_%x_%x", &b, &m, &v) == 3 && b < 9) {
+        if (down) {
+            k10d_keyrec_init();
+            rec[b] = (rec[b] & ~m) | (v & m);
+            fprintf(stderr, "[k10d] record byte %u = 0x%02x\n", b, rec[b]);
+            k10d_cpucom_post_key_record(rec);
+        }
+        return true;
+    }
     int q = qapi_enum_parse(&QKeyCode_lookup, name, -1, NULL);
     if (q < 0) return false;
     k10d_key_apply(q, down);
