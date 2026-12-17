@@ -475,15 +475,15 @@ static uint8_t brd_port_pins(uint32_t a)
 
 /* The SD card-slot switch: companion port 1 bit 5, low while a card is in the slot (the switch record's
  * byte 0 bit 0x20 -> the program's "card present", which enables the top-LCD shot counter -- without it the
- * counter reads "----" as with no card -- and the reading of MODSET.TXT). Opt-in for now, FRN_CARD_SLOT=1:
- * closed whenever FRN_SD gives a card image. (Off by default because the scenario scripts were written for
- * the camera's no-card boot path.) */
+ * counter reads "----" as with no card -- and the reading of MODSET.TXT). Closed whenever FRN_SD gives a card
+ * image; FRN_CARD_SLOT=0 opens it (a camera whose card is readable but whose slot switch says empty: the
+ * pre-0b2aa67261 behaviour the no-card scenarios are pinned to). */
 static uint8_t brd_slot_mask(void)
 {
     static int m = -1;
     if (m < 0) {
         const char *s = getenv("FRN_CARD_SLOT"), *sd = getenv("FRN_SD");
-        m = (s && atoi(s) && sd && *sd) ? 0xdf : 0xff;
+        m = ((!s || atoi(s)) && sd && *sd) ? 0xdf : 0xff;
     }
     return m;
 }
