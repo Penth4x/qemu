@@ -15,12 +15,12 @@ bench() {  # name bin [extra env...]
     local d="$O/$name"; rm -rf "$d"; mkdir -p "$d"
     cp "$bin" "$d/state.BIN"; cp "$CARD" "$d/card.img"
     ( cd "$d" && exec env -i PATH="$PATH" HOME="$HOME" FRN_INPUT_IDLE_IGNORE=2,5,6,23 "$@" \
-        gdb -q -batch -ex 'handle SIGINT stop print' -ex run -ex 'print (long)frn_ic' \
+        gdb -q -batch -ex 'handle SIGINT stop print' -ex run -ex 'print (long)frn_ic' -ex "print *(long *)&'frn_ic.lto_priv.0'" \
             --args "$Q" -M k10d -bios "$d/state.BIN" -display none -audio none > "$d/gdb.out" 2>&1 ) &
     local g=$!
     local c=""; for _ in $(seq 50); do c=$(pgrep -P $g); [ -n "$c" ] && break; sleep 0.1; done
     sleep "$S"; kill -INT "$c" 2>/dev/null; wait $g
-    local ic=$(grep -aoE '^\$1 = [0-9]+' "$d/gdb.out" | awk '{print $3}')
+    local ic=$(grep -aoE '^\$[0-9]+ = [0-9]+' "$d/gdb.out" | head -1 | awk '{print $3}')
     printf '%-8s %12s insns / %ss = %6.2f M insn/s\n' "$name" "$ic" "$S" "$(echo "${ic:-0}/$S/1000000" | bc -l)"
 }
 

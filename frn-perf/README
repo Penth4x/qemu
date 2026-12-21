@@ -1,0 +1,20 @@
+qemu-frn performance work (branch ferro/emu-perf)
+
+Every change here must leave the emulator byte-for-byte equivalent for tracing, debugging and
+stock comparison.  The bar, for any binary B against the previous one:
+
+  frn-perf/validate.sh B OUT   traced runs: stock, a candidate, and the custom firmware with the
+                               interactive config (companion + capture model + SD card);
+                               trace / stderr / flash-save / card md5 must all match.
+  frn-perf/diag.sh B OUT       the same stock run with the debug knobs ON (ETRACE regs + stack args,
+                               ARITY, ARGS, IOCENSUS, TASKS, SNAP + HIST, POKE, FIRE_VECS, FT window);
+                               every file written must match.
+  frn-perf/bench.sh B OUT [s]  untraced throughput (instructions in s wall seconds).  On this shared
+                               box only compare binaries run side by side, pinned with taskset.
+
+The emulator is deterministic run-to-run, so identical md5s are a meaningful test.
+
+Recommended build: link-time optimization (pure compiler change; validated identical):
+  mkdir build-lto && cd build-lto
+  ../configure --target-list=frn-softmmu --disable-werror --disable-docs --enable-lto
+  ninja qemu-system-frn
