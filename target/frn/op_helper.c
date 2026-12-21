@@ -159,7 +159,7 @@ static inline int frn_tr_watched(uint32_t pc)
 static uint32_t *frn_hist;
 static int frn_hist_on = -1;
 
-static inline void frn_hist_tick(uint32_t pc)
+static void __attribute__((noinline)) frn_hist_tick_slow(uint32_t pc)
 {
     if (frn_hist_on < 0) {
         frn_hist_on = getenv("FRN_HIST") ? 1 : 0;
@@ -172,6 +172,12 @@ static inline void frn_hist_tick(uint32_t pc)
         frn_hist[(pc >> 4) & (FRN_HIST_SZ - 1)]++;
     }
 }
+static inline __attribute__((always_inline)) void frn_hist_tick(uint32_t pc)
+{
+    if (likely(frn_hist_on == 0)) return;
+    frn_hist_tick_slow(pc);
+}
+
 
 static void frn_hist_dump(const char *path, int idx)
 {
@@ -318,7 +324,8 @@ static void frn_wrhist_dump(const char *path, int idx)
     fprintf(stderr, "[frn] write histogram %d -> %s\n", idx, fn);
 }
 
-static void frn_snapshot(CPUFRNState *e)
+static int frn_snapshot_dead;
+static void __attribute__((noinline)) frn_snapshot_slow(CPUFRNState *e)
 {
     static const char *path;
     static long counts[8];
@@ -337,6 +344,7 @@ static void frn_snapshot(CPUFRNState *e)
         if (n_at == 0) { counts[n_at++] = 2000L * 1000000L; }
     }
     if (!path || idx >= n_at) {
+        frn_snapshot_dead = 1;
         return;
     }
     if (++insns < counts[idx]) {
@@ -395,6 +403,12 @@ static void frn_snapshot(CPUFRNState *e)
     frn_rdhist_dump(path, idx);
     idx++;
 }
+static inline __attribute__((always_inline)) void frn_snapshot(CPUFRNState *e)
+{
+    if (likely(frn_snapshot_dead)) return;
+    frn_snapshot_slow(e);
+}
+
 
 /* ---- memory (big-endian via target config) ----
  * Low control regs (<0x50) carry timer/DICR side effects and the timer-count
@@ -563,7 +577,7 @@ static inline void fa_call(uint32_t target, uint32_t ret)
     fa_pending = target; fa_pending_ret = ret;
 }
 /* Every instruction, before it executes. */
-static inline void fa_step(uint32_t pc, uint32_t *r)
+static void __attribute__((noinline)) fa_step_slow(uint32_t pc, uint32_t *r)
 {
     if (fa_on != 1) return;
     fa_regs = r;
@@ -595,6 +609,12 @@ static inline void fa_step(uint32_t pc, uint32_t *r)
     }
     if (++fa_n % fa_every == 0) fa_dump();
 }
+static inline __attribute__((always_inline)) void fa_step(uint32_t pc, uint32_t *r)
+{
+    if (likely(fa_on != 1)) return;
+    fa_step_slow(pc, r);
+}
+
 /* Every load/store the firmware makes. */
 static inline void fa_mem(uint32_t addr)
 {
@@ -670,7 +690,7 @@ static void ft_dump(void)
                                (unsigned long long)ft_ins[i], (unsigned long long)ft_in[i], ft_last_pc[i], ft_last_rp[i]);
     fclose(f);
 }
-static inline void ft_step(CPUFRNState *env, uint32_t pc)
+static void __attribute__((noinline)) ft_step_slow(CPUFRNState *env, uint32_t pc)
 {
     if (ft_on < 0) { ft_path = getenv("FRN_TASKS"); ft_on = (ft_path && ft_path[0]) ? 1 : 0; if (ft_on) atexit(ft_dump); }
     if (ft_on != 1) return;
@@ -681,6 +701,12 @@ static inline void ft_step(CPUFRNState *env, uint32_t pc)
     if ((env->sf & 1) && (pc < 0x1000c000u || pc >= 0x10012000u)) { ft_last_pc[id] = pc; ft_last_rp[id] = env->rp; }
     if (++ft_n % 50000000 == 0) ft_dump();
 }
+static inline __attribute__((always_inline)) void ft_step(CPUFRNState *env, uint32_t pc)
+{
+    if (likely(ft_on == 0)) return;
+    ft_step_slow(env, pc);
+}
+
 
 /* Steer events go into the FRN_FT trace when it is open, so a trace records
  * its own counterfactuals; otherwise to the IRQ-trace stream. */
@@ -1353,7 +1379,7 @@ int64_t frn_clock_ns(void)
                            if (frn_tmr_ipt < 1) frn_tmr_ipt = 1; }
     return (int64_t)frn_now() * 1000 / (33 * frn_tmr_ipt);   /* emulated time: the call clock by default */
 }
-static void frn_tmr_poll(CPUFRNState *e, int ch)
+static void __attribute__((noinline)) frn_tmr_poll_slow(CPUFRNState *e, int ch)
 {
     if (!frn_tmr_run[ch] || frn_now() < frn_tmr_deadline[ch]) return;
     frn_tmr_uf[ch] = 1;
@@ -1366,6 +1392,12 @@ static void frn_tmr_poll(CPUFRNState *e, int ch)
         frn_tmr_run[ch] = 0;
     }
 }
+static inline __attribute__((always_inline)) void frn_tmr_poll(CPUFRNState *e, int ch)
+{
+    if (likely(!frn_tmr_run[ch] || frn_now() < frn_tmr_deadline[ch])) return;
+    frn_tmr_poll_slow(e, ch);
+}
+
 static int frn_tmr_ch(uint32_t a)
 {
     return (a >= FRN_TMR_BASE && a < FRN_TMR_BASE + 0x40 && (a & 0xf) == 0) ? (int)((a - FRN_TMR_BASE) >> 4) : -1;
@@ -1436,10 +1468,11 @@ static void ioc_dump(void)
     }
     fclose(f);
 }
-static inline void ioc_note(CPUFRNState *e, uint32_t a, int wr, int width, uint32_t v)
+static int ioc_on = -1;
+static void __attribute__((noinline)) ioc_note_slow(CPUFRNState *e, uint32_t a, int wr, int width, uint32_t v)
 {
-    static int on = -1;
-    if (on < 0) { ioc_path = getenv("FRN_IOCENSUS"); on = ioc_path != NULL;
+    int on = ioc_on;
+    if (on < 0) { ioc_path = getenv("FRN_IOCENSUS"); on = ioc_on = ioc_path != NULL;
                   if (on) { ioc = calloc(IOC_N, sizeof *ioc); atexit(ioc_dump); } }
     if (!on) return;
     uint8_t comp = !e->board_main;
@@ -1454,6 +1487,12 @@ static inline void ioc_note(CPUFRNState *e, uint32_t a, int wr, int width, uint3
         return;
     }
 }
+static inline __attribute__((always_inline)) void ioc_note(CPUFRNState *e, uint32_t a, int wr, int width, uint32_t v)
+{
+    if (likely(ioc_on == 0)) return;
+    ioc_note_slow(e, a, wr, width, v);
+}
+
 
 /* The companion CPU's plain memory (RAM, flash in read-array mode, extra ROM) through host pointers -- the
  * same bytes cpu_ld*_data would return; everything else (on-chip I/O, the flash in command mode) goes through
@@ -2204,7 +2243,7 @@ static void frn_timer_reg_written(CPUFRNState *e)
     else if (!cnte) { e->tmr_running = 0; }
 }
 
-static void frn_timer_tick(CPUFRNState *e)
+static void __attribute__((noinline)) frn_timer_tick_slow(CPUFRNState *e)
 {
     if (!e->tmr_running) return;
     e->tmr_div++;
@@ -2224,6 +2263,12 @@ static void frn_timer_tick(CPUFRNState *e)
         e->tmr_count = (e->tmr_count - 1) & 0xFFFF;
     }
 }
+static inline __attribute__((always_inline)) void frn_timer_tick(CPUFRNState *e)
+{
+    if (likely(!e->tmr_running)) return;
+    frn_timer_tick_slow(e);
+}
+
 
 /* Watch-counter / RTC tick: once the firmware has enabled ICR25 (level != the
  * masked value 0x1f), raise vec41 every WC_PERIOD instructions. The ISR reads
@@ -2259,7 +2304,7 @@ static uint32_t frn_fire_vec[FRN_FIRE_MAX], frn_fire_div[FRN_FIRE_MAX];
 static uint8_t  frn_fire_pending[FRN_FIRE_MAX];
 static int frn_fire_n = -1;
 static long frn_fire_period = 200000;
-static void frn_fire_tick(CPUFRNState *e)
+static void __attribute__((noinline)) frn_fire_tick_slow(CPUFRNState *e)
 {
     if (frn_fire_n < 0) {
         frn_fire_n = 0;
@@ -2280,6 +2325,12 @@ static void frn_fire_tick(CPUFRNState *e)
         frn_fire_pending[i] = 1;
     }
 }
+static inline __attribute__((always_inline)) void frn_fire_tick(CPUFRNState *e)
+{
+    if (likely(frn_fire_n == 0)) return;
+    frn_fire_tick_slow(e);
+}
+
 
 /* Built-in autonomous (free-running) timers the firmware unmasks. On real
  * hardware the 32-bit free-run timer (vec43) and the base timers (vec48/49/50)
@@ -2450,7 +2501,8 @@ static void frn_deliver(CPUFRNState *e)
 #define FRN_IDLE_PC 0x10491512u
 #define FRN_SETFLG  0x104596ccu   /* real set_flg wrapper (d309 Sable): set_flg(short* idptr, pat). NOT 0x10459708=wai_flg */
 #define FRN_WAKE_SCRATCH 0x8ff00000u   /* unused high SDRAM: holds the injected flag id */
-static void frn_wake_inject(CPUFRNState *e)
+static int frn_wake_dead;
+static void __attribute__((noinline)) frn_wake_inject_slow(CPUFRNState *e)
 {
     static int init = 0, done = 0; static uint32_t flagobj = 0, pattern = 0xffffffff;
     static long delay = 2000, cnt = 0, next_fire = 0, period = 0, fires = 0, maxfires = 0;
@@ -2472,7 +2524,7 @@ static void frn_wake_inject(CPUFRNState *e)
         const char *g2 = getenv("FRN_CALL2_GAP"); if (g2) gap2 = strtol(g2, NULL, 0);
         next_fire = delay;
     }
-    if ((!flagobj && flagid < 0 && call_fn < 0) || done) return;
+    if ((!flagobj && flagid < 0 && call_fn < 0) || done) { frn_wake_dead = 1; return; }
     { static uint32_t idle_pc = 0; if (!idle_pc) { const char *ip = getenv("FRN_IDLE_PC");
         idle_pc = ip ? (uint32_t)strtoul(ip, NULL, 16) : FRN_IDLE_PC; }
       if (e->pc != idle_pc) return; }       /* only from the settled idle task (FRN_IDLE_PC overridable) */
@@ -2510,12 +2562,19 @@ static void frn_wake_inject(CPUFRNState *e)
             "[wake] inject set_flg@0x%08x(param1=0x%08x id=%ld pat=0x%08x) fire %ld\n",
             setflg_addr, pobj, flagid, pattern, fires);
 }
+static inline __attribute__((always_inline)) void frn_wake_inject(CPUFRNState *e)
+{
+    if (likely(frn_wake_dead)) return;
+    frn_wake_inject_slow(e);
+}
+
 
 /* FRN_POKE="addr:val[,addr:val]" : one-shot (or periodic via FRN_POKE_PERIOD) memory writes,
  * applied from the settled idle task. Used to feed the RTOS operational-phase trigger, e.g.
  * FRN_POKE=6a0036c4:1 writes task-id 1 into the act_tsk trigger slot so the tick handler
  * activates it through the firmware's own path. FRN_POKE_AT=idle-hits delay, FRN_POKE_SZ=1/2/4. */
-static void frn_poke_tick(CPUFRNState *e)
+static int frn_poke_dead;
+static void __attribute__((noinline)) frn_poke_tick_slow(CPUFRNState *e)
 {
     static int init = 0; static int n = 0; static uint32_t pa[32], pv[32];
     static long delay = 1500, cnt = 0, next = 0, period = 0, fires = 0, maxf = 0; static int sz = 4;
@@ -2531,7 +2590,7 @@ static void frn_poke_tick(CPUFRNState *e)
         const char *z=getenv("FRN_POKE_SZ"); if(z) sz=atoi(z);
         next=delay;
     }
-    if (n==0) return;
+    if (n==0) { frn_poke_dead = 1; return; }
     static int anypc = -1; if (anypc < 0) anypc = getenv("FRN_POKE_ANYPC") ? 1 : 0;
     if (!anypc) {
         static uint32_t poke_pc = 0; if (!poke_pc) { const char *ip=getenv("FRN_IDLE_PC");
@@ -2550,6 +2609,12 @@ static void frn_poke_tick(CPUFRNState *e)
     fprintf(frn_tr_out?frn_tr_out:stderr,"[poke] fire %ld: wrote %d pair(s) sz%d (e.g. 0x%08x=0x%08x)\n",
             fires,n,sz,pa[0],pv[0]);
 }
+static inline __attribute__((always_inline)) void frn_poke_tick(CPUFRNState *e)
+{
+    if (likely(frn_poke_dead)) return;
+    frn_poke_tick_slow(e);
+}
+
 
 /* ---- FRN_INPUT: rear-button input driven by FIRMWARE STATE ----
  * Never wall clock and never a fixed instruction count: the recompiled firmware executes more
@@ -2642,7 +2707,7 @@ static void frn_input_init(void)
     fprintf(stderr, "[input] %d step(s)\n", frn_in_n);
 }
 
-static inline void frn_input_step(CPUFRNState *env, uint32_t pc)
+static void __attribute__((noinline)) frn_input_step_slow(CPUFRNState *env, uint32_t pc)
 {
     if (likely(frn_in_n == 0)) return;
     if (unlikely(frn_in_n < 0)) { frn_input_init(); frn_in_since = frn_in_start = frn_now(); if (!frn_in_n) return; }
@@ -2686,6 +2751,12 @@ static inline void frn_input_step(CPUFRNState *env, uint32_t pc)
         etr_flush(); fflush(NULL); exit(0);
     }
 }
+static inline __attribute__((always_inline)) void frn_input_step(CPUFRNState *env, uint32_t pc)
+{
+    if (likely(frn_in_n == 0)) return;
+    frn_input_step_slow(env, pc);
+}
+
 
 static void frn_exec_insn(CPUFRNState *env);
 /* one tick of device time: image-processor and capture engine countdowns, the timed companion-CPU messages */
@@ -2974,7 +3045,7 @@ static void frn_interp_one(CPUFRNState *env)
     }
     frn_hist_tick(pc);
     /* Full execution + memory trace (windowed). */
-    frn_ft_init();
+    if (unlikely(frn_ft_on < 0)) frn_ft_init();
     if (unlikely(frn_clk_mode < 0)) frn_clk_init();
     frn_ic++;   /* always: also the reload-timer time base (frn_tmr_*) unless FRN_CLOCK=calls */
     if (frn_clk_mode == 1) {                          /* idle runs on instructions; elsewhere 1 per E */
