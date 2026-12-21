@@ -57,6 +57,10 @@
 uint32_t k10d_companion_xrom_base;
 static const uint8_t *sub_xrom_ptr; static uint32_t sub_xrom_size;
 static MemoryRegion sub_ram;
+uint8_t *k10d_comp_ram_host, *k10d_comp_flash_host;
+MemoryRegion *k10d_comp_flash_mr;
+const uint8_t *k10d_comp_xrom_host;
+uint32_t k10d_comp_xrom_size;
 
 /* FRN_COMPANION_RAMCODE=run,size,load: the recompiled companion copies code (its RAM flasher) from its extra
  * ROM at load to RAM at run and executes it there. An instruction fetched in [run, run+size) is ours only if
@@ -1240,6 +1244,9 @@ void k10d_companion_init(const char *cpu_type, const uint8_t *image, size_t imag
                                   SUB_FLASH_SIZE, &error_fatal);
     memory_region_add_subregion(&sub_root, SUB_FLASH_BASE, &sub_flash);
     memcpy(memory_region_get_ram_ptr(&sub_flash), image + SUB_IMG_OFFSET, SUB_FLASH_SIZE);
+    k10d_comp_ram_host = memory_region_get_ram_ptr(&sub_ram);
+    k10d_comp_flash_host = memory_region_get_ram_ptr(&sub_flash);
+    k10d_comp_flash_mr = &sub_flash;
     uint32_t code_end = SUB_FLASH_BASE + SUB_FLASH_SIZE;
     const char *xrom = getenv("FRN_COMPANION_XROM");
     if (xrom && *xrom) {
@@ -1259,6 +1266,7 @@ void k10d_companion_init(const char *cpu_type, const uint8_t *image, size_t imag
         code_end = SUB_XROM_BASE + sz;     /* contiguous with the flash: one handler range */
         k10d_companion_xrom_base = SUB_XROM_BASE;
         sub_xrom_ptr = memory_region_get_ram_ptr(&sub_xrom); sub_xrom_size = sz;
+        k10d_comp_xrom_host = sub_xrom_ptr; k10d_comp_xrom_size = sz;
         fprintf(stderr, "[companion] extra code ROM: %s, %u bytes at 0x%06x\n", xrom, (unsigned)n, SUB_XROM_BASE);
     }
 
