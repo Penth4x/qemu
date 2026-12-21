@@ -2160,7 +2160,9 @@ static inline void go(CPUFRNState *e, uint32_t target, int delayed) {
 static inline void frn_clk_call(CPUFRNState *e, uint32_t target)
 {
     if (frn_clk_mode != 1) return;
-    if (cpu_lduw_be_data(e, frn_clk_taskvar) == 0) return;               /* idle: time runs on instructions */
+    /* frn_ld16 reads the MAIN CPU's memory; the companion CPU also calls through here and must read its own
+     * address space (nothing is mapped there for it), as before */
+    if ((e->board_main ? frn_ld16(e, frn_clk_taskvar) : cpu_lduw_be_data(e, frn_clk_taskvar)) == 0) return;
     if (frn_clk_nskip && bsearch(&target, frn_clk_skip, frn_clk_nskip, sizeof(uint32_t), frn_clk_cmp)) return;
     frn_clk_owed += frn_clk_k;
 }
@@ -2979,7 +2981,7 @@ static void frn_interp_one(CPUFRNState *env)
     if (unlikely(frn_clk_mode < 0)) frn_clk_init();
     frn_ic++;   /* always: also the reload-timer time base (frn_tmr_*) unless FRN_CLOCK=calls */
     if (frn_clk_mode == 1) {                          /* idle runs on instructions; elsewhere 1 per E */
-        if (cpu_lduw_be_data(env, frn_clk_taskvar) == 0) frn_clk_owed++;
+        if (frn_ld16(env, frn_clk_taskvar) == 0) frn_clk_owed++;
         else if (++frn_clk_ecnt >= frn_clk_e) { frn_clk_ecnt = 0; frn_clk_owed++; }
     }
     { /* FRN_FRAMES: screens sampled every 2^20 units of EMULATED time (frn_now: the instruction count by
