@@ -20,6 +20,7 @@
 #include "k10d_capture.h"
 #include "system/runstate.h"
 #include "system/memory.h"
+#include "hw/frn/k10d_companion.h"
 #include "hw/frn/frn_env.h"   /* last: caches every getenv */
 
 /* Direct host access to the board's plain-RAM regions (hw/frn/k10d.c sets these). The
@@ -28,25 +29,9 @@
  * (0x80000000, 256 MiB) and work RAM (0x6a000000, 1 MiB) use this; all device models and
  * debug hooks still run before the load. */
 extern uint8_t *k10d_host_lowram, *k10d_host_rom, *k10d_host_rom_hi, *k10d_host_sdram, *k10d_host_wram;
-extern int k10d_flash_array_mode(void);
 /* 1 while the K10D main CPU executes, 0 for a CPU without the main-board model (the companion):
  * main-board hooks, traces and debug knobs act only for the main CPU. One vCPU thread at a time. */
 static int frn_main_active = 1;
-extern CPUFRNState *k10d_companion_env;   /* hw/frn/k10d_companion.c, NULL unless FRN_COMPANION */
-extern uint32_t k10d_companion_xrom_base; /* hw/frn/k10d_companion.c: nonzero when a recompiled companion is loaded */
-int k10d_companion_ours_in_ram(uint32_t pc);
-void k10d_companion_tick(void);
-/* the main CPU's side of the link to the companion (hw/frn/k10d_companion.c, FRN_COMPANION) */
-uint8_t k10d_companion_link_lines(uint8_t stored);
-void k10d_companion_link_main_write(uint8_t v);
-void k10d_companion_link_txn_start(void);
-void k10d_companion_link_tx(uint8_t byte, uint32_t pc, uint32_t rp, uint64_t ic);
-void k10d_companion_link_clock(void);
-uint8_t k10d_companion_link_rx(void);
-int k10d_companion_link_busy(void);
-int k10d_companion_main_power(void);
-int k10d_companion_link_irq31(void);
-int k10d_companion_link_irq30(void);
 static inline const uint8_t *frn_host(uint32_t a, unsigned n)
 {
     if (a - 0x80000000u <= 0x10000000u - n) return k10d_host_sdram ? k10d_host_sdram + (a - 0x80000000u) : NULL;
@@ -1470,10 +1455,22 @@ static inline void ioc_note(CPUFRNState *e, uint32_t a, int wr, int width, uint3
     }
 }
 
+/* The companion CPU's plain memory (RAM, flash in read-array mode, extra ROM) through host pointers -- the
+ * same bytes cpu_ld*_data would return; everything else (on-chip I/O, the flash in command mode) goes through
+ * the address space as before.  Only for !board_main: frn_host maps the MAIN CPU's memory. */
+static inline const uint8_t *frn_comp_host(uint32_t a, unsigned n)
+{
+    if (a - K10D_COMP_RAM_BASE <= K10D_COMP_RAM_SIZE - n) return k10d_comp_ram_host ? k10d_comp_ram_host + (a - K10D_COMP_RAM_BASE) : NULL;
+    if (a - K10D_COMP_FLASH_BASE <= K10D_COMP_FLASH_SIZE - n)
+        return k10d_comp_flash_host && memory_region_is_romd(k10d_comp_flash_mr) ? k10d_comp_flash_host + (a - K10D_COMP_FLASH_BASE) : NULL;
+    if (k10d_comp_xrom_size && a - K10D_COMP_XROM_BASE <= k10d_comp_xrom_size - n) return k10d_comp_xrom_host + (a - K10D_COMP_XROM_BASE);
+    return NULL;
+}
+
 static inline uint32_t rd8_raw(CPUFRNState *e, uint32_t a)
 {
     ioc_note(e, a, 0, 8, 0);
-    if (!e->board_main) return cpu_ldub_data(e, a);
+    if (!e->board_main) { const uint8_t *h = frn_comp_host(a, 1); return h ? h[0] : cpu_ldub_data(e, a); }
     if (a == 0x5c004023u || a == 0x5c004024u) return 0xffu;      /* serial channel 2 RX (idle bus) */
     if (a == 0x5c004003u || a == 0x5c004004u) return 0xffu;      /* SR actuator SPI RX (idle) */
 
@@ -1758,7 +1755,7 @@ static inline void wr8_raw(CPUFRNState *e, uint32_t a, uint32_t v)
 static inline uint32_t rd16_raw(CPUFRNState *e, uint32_t a)
 {
     ioc_note(e, a, 0, 16, 0);
-    if (!e->board_main) return cpu_lduw_be_data(e, a);
+    if (!e->board_main) { const uint8_t *h = frn_comp_host(a, 2); return h ? (uint32_t)(h[0] << 8 | h[1]) : cpu_lduw_be_data(e, a); }
     /* Serial channel 2 at 0x5c004020 (same layout as the companion link at 0x5c004040:
      * +0 control/status, bit 0x100 start, bit 0x800 transfer done; data +3). The capture
      * task's start-up (0x1041dc02 -> 0x104115ec) talks to a device on it and busy-waits on
@@ -1816,7 +1813,7 @@ static inline uint32_t rd16_raw(CPUFRNState *e, uint32_t a)
 static inline uint32_t rd32_raw(CPUFRNState *e, uint32_t a)
 {
     ioc_note(e, a, 0, 32, 0);
-    if (!e->board_main) return cpu_ldl_be_data(e, a);
+    if (!e->board_main) { const uint8_t *h = frn_comp_host(a, 4); return h ? ((uint32_t)h[0] << 24 | h[1] << 16 | h[2] << 8 | h[3]) : cpu_ldl_be_data(e, a); }
     if (a < 0x50) return (rd8(e, a) << 24) | (rd8(e, a + 1) << 16)
                        | (rd8(e, a + 2) << 8) | rd8(e, a + 3);
     fa_mem(a);

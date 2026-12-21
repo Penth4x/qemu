@@ -23,6 +23,18 @@ typedef struct {
 void k10d_companion_uart_peer(int ch, K10dCompanionUartPeer peer);
 void k10d_companion_uart_rx(int ch, uint8_t byte);
 
+/* Host pointers to the companion's plain memory, for the interpreter's fast-path loads (target/frn/op_helper.c):
+ * internal RAM, internal flash (only valid while the chip is in read-array mode, k10d_comp_flash_mr), and the
+ * optional FRN_COMPANION_XROM.  NULL / 0 when absent.  I/O and the flash control block are never covered. */
+#define K10D_COMP_RAM_BASE   0x0003C000u
+#define K10D_COMP_RAM_SIZE   0x00004000u
+#define K10D_COMP_FLASH_BASE 0x000C0000u
+#define K10D_COMP_FLASH_SIZE 0x00040000u
+#define K10D_COMP_XROM_BASE  0x00100000u
+extern uint8_t *k10d_comp_ram_host, *k10d_comp_flash_host;
+extern MemoryRegion *k10d_comp_flash_mr;
+extern const uint8_t *k10d_comp_xrom_host;
+extern uint32_t k10d_comp_xrom_size;
 int k10d_companion_enabled(void);
 void k10d_companion_init(const char *cpu_type, const uint8_t *image, size_t image_len);
 const uint8_t *k10d_companion_flash(void);   /* its 256 KiB internal flash, or NULL */
