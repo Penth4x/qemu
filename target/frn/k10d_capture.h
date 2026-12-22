@@ -21,6 +21,8 @@ static inline int k10d_cap_enabled(void)
     return k10d_cap_on >= 0 ? k10d_cap_on : k10d_cap_enabled_init();
 }
 void k10d_cap_set_mem(uint8_t (*ld8)(uint32_t), void (*st8)(uint32_t, uint8_t));
+void k10d_cap_tick_lean(void);      /* FRN_JIT lean loop: skips no-op ticks between countdown expiries */
+uint32_t k10d_cap_irq_mask(void);  /* FRN_JIT: k10d_cap_irq34..47 as bits 0..7 */
 
 /* MMIO intercepts for 0x40000000..0x400fffff (outside 0x4002/0x4006/0x400f) */
 int  k10d_cap_read8(uint32_t a, uint32_t *v);

@@ -812,9 +812,29 @@ static void cap_log_wr(uint32_t a, uint32_t v, int sz, uint32_t pc, FILE *log)
     }
 }
 
+/* FRN_JIT lean tick (k10d_cap_tick_lean): between countdown expiries a tick only decrements, so the lean loop
+ * skips those calls and applies the decrements in one step before the call on which the next countdown reaches
+ * zero.  The countdowns are armed only by the write handlers below, which settle first; the banks change only
+ * when a countdown expires (a normal tick), so every reader sees exactly the per-instruction state.  Unused by
+ * the default loop: there cap_lean_skip and cap_lean_owed stay 0 and the settle is a no-op. */
+static long cap_lean_skip, cap_lean_owed;
+static void cap_lean_settle(void)
+{
+    if (!cap_lean_owed) { cap_lean_skip = 0; return; }
+    for (int i = 0; i < 4; i++) if (ccd_cd[i] > 0) ccd_cd[i] -= (int)cap_lean_owed;
+    for (int i = 0; i < 2; i++) if (ob_cd[i] > 0) ob_cd[i] -= (int)cap_lean_owed;
+    if (deint_cd > 0) deint_cd -= (int)cap_lean_owed;
+    if (b2y_cd > 0) b2y_cd -= (int)cap_lean_owed;
+    if (flt_cd > 0) flt_cd -= (int)cap_lean_owed;
+    if (jpg_cd > 0) jpg_cd -= (int)cap_lean_owed;
+    if (raw_cd > 0) raw_cd -= (int)cap_lean_owed;
+    cap_lean_owed = 0; cap_lean_skip = 0;
+}
+
 int k10d_cap_write8(uint32_t a, uint32_t v, uint32_t pc, FILE *log)
 {
     if (!k10d_cap_enabled()) return 0;
+    cap_lean_settle();
     uint32_t off;
     uint8_t *wr = NULL;
     uint8_t *b = cap_bank(a, &off, &wr);
@@ -857,6 +877,7 @@ int k10d_cap_write8(uint32_t a, uint32_t v, uint32_t pc, FILE *log)
 int k10d_cap_write16(uint32_t a, uint32_t v, uint32_t pc, FILE *log)
 {
     if (!k10d_cap_enabled()) return 0;
+    cap_lean_settle();
     uint32_t off;
     uint8_t *wr = NULL;
     uint8_t *b = cap_bank(a, &off, &wr);
@@ -945,6 +966,7 @@ int k10d_cap_write16(uint32_t a, uint32_t v, uint32_t pc, FILE *log)
 int k10d_cap_write32(uint32_t a, uint32_t v, uint32_t pc, FILE *log)
 {
     if (!k10d_cap_enabled()) return 0;
+    cap_lean_settle();
     uint32_t off;
     uint8_t *wr = NULL;
     uint8_t *b = cap_bank(a, &off, &wr);
@@ -1091,4 +1113,30 @@ int k10d_cap_irq44(void)
 int k10d_cap_irq47(void)
 {
     return 0;
+}
+
+/* FRN_JIT: k10d_cap_tick with the no-op calls between countdown expiries skipped (see cap_lean_settle). */
+void k10d_cap_tick_lean(void)
+{
+    if (cap_lean_skip > 0) { cap_lean_skip--; cap_lean_owed++; return; }
+    cap_lean_settle();
+    k10d_cap_tick();
+    int m = 0;
+#define CAP_MIN(x) do { if ((x) > 0 && (m == 0 || (x) < m)) m = (x); } while (0)
+    for (int i = 0; i < 4; i++) CAP_MIN(ccd_cd[i]);
+    for (int i = 0; i < 2; i++) CAP_MIN(ob_cd[i]);
+    CAP_MIN(deint_cd); CAP_MIN(b2y_cd); CAP_MIN(flt_cd); CAP_MIN(jpg_cd); CAP_MIN(raw_cd);
+#undef CAP_MIN
+    /* the m-th call from now is the one where the smallest countdown reaches zero; the m-1 before it only
+     * decrement.  No countdown armed: every call is a no-op until a write handler arms one (and settles). */
+    cap_lean_skip = m ? m - 1 : (1L << 62);
+}
+
+/* FRN_JIT: k10d_cap_irq34..47 in one call -- the same pure bank reads, bit i = 34,36,37,38,41,42,44,47. */
+uint32_t k10d_cap_irq_mask(void)
+{
+    if (!k10d_cap_enabled()) return 0;
+    return (uint32_t)k10d_cap_irq34() | (uint32_t)k10d_cap_irq36() << 1 | (uint32_t)k10d_cap_irq37() << 2 |
+           (uint32_t)k10d_cap_irq38() << 3 | (uint32_t)k10d_cap_irq41() << 4 | (uint32_t)k10d_cap_irq42() << 5 |
+           (uint32_t)k10d_cap_irq44() << 6;
 }

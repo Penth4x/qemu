@@ -2483,7 +2483,7 @@ static void __attribute__((noinline)) frn_deliver_slow(CPUFRNState *e, uint32_t 
     }
 }
 
-static inline __attribute__((always_inline)) void frn_deliver(CPUFRNState *e)
+static inline __attribute__((always_inline)) void frn_deliver_impl(CPUFRNState *e, const int lean)
 {
     if (!e->i_flag) return;
     uint32_t m = 0;
@@ -2506,23 +2506,36 @@ static inline __attribute__((always_inline)) void frn_deliver(CPUFRNState *e)
         if (subcpu_rel_irq) m |= DS_SUBCPU;
     }
     /* Image-processor operation engine (k10d_imgproc.c): vector 35, level-triggered. */
-    if (k10d_img_irq()) m |= DS_IMG;
+    if (lean ? k10d_img_irq_fast() : k10d_img_irq()) m |= DS_IMG;
     /* Resolution converters (k10d_imgproc.c): vectors 39 / 40. */
     if (k10d_rc_irq_fast(0)) m |= DS_RC0;
     if (k10d_rc_irq_fast(1)) m |= DS_RC1;
     /* Milbeaut M-4 capture/develop/codec blocks (k10d_capture.c): opt-in (FRN_CAP_MODEL=1). */
     if (k10d_cap_enabled()) {
-        if (k10d_cap_irq34()) m |= DS_C34;
-        if (k10d_cap_irq36()) m |= DS_C36;
-        if (k10d_cap_irq37()) m |= DS_C37;
-        if (k10d_cap_irq38()) m |= DS_C38;
-        if (k10d_cap_irq41()) m |= DS_C41;
-        if (k10d_cap_irq42()) m |= DS_C42;
-        if (k10d_cap_irq44()) m |= DS_C44;
-        if (k10d_cap_irq47()) m |= DS_C47;
+        if (lean) {
+            /* FRN_JIT: the same eight pure bank reads in one call (k10d_cap_irq_mask bit order) */
+            uint32_t c = k10d_cap_irq_mask();
+            if (c & 0x01) m |= DS_C34;
+            if (c & 0x02) m |= DS_C36;
+            if (c & 0x04) m |= DS_C37;
+            if (c & 0x08) m |= DS_C38;
+            if (c & 0x10) m |= DS_C41;
+            if (c & 0x20) m |= DS_C42;
+            if (c & 0x40) m |= DS_C44;
+        } else {
+            if (k10d_cap_irq34()) m |= DS_C34;
+            if (k10d_cap_irq36()) m |= DS_C36;
+            if (k10d_cap_irq37()) m |= DS_C37;
+            if (k10d_cap_irq38()) m |= DS_C38;
+            if (k10d_cap_irq41()) m |= DS_C41;
+            if (k10d_cap_irq42()) m |= DS_C42;
+            if (k10d_cap_irq44()) m |= DS_C44;
+            if (k10d_cap_irq47()) m |= DS_C47;
+        }
     }
     if (unlikely(m)) frn_deliver_slow(e, m);
 }
+static inline __attribute__((always_inline)) void frn_deliver(CPUFRNState *e) { frn_deliver_impl(e, 0); }
 
 /* UI-wake diagnostic (FRN_WAKE=flagobj_hex[,FRN_WAKE_PAT=pattern][,FRN_WAKE_AT=idle-hits]):
  * once the firmware has settled into the idle task (pc=0x10491512), inject a call to
@@ -2800,6 +2813,16 @@ static void frn_dev_tick(CPUFRNState *env)
         k10d_cap_tick();
     }
     k10d_cpucom_tick();                               /* timed companion-CPU messages */
+}
+/* FRN_JIT: frn_dev_tick with the capture model's no-op ticks skipped (k10d_cap_tick_lean) */
+static void frn_dev_tick_lean(CPUFRNState *env)
+{
+    k10d_img_tick_fast();
+    if (k10d_cap_enabled()) {
+        k10d_img_env = env; k10d_cap_set_mem(k10d_img_ld8, k10d_img_st8);
+        k10d_cap_tick_lean();
+    }
+    k10d_cpucom_tick();
 }
 
 /* FRN_FRAMES sampling + FRN_MAXINSN stop, shared by frn_interp_one and the FRN_JIT lean loop. */
@@ -3447,6 +3470,51 @@ static int frn_lean_ok(void)
     return ok = 1;
 }
 
+/* FRN_JIT: frn_watch_tick + frn_autotimer_tick on a deadline.  Per call each unmasked counter (ICR level != 0x1f)
+ * increments and sets its pending flag on the call where it reaches its period; masked ones do nothing.  The
+ * counters are read nowhere else.  So while the ICR bytes they read (0x459 watch, 0x45b/0x460-0x462/0x465
+ * autotimers, inside the 16 bytes compared here) are unchanged, the calls before the next expiry only
+ * increment: those are skipped and applied in one step on the call where the ICR bytes changed (the skipped
+ * calls all saw the old bytes) or where the first counter expires, and that call then runs the original
+ * ticks.  Exact per call, so also under FRN_CLOCK=calls where the ticks run per owed clock tick. */
+static long frn_wa_calls, frn_wa_base, frn_wa_due = -1;
+static uint8_t frn_wa_icr[16];
+static inline __attribute__((always_inline)) void frn_wa_tick_lean(CPUFRNState *e)
+{
+    long c = ++frn_wa_calls;
+    if (frn_wa_due >= 0 && c < frn_wa_due && !memcmp(frn_wa_icr, k10d_host_lowram + 0x458, 16)) return;
+    if (frn_wa_due >= 0) {                     /* settle the skipped calls under the bytes they saw */
+        long k = c - 1 - frn_wa_base;
+        if (k > 0) {
+            if ((frn_wa_icr[WC_ICR - 0x458] & 0x1F) != 0x1F) e->wc_div += (uint32_t)k;
+            if (frn_autotimer_period > 0)
+                for (int i = 0; i < FRN_AUTOTIMER_N; i++)
+                    if ((frn_wa_icr[0x440 + (frn_autotimer_vec[i] - 16) - 0x458] & 0x1F) != 0x1F)
+                        frn_autotimer_div[i] += (uint32_t)k;
+        }
+    }
+    frn_watch_tick(e);
+    frn_autotimer_tick(e);
+    frn_wa_base = c;
+    memcpy(frn_wa_icr, k10d_host_lowram + 0x458, 16);
+    long due = -1;
+    if ((frn_wa_icr[WC_ICR - 0x458] & 0x1F) != 0x1F) due = c + (long)(WC_PERIOD - e->wc_div);
+    if (frn_autotimer_period > 0)
+        for (int i = 0; i < FRN_AUTOTIMER_N; i++)
+            if ((frn_wa_icr[0x440 + (frn_autotimer_vec[i] - 16) - 0x458] & 0x1F) != 0x1F) {
+                long d = c + (long)((uint32_t)frn_autotimer_period - frn_autotimer_div[i]);
+                if (due < 0 || d < due) due = d;
+            }
+    frn_wa_due = due < 0 ? (1L << 62) : due;   /* all masked: nothing until an ICR byte changes */
+}
+static int frn_wa_ok = -1;                     /* lazy ticks need host low RAM and no IRQ trace / fire knob */
+static inline __attribute__((always_inline)) void frn_wa_ticks(CPUFRNState *e)
+{
+    if (unlikely(frn_wa_ok < 0)) frn_wa_ok = k10d_host_lowram && !frn_tr_irq;
+    if (likely(frn_wa_ok)) frn_wa_tick_lean(e);
+    else { frn_watch_tick(e); frn_autotimer_tick(e); }
+}
+
 static void frn_interp_lean(CPUFRNState *env)
 {
     if (unlikely(!env->board_main && k10d_companion_xrom_base && env->pc < k10d_companion_xrom_base
@@ -3467,16 +3535,15 @@ static void frn_interp_lean(CPUFRNState *env)
             long n_ = frn_clk_owed; frn_clk_owed = 0;
             for (long t_ = 0; t_ < n_; t_++) {
                 frn_clk++;
-                frn_timer_tick(env); frn_watch_tick(env); frn_fire_tick(env); frn_autotimer_tick(env);
-                frn_dev_tick(env);
+                frn_timer_tick(env); frn_fire_tick(env); frn_wa_ticks(env);
+                frn_dev_tick_lean(env);
             }
         } else {
             frn_timer_tick(env);
-            frn_watch_tick(env);
             frn_fire_tick(env);
-            frn_autotimer_tick(env);
+            frn_wa_ticks(env);
         }
-        frn_deliver(env);
+        frn_deliver_impl(env, 1);
         frn_wake_inject(env);
         frn_poke_tick(env);
     }
@@ -3484,7 +3551,7 @@ static void frn_interp_lean(CPUFRNState *env)
     uint32_t pc = env->pc;
     fa_step(pc, env->regs);
     ft_step(env, pc);
-    if (frn_clk_mode != 1) frn_dev_tick(env);
+    if (frn_clk_mode != 1) frn_dev_tick_lean(env);
     frn_input_step(env, pc);
     frn_hist_tick(pc);
     if (unlikely(frn_clk_mode < 0)) frn_clk_init();

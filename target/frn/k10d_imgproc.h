@@ -27,6 +27,12 @@ static inline void k10d_img_tick_fast(void)
     k10d_img_tick();
 }
 int k10d_img_irq(void);                           /* 1 = request vector 35 */
+/* k10d_img_irq needs a status bit in 0x2c: the FRN_JIT lean loop checks that inline before calling it. */
+extern uint16_t k10d_img_stat;
+static inline int k10d_img_irq_fast(void)
+{
+    return (k10d_img_stat & 0x2c) ? k10d_img_irq() : 0;
+}
 int k10d_rc_irq(int unit);
 /* k10d_rc_irq is checked at every instruction boundary; it can only be true while a status bit is set. */
 #define K10D_RC_N 2

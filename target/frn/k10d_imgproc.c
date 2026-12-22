@@ -37,7 +37,8 @@
 
 int k10d_img_on = -1;       /* -1 = not yet read from FRN_IMG_MODEL (k10d_img_enabled) */
 static int log_on;
-static uint16_t img_stat;
+uint16_t k10d_img_stat;    /* exported for k10d_img_irq_fast (k10d_imgproc.h) */
+#define img_stat k10d_img_stat
 static long latency = 20000;
 /* Three operation engines: start = bit 14 of their control register; completion bit in
  * the shared status register (0x104fe398 / 0x104fe72c / 0x104fe976 enable these bits for
