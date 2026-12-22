@@ -18,6 +18,13 @@ int k10d_img_write16(uint32_t a, uint32_t v, FILE *log,
 int k10d_img_tick(void);                          /* per instruction; 1 = op completed now */
 int k10d_img_irq(void);                           /* 1 = request vector 35 */
 int k10d_rc_irq(int unit);
+/* k10d_rc_irq is checked at every instruction boundary; it can only be true while a status bit is set. */
+#define K10D_RC_N 2
+extern uint16_t k10d_rc_st_hi[K10D_RC_N], k10d_rc_st_lo[K10D_RC_N];
+static inline int k10d_rc_irq_fast(int unit)
+{
+    return (k10d_rc_st_hi[unit] | k10d_rc_st_lo[unit]) ? k10d_rc_irq(unit) : 0;
+}
 int k10d_img_write8(uint32_t a, uint32_t v);                       /* byte store hook (converter LUTs) */
 void k10d_img_set_load(uint8_t (*ld8)(uint32_t a));
 void k10d_img_set_store(void (*st8)(uint32_t a, uint8_t v));   /* memory store used by engine fills */                        /* 1 = request vector 39 (unit 0) / 40 (unit 1) */

@@ -72,7 +72,9 @@ static uint32_t r32(uint32_t a) { return (r16(a) << 16) | r16(a + 2); }
 #define RC_N 2
 static const uint32_t rc_base[RC_N] = { 0x40020000u, 0x400f0000u };
 static uint16_t rc_regs[RC_N][0x1000]; static uint8_t rc_written[RC_N][0x1000];
-static uint16_t rc_st_hi[RC_N], rc_st_lo[RC_N]; static long rc_countdown[RC_N] = { -1, -1 };
+uint16_t k10d_rc_st_hi[RC_N], k10d_rc_st_lo[RC_N];   /* exported: k10d_rc_irq_fast (k10d_imgproc.h) */
+_Static_assert(RC_N == K10D_RC_N, "k10d_imgproc.h K10D_RC_N must match RC_N");
+static long rc_countdown[RC_N] = { -1, -1 };
 static uint16_t rc_get(int u, unsigned off) { unsigned i = off >> 1; return rc_written[u][i] ? rc_regs[u][i] : 0; }
 static int rc_unit(uint32_t a);
 static uint8_t rc_lut[RC_N][0x400];   /* lookup tables: table j at +0x400 + j*0x100 */
@@ -238,8 +240,8 @@ int k10d_img_read16(uint32_t a, uint32_t *v)
     int u = rc_unit(a);
     if (u >= 0) {
         unsigned off = a - rc_base[u], i = off >> 1;
-        if (off == 0x1ffe) { *v = rc_st_hi[u]; return 1; }
-        if (off == 0x000e) { *v = rc_st_lo[u]; return 1; }
+        if (off == 0x1ffe) { *v = k10d_rc_st_hi[u]; return 1; }
+        if (off == 0x000e) { *v = k10d_rc_st_lo[u]; return 1; }
         if (!rc_written[u][i]) return 0;
         *v = rc_regs[u][i]; return 1; }
     if (a < IMG_BASE || a >= IMG_BASE + 0x200) return 0;
@@ -272,8 +274,8 @@ int k10d_img_write16(uint32_t a, uint32_t v, FILE *log, uint32_t (*ram16)(uint32
     int u = rc_unit(a);
     if (u >= 0) {
         unsigned off = a - rc_base[u], i = off >> 1;
-        if (off == 0x1ffe) { rc_st_hi[u] &= ~(uint16_t)v; return 1; }
-        if (off == 0x000e) { rc_st_lo[u] &= ~(uint16_t)v; return 1; }
+        if (off == 0x1ffe) { k10d_rc_st_hi[u] &= ~(uint16_t)v; return 1; }
+        if (off == 0x000e) { k10d_rc_st_lo[u] &= ~(uint16_t)v; return 1; }
         rc_regs[u][i] = (uint16_t)v; rc_written[u][i] = 1;
         if (off == 0x1000 && (v & 0x4000)) rc_countdown[u] = latency;
         if (log_on) fprintf(out, "[rc%d] +%04x <- %04x\n", u, off, v & 0xffff);
@@ -371,7 +373,7 @@ int k10d_img_tick(void)
     for (int u = 0; u < RC_N; u++) {
         if (rc_countdown[u] < 0 || --rc_countdown[u] > 0) continue;
         rc_countdown[u] = -1;
-        rc_st_hi[u] |= 0x8000;
+        k10d_rc_st_hi[u] |= 0x8000;
         rc_regs[u][0x1000 >> 1] &= ~0x4000;            /* start bit self-clears */
         rc_perform(u);
         if (log_on && out) fprintf(out, "[rc%d] operation complete\n", u);
@@ -384,7 +386,7 @@ int k10d_img_tick(void)
 int k10d_rc_irq(int u)
 {
     if (!k10d_img_enabled() || u < 0 || u >= RC_N) return 0;
-    return ((rc_st_hi[u] & rc_get(u, 0x1ffc) & 0x8000) | (rc_st_lo[u] & rc_get(u, 0x0010) & 8)) != 0;
+    return ((k10d_rc_st_hi[u] & rc_get(u, 0x1ffc) & 0x8000) | (k10d_rc_st_lo[u] & rc_get(u, 0x0010) & 8)) != 0;
 }
 
 /* Level: vector 35 while an enabled status bit is pending. */
