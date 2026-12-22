@@ -12,7 +12,14 @@
 #include <stdint.h>
 #include <stdio.h>
 
-int  k10d_cap_enabled(void);
+extern int k10d_cap_on;
+int  k10d_cap_enabled_init(void);
+/* Called on every guest instruction: the answer is fixed after the first call, so the common
+ * path is an inline load. */
+static inline int k10d_cap_enabled(void)
+{
+    return k10d_cap_on >= 0 ? k10d_cap_on : k10d_cap_enabled_init();
+}
 void k10d_cap_set_mem(uint8_t (*ld8)(uint32_t), void (*st8)(uint32_t, uint8_t));
 
 /* MMIO intercepts for 0x40000000..0x400fffff (outside 0x4002/0x4006/0x400f) */

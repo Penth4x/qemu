@@ -29,7 +29,7 @@
 extern uint8_t *k10d_host_sdram;
 #define CAP_SDRAM_SIZE 0x10000000u
 
-static int cap_on = -1;
+int k10d_cap_on = -1;      /* -1 = not yet read from FRN_CAP_MODEL (k10d_cap_enabled) */
 static int cap_log = 0;
 static uint8_t (*cap_ld8)(uint32_t);
 static void (*cap_st8)(uint32_t, uint8_t);
@@ -744,18 +744,18 @@ static void cap_jpg_decode(void)
 }
 #endif /* CONFIG_VNC_JPEG */
 
-int k10d_cap_enabled(void)
+int k10d_cap_enabled_init(void)
 {
-    if (cap_on < 0) {
+    if (k10d_cap_on < 0) {
         const char *e = getenv("FRN_CAP_MODEL");
         if (e && atoi(e) == 0) {
-            cap_on = 0;
+            k10d_cap_on = 0;
         } else {
-            cap_on = (e && atoi(e) != 0) ? 1 : 0;
+            k10d_cap_on = (e && atoi(e) != 0) ? 1 : 0;
         }
         cap_log = getenv("FRN_CAP_LOG") ? 1 : 0;
     }
-    return cap_on;
+    return k10d_cap_on;
 }
 
 void k10d_cap_set_mem(uint8_t (*ld8)(uint32_t), void (*st8)(uint32_t, uint8_t))
