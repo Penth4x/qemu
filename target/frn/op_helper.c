@@ -1436,7 +1436,9 @@ static uint32_t frn_tmr_ctrl_read(CPUFRNState *e, int ch, uint32_t stored)
     return (stored & ~0x4u) | (frn_tmr_uf[ch] ? 0x4u : 0);
 }
 /* vec56 level: any channel with INTE and UF. */
-static int frn_tmr_irq(CPUFRNState *e)
+/* always_inline: frn_deliver is inlined into both interpreter loops; left to itself GCC outlines this
+ * per-instruction poll once it has two callers. */
+static inline __attribute__((always_inline)) int frn_tmr_irq(CPUFRNState *e)
 {
     int any = 0;
     for (int ch = 0; ch < 4; ch++) {
@@ -2800,6 +2802,26 @@ static void frn_dev_tick(CPUFRNState *env)
     k10d_cpucom_tick();                               /* timed companion-CPU messages */
 }
 
+/* FRN_FRAMES sampling + FRN_MAXINSN stop, shared by frn_interp_one and the FRN_JIT lean loop. */
+static inline __attribute__((always_inline)) void frn_frames_step(void)
+{
+    /* FRN_FRAMES: screens sampled every 2^20 units of EMULATED time (frn_now: the instruction count by
+     * default -- every 2^20th instruction exactly as before -- or the call clock under FRN_CLOCK=calls), so
+     * a build that runs more instructions for the same work is not sampled more often mid-draw */
+    static long frn_frames_next = 1L << 20;
+    if (unlikely(frn_now() >= frn_frames_next)) {
+        frn_frames_next += 1L << 20;
+        /* FRN_MAXINSN=n: exit after n instructions (checked here, every 2^20, so it costs nothing per
+         * instruction; the stop point is the first 2^20 boundary at or after n).  For benchmarks: a
+         * fixed amount of guest work without the tracing that FRN_ETRACE_MAXINSN needs. */
+        static long frn_maxinsn = -1;
+        if (unlikely(frn_maxinsn < 0)) { const char *m = getenv("FRN_MAXINSN"); frn_maxinsn = m ? strtol(m, NULL, 0) : 0; }
+        if (frn_maxinsn && frn_ic >= frn_maxinsn) { fprintf(stderr, "[frn] FRN_MAXINSN reached at %ld\n", frn_ic); exit(0); }
+        uint64_t fh; int fn = k10d_frames_tick(frn_now(), &fh);
+        if (fn >= 0) frn_etr_frame(fn, (uint32_t)fh);
+    }
+}
+
 static void frn_interp_one(CPUFRNState *env)
 {
     uint32_t *r = env->regs;
@@ -3082,22 +3104,7 @@ static void frn_interp_one(CPUFRNState *env)
         if (frn_ld16(env, frn_clk_taskvar) == 0) frn_clk_owed++;
         else if (++frn_clk_ecnt >= frn_clk_e) { frn_clk_ecnt = 0; frn_clk_owed++; }
     }
-    { /* FRN_FRAMES: screens sampled every 2^20 units of EMULATED time (frn_now: the instruction count by
-       * default -- every 2^20th instruction exactly as before -- or the call clock under FRN_CLOCK=calls), so
-       * a build that runs more instructions for the same work is not sampled more often mid-draw */
-        static long frn_frames_next = 1L << 20;
-        if (unlikely(frn_now() >= frn_frames_next)) {
-            frn_frames_next += 1L << 20;
-            /* FRN_MAXINSN=n: exit after n instructions (checked here, every 2^20, so it costs nothing per
-             * instruction; the stop point is the first 2^20 boundary at or after n).  For benchmarks: a
-             * fixed amount of guest work without the tracing that FRN_ETRACE_MAXINSN needs. */
-            static long frn_maxinsn = -1;
-            if (unlikely(frn_maxinsn < 0)) { const char *m = getenv("FRN_MAXINSN"); frn_maxinsn = m ? strtol(m, NULL, 0) : 0; }
-            if (frn_maxinsn && frn_ic >= frn_maxinsn) { fprintf(stderr, "[frn] FRN_MAXINSN reached at %ld\n", frn_ic); exit(0); }
-            uint64_t fh; int fn = k10d_frames_tick(frn_now(), &fh);
-            if (fn >= 0) frn_etr_frame(fn, (uint32_t)fh);
-        }
-    }
+    frn_frames_step();
     if (frn_ft_on) {
         if (frn_ft_pcstart && !frn_ft_started && pc == frn_ft_pcstart) {
             frn_ft_started = 1; frn_ft_from = frn_ic; frn_ft_to = frn_ic + frn_ft_win;
@@ -3397,6 +3404,96 @@ static void frn_interp_one(CPUFRNState *env)
             fprintf(frn_tr_out, "\n");
         }
     }
+    frn_exec_insn(env);
+}
+
+/* FRN_JIT=1, first step: a lean per-instruction loop.  frn_interp_one evaluates dozens of forensic
+ * blocks on every instruction -- each guarded by its own static or by a getenv() call (FRN_TCB_DUMP at every
+ * instruction boundary, FRN_DUMP_MSG on every instruction).  With none of their knobs set they change no
+ * state, so this loop runs only what has effect: the companion stock-code halt, the timer/watch/fire/autotimer
+ * ticks, interrupt delivery, wake/poke injection, snapshot, fa/ft/hist (self-guarded), device ticks, input,
+ * the instruction count and clock, the frame/FRN_MAXINSN block, and the instruction itself, in the same order.
+ * The FRN_ETRACE/FRN_ARITY block is kept as in frn_interp_one: the execution trace is what proves this loop
+ * runs the same instructions with the same effects as the default one (frn-perf/validate.sh).
+ * frn_lean_ok() selects it only when FRN_JIT is set and none of the skipped blocks' knobs is; otherwise
+ * FRN_JIT=1 runs frn_interp_one exactly as the default does, so every diagnostic keeps working. */
+static const char *const frn_lean_knobs[] = {
+    "FRN_DERAIL", "FRN_NO_REBOOT", "FRN_EXIT_PC", "FRN_CODE_RANGES",
+    "FRN_STOCK_EXEC", "FRN_PCLOG", "FRN_TCB_DUMP", "FRN_POKE", "FRN_SPWATCH", "FRN_JMPIN", "FRN_IVAR3PC",
+    "FRN_DUMP_REG", "FRN_DUMP_NOTIFY", "FRN_FT", "FRN_LOG_USER", "FRN_LOG_FLG", "FRN_LOG_GATE", "FRN_SET38",
+    "FRN_LOG_TEXT", "FRN_LOG_DRAW", "FRN_DUMP_CMDH", "FRN_DUMP_POLL", "FRN_WATCHCALL", "FRN_DUMP_MSG",
+    "FRN_DUMP_SPI", "FRN_DUMP_FLAG", "FRN_DUMP_DEV2", "FRN_DUMP_FLG", "FRN_DUMP_TF", NULL };
+
+static int frn_lean_ok(void)
+{
+    static int ok = -1;
+    if (ok >= 0) return ok;
+    const char *j = getenv("FRN_JIT");
+    ok = 0;
+    if (!j || !*j || !strcmp(j, "0")) return ok;
+    frn_trace_setup();                          /* same lazy initialisations the default path performs */
+    if (etr_on < 0) etr_init();
+    if (frn_ft_on < 0) frn_ft_init();
+    for (int i = 0; frn_lean_knobs[i]; i++)        /* (getenv): the getenv macro caches per call site */
+        if ((getenv)(frn_lean_knobs[i])) {
+            fprintf(stderr, "[frn] FRN_JIT: %s is set, using the full interpreter loop\n", frn_lean_knobs[i]);
+            return ok;
+        }
+    if (frn_tr_watch_n || frn_ft_on) {
+        fprintf(stderr, "[frn] FRN_JIT: a trace is active, using the full interpreter loop\n");
+        return ok;
+    }
+    fprintf(stderr, "[frn] FRN_JIT: lean interpreter loop\n");
+    return ok = 1;
+}
+
+static void frn_interp_lean(CPUFRNState *env)
+{
+    if (unlikely(!env->board_main && k10d_companion_xrom_base && env->pc < k10d_companion_xrom_base
+                 && !k10d_companion_ours_in_ram(env->pc))) {
+        fprintf(stderr, "\n[companion] *** STOCK CODE EXECUTED at 0x%05x (rp 0x%05x, ic %llu): the recompiled "
+                "companion must not run stock code ***\n", env->pc, env->rp, (unsigned long long)env->icount);
+        exit(3);
+    }
+    if (unlikely(etr_on != 0)) {
+        if (etr_on == -2) { if (frn_ic >= etr_from) etr_on = 1; }
+        else if (etr_on < 0) etr_init();
+        if (etr_on > 0) {
+            if (unlikely(ar_on < 0)) ar_init();
+            if (ar_on > 0 && etr_pkind && env->pc == etr_ptgt) { if (etr_pkind == 1) ar_push(env, etr_ptgt); else ar_pop(env, 0); }
+            etr_step(env); } }
+    if (!env->delay_armed) {
+        if (frn_clk_mode == 1) {
+            long n_ = frn_clk_owed; frn_clk_owed = 0;
+            for (long t_ = 0; t_ < n_; t_++) {
+                frn_clk++;
+                frn_timer_tick(env); frn_watch_tick(env); frn_fire_tick(env); frn_autotimer_tick(env);
+                frn_dev_tick(env);
+            }
+        } else {
+            frn_timer_tick(env);
+            frn_watch_tick(env);
+            frn_fire_tick(env);
+            frn_autotimer_tick(env);
+        }
+        frn_deliver(env);
+        frn_wake_inject(env);
+        frn_poke_tick(env);
+    }
+    frn_snapshot(env);
+    uint32_t pc = env->pc;
+    fa_step(pc, env->regs);
+    ft_step(env, pc);
+    if (frn_clk_mode != 1) frn_dev_tick(env);
+    frn_input_step(env, pc);
+    frn_hist_tick(pc);
+    if (unlikely(frn_clk_mode < 0)) frn_clk_init();
+    frn_ic++;
+    if (frn_clk_mode == 1) {
+        if (frn_ld16(env, frn_clk_taskvar) == 0) frn_clk_owed++;
+        else if (++frn_clk_ecnt >= frn_clk_e) { frn_clk_ecnt = 0; frn_clk_owed++; }
+    }
+    frn_frames_step();
     frn_exec_insn(env);
 }
 
@@ -3887,7 +3984,12 @@ void HELPER(frn_interp)(CPUFRNState *env)
         /* with the companion MCU modelled, the main CPU only runs once the companion has powered it
          * (port D bit 0); until then only the companion's time passes */
         if (!k10d_companion_env || k10d_companion_main_power())
-            for (int i = 0; i < batch; i++) { env->icount++; frn_interp_one(env); }
+        {
+            if (frn_lean_ok())
+                for (int i = 0; i < batch; i++) { env->icount++; frn_interp_lean(env); }
+            else
+                for (int i = 0; i < batch; i++) { env->icount++; frn_interp_one(env); }
+        }
         if (k10d_companion_env) {
             /* the companion MCU (hw/frn/k10d_companion.c): one instruction per four main ones,
              * stepped here so both stay on the instruction time base (deterministic) */
