@@ -2506,8 +2506,8 @@ static inline __attribute__((always_inline)) void frn_deliver(CPUFRNState *e)
     /* Image-processor operation engine (k10d_imgproc.c): vector 35, level-triggered. */
     if (k10d_img_irq()) m |= DS_IMG;
     /* Resolution converters (k10d_imgproc.c): vectors 39 / 40. */
-    if (k10d_rc_irq(0)) m |= DS_RC0;
-    if (k10d_rc_irq(1)) m |= DS_RC1;
+    if (k10d_rc_irq_fast(0)) m |= DS_RC0;
+    if (k10d_rc_irq_fast(1)) m |= DS_RC1;
     /* Milbeaut M-4 capture/develop/codec blocks (k10d_capture.c): opt-in (FRN_CAP_MODEL=1). */
     if (k10d_cap_enabled()) {
         if (k10d_cap_irq34()) m |= DS_C34;
