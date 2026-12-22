@@ -35,7 +35,8 @@
 #define IMG_IEN    0x40060030u
 #define IMG_STAT   0x40060032u
 
-static int on = -1, log_on;
+int k10d_img_on = -1;       /* -1 = not yet read from FRN_IMG_MODEL (k10d_img_enabled) */
+static int log_on;
 static uint16_t img_stat;
 static long latency = 20000;
 /* Three operation engines: start = bit 14 of their control register; completion bit in
@@ -221,14 +222,14 @@ static void rc_perform(int u)
 }
 static int rc_unit(uint32_t a) { for (int u = 0; u < RC_N; u++) if (a - rc_base[u] < 0x2000) return u; return -1; }
 
-int k10d_img_enabled(void)
+int k10d_img_enabled_init(void)
 {
-    if (on < 0) {
-        const char *s = getenv("FRN_IMG_MODEL"); on = !(s && s[0] == '0');
+    if (k10d_img_on < 0) {
+        const char *s = getenv("FRN_IMG_MODEL"); k10d_img_on = !(s && s[0] == '0');
         log_on = getenv("FRN_IMG_LOG") != NULL;
         const char *l = getenv("FRN_IMG_LATENCY"); if (l) latency = strtol(l, NULL, 0);
     }
-    return on;
+    return k10d_img_on;
 }
 
 int k10d_img_read16(uint32_t a, uint32_t *v)

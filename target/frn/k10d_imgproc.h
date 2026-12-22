@@ -4,7 +4,13 @@
 #include <stdio.h>
 #include <stdint.h>
 
-int k10d_img_enabled(void);                       /* FRN_IMG_MODEL=0 disables */
+extern int k10d_img_on;
+int k10d_img_enabled_init(void);
+/* FRN_IMG_MODEL=0 disables. Called on every guest instruction: inline after the first call. */
+static inline int k10d_img_enabled(void)
+{
+    return k10d_img_on >= 0 ? k10d_img_on : k10d_img_enabled_init();
+}
 int k10d_img_read16(uint32_t a, uint32_t *v);     /* 1 = handled */
 int k10d_img_read32(uint32_t a, uint32_t *v);
 int k10d_img_write16(uint32_t a, uint32_t v, FILE *log,
