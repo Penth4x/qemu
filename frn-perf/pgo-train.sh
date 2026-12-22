@@ -28,7 +28,7 @@ run() {  # name bin trace(0/1) insns-or-seconds [extra env...]
 
 run gate_stock  "$IN/stock.BIN"  1 300000000
 run gate_cand   "$IN/cand.BIN"   1 100000000
-run interactive "$IN/custom.BIN" 0 90 FRN_COMPANION=1 FRN_CAP_MODEL=1 FRN_SD="$O/interactive/card.img" FRN_CARD_SLOT=1 \
+run interactive "$IN/custom.BIN" 0 300 FRN_COMPANION=1 FRN_CAP_MODEL=1 FRN_SD="$O/interactive/card.img" FRN_CARD_SLOT=1 \
                                       FRN_FLASH_SAVE="$O/interactive/state.BIN"
-run plain_stock "$IN/stock.BIN"  0 45
+run plain_stock "$IN/stock.BIN"  0 120
 echo "TRAINDONE"
