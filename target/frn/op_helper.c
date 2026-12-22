@@ -2354,7 +2354,7 @@ static uint32_t frn_autotimer_div[FRN_AUTOTIMER_N];
 static uint8_t  frn_autotimer_pending[FRN_AUTOTIMER_N];
 static long frn_autotimer_period = 200000;
 static int  frn_autotimer_init = 0;
-static void frn_autotimer_tick(CPUFRNState *e)
+static inline __attribute__((always_inline)) void frn_autotimer_tick(CPUFRNState *e)
 {
     if (!frn_autotimer_init) {
         frn_autotimer_init = 1;
