@@ -6,7 +6,7 @@
 set -u
 Q="$1"; O="$2"; N="${3:-40000000}"
 rm -rf "$O"; mkdir -p "$O"
-cp /tmp/k10d-run/stock_1.31.BIN "$O/state.BIN"
+cp "${FRN_PERF_INPUTS:-$(dirname "$0")/inputs}/stock.BIN" "$O/state.BIN"
 ( cd "$O" && env -i PATH="$PATH" HOME="$HOME" FRN_INPUT_IDLE_IGNORE=2,5,6,23 \
     FRN_ETRACE="$O/trace.etr" FRN_ETRACE_MAXINSN="$N" FRN_ETRACE_REGS=1 FRN_ETRACE_STKARGS=1 \
     FRN_ARITY="$O/arity.txt" FRN_ARGS="$O/args.txt" \

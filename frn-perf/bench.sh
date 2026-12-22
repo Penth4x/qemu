@@ -6,9 +6,8 @@
 set -u
 Q="$1"; O="$2"; S="${3:-20}"
 mkdir -p "$O"
-STOCK=/tmp/k10d-run/stock_1.31.BIN
-CUST=/tmp/k10d-run/k10d_custom_lvgl_lua.BIN
-CARD=/tmp/k10d-run/custom_card.pristine.img
+IN="${FRN_PERF_INPUTS:-$(dirname "$0")/inputs}"
+STOCK="$IN/stock.BIN"; CUST="$IN/custom.BIN"; CARD="$IN/card.img"
 
 bench() {  # name bin [extra env...]
     local name="$1" bin="$2"; shift 2

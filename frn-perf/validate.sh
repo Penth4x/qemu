@@ -7,10 +7,9 @@
 set -u
 Q="$1"; O="$2"; N="${3:-60000000}"
 mkdir -p "$O"
-STOCK=/tmp/k10d-run/stock_1.31.BIN
-CAND=/home/memorai/k10d-worktrees/t101b/gnu-out/candidate_inplace.BIN
-CUST=/tmp/k10d-run/k10d_custom_lvgl_lua.BIN
-CARD=/tmp/k10d-run/custom_card.pristine.img
+# frozen inputs (frn-perf/inputs): the live copies elsewhere change under a comparison
+IN="${FRN_PERF_INPUTS:-$(dirname "$0")/inputs}"
+STOCK="$IN/stock.BIN"; CAND="$IN/cand.BIN"; CUST="$IN/custom.BIN"; CARD="$IN/card.img"
 
 run() {  # name bin  [extra env...]
     local name="$1" bin="$2"; shift 2
