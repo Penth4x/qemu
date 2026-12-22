@@ -179,7 +179,7 @@ typedef struct { uint32_t base; int busy; } SubAdc;
 static SubAdc sub_adc[2] = { { 0x078 }, { 0x084 } };
 static uint16_t sub_adc_in[16];
 
-static void sub_adc_done(SubAdc *d)
+static inline __attribute__((always_inline)) void sub_adc_done(SubAdc *d)
 {
     uint8_t cs2 = sub_io[d->base];
     int ch = cs2 >> 4, last = (cs2 & 0x01) ? (ch | 3) : ch;
@@ -300,7 +300,7 @@ void k10d_companion_post_key_record(const uint8_t *rec)
  */
 static uint32_t brd_cam_pos, brd_cam_acc;
 
-static void brd_cam_tick(void)
+static inline __attribute__((always_inline)) void brd_cam_tick(void)
 {
     static long per = -1;
     if (per < 0) { const char *e = getenv("FRN_COMPANION_CAM_PHI"); per = e && atol(e) > 0 ? atol(e) : 300; }
@@ -318,7 +318,7 @@ static void brd_cam_tick(void)
     brd_asic[3] = r3;
 }
 
-static void brd_key_tick(void)
+static inline __attribute__((always_inline)) void brd_key_tick(void)
 {
     if (brd_key_r == __atomic_load_n(&brd_key_w, __ATOMIC_ACQUIRE)) return;
     uint64_t now = k10d_companion_env ? k10d_companion_env->icount : 0;
@@ -769,6 +769,96 @@ void k10d_companion_tick(void)
         }
     }
     if (!(sub_io[0xDB] & 0x10)) {                          /* free-running timer 0 + compares */
+        uint32_t div = 4u << (sub_io[0xDB] & 3);
+        for (sub_frt_pre += sub_cpi; sub_frt_pre >= div; sub_frt_pre -= div) {
+            sub_frt++;
+            uint8_t ocs = sub_io[0xED];
+            if ((ocs & 0x02) && sub_frt == (sub_io[0xE8] << 8 | sub_io[0xE9])) { sub_io[0xED] |= 0x80; dirty = true; }
+            if ((ocs & 0x01) && sub_frt == (sub_io[0xEA] << 8 | sub_io[0xEB])) {
+                sub_io[0xED] |= 0x40;
+                if (sub_io[0xDB] & 0x08) sub_frt = 0;
+            }
+        }
+    }
+    for (sub_wt_acc += (uint64_t)sub_cpi * 32768; sub_wt_acc >= SUB_PHI_HZ; sub_wt_acc -= SUB_PHI_HZ) {
+        static const uint8_t ws_sh[4] = { 10, 13, 14, 15 };
+        sub_wt_count = (sub_wt_count + 1) & 0x7fff;
+        uint32_t m = (1u << ws_sh[(sub_io[0x48C] >> 1) & 3]) - 1;
+        if ((sub_wt_count & m) == 0 && !(sub_io[0x48C] & 0x80)) { sub_io[0x48C] |= 0x80; dirty = true; }
+    }
+    for (int i = 0; i < 2; i++)
+        if (sub_adc[i].busy && !--sub_adc[i].busy) { sub_adc_done(&sub_adc[i]); dirty = true; }
+    brd_key_tick();
+    brd_cam_tick();
+    if (brd_af_busy && !--brd_af_busy) brd_af_ready = true;
+    if (dirty) sub_irq_update();
+}
+
+/* FRN_JIT=1: k10d_companion_tick with the same effects, fewer host instructions.  The reload-timer and PPG
+ * prescaler loops run n = (pre + cpi) / div steps per tick (n = 2 at cks/csl 0 with the default cpi), each step
+ * a decrement with checks.  A step can only act when the count is 0 (underflow / borrow) or, for a PPG with
+ * IRS bit 1, when the count equals the duty value; if neither can happen within the n steps, the n steps are
+ * exactly count -= n and pre -= n * div, which is what this does.  Otherwise the original per-step loop runs.
+ * Every other part is the original code; nothing is deferred, so every register read sees the same state. */
+void k10d_companion_tick_lean(void)
+{
+    bool dirty = false;
+    uint64_t was = sub_tb;
+    sub_tb += sub_cpi;
+    static const uint8_t tb_sh[8] = { 11, 12, 13, 22, 23, 24, 25, 26 };
+    int sh = tb_sh[(sub_io[0x482] >> 3) & 7];
+    if ((was >> sh) != (sub_tb >> sh) && !(sub_io[0x482] & 0x80)) { sub_io[0x482] |= 0x80; dirty = true; }
+    static const uint8_t csl_sh[4] = { 1, 3, 5, 5 };
+    for (int i = 0; i < SUB_NTMR; i++) {
+        SubTimer *t = &sub_tmr[i];
+        if (!t->running) continue;
+        uint16_t csr = sub_tmcsr(t);
+        uint32_t sh_ = csl_sh[(csr >> 10) & 3], div = 1u << sh_;
+        uint32_t acc = t->pre + sub_cpi, n = acc >> sh_;               /* div is a power of two */
+        if (n <= t->tmr) { t->tmr -= n; t->pre = acc & (div - 1); continue; }   /* no underflow in n steps */
+        for (t->pre += sub_cpi; t->pre >= div; t->pre -= div) {
+            if (t->tmr-- != 0) continue;
+            sub_io[t->base + 7] |= 0x04;
+            dirty = true;
+            if (csr & 0x10) t->tmr = t->tmrlr;
+            else { t->running = false; sub_io[t->base + 7] &= ~0x02; break; }
+        }
+    }
+    for (int i = 0; i < SUB_NUART; i++) {
+        SubUart *u = &sub_uart[i];
+        if (!u->busy || --u->busy) continue;
+        u->tdre = true;
+        uint8_t in = u->peer.xfer ? u->peer.xfer(u->peer.opaque, u->tx) : 0xff;
+        if (getenv("FRN_COMPANION_UARTLOG"))
+            fprintf(stderr, "[companion] uart%d tx 0x%02x rx 0x%02x at %llu\n", i, u->tx, in, (unsigned long long)(k10d_companion_env ? k10d_companion_env->icount : 0));
+        if ((sub_io[u->base + 3] >> 6) == 2) { u->rx = in; u->rdrf = true; }
+        dirty = true;
+    }
+    static const uint8_t cks_sh[4] = { 0, 2, 4, 6 };
+    for (int i = 0; i < 6; i++) {
+        SubPpg *g = &sub_ppg[i];
+        if (!g->running) continue;
+        uint8_t hi = sub_io[g->base + 6];
+        uint32_t sh_ = cks_sh[(hi >> 2) & 3], div = 1u << sh_;
+        uint32_t acc = g->pre + sub_cpi, n = acc >> sh_;
+        /* the n steps test the counts ptmr, ptmr-1, .., ptmr-n+1: no borrow if all are >= 1, no duty match
+         * if pdut is not among them (only tested when IRS bit 1 is set) */
+        if (n <= g->ptmr && !(((sub_io[g->base + 7] >> 2) & 2) && g->pdut <= g->ptmr && g->pdut + n > g->ptmr)) {
+            g->ptmr -= n; g->pre = acc & (div - 1); continue;
+        }
+        for (g->pre += sub_cpi; g->pre >= div; g->pre -= div) {
+            uint8_t irs = (sub_io[g->base + 7] >> 2) & 3;
+            if (g->ptmr == g->pdut && (irs & 2)) { sub_io[g->base + 7] |= 0x10; dirty = true; }
+            if (g->ptmr-- != 0) continue;
+            if (irs & 1) { sub_io[g->base + 7] |= 0x10; dirty = true; }
+            if (irs & 1 && getenv("FRN_COMPANION_PPGLOG"))
+                fprintf(stderr, "[companion] ppg%d borrow at %llu (pcsr 0x%04x cks %d)\n", i,
+                        (unsigned long long)(k10d_companion_env ? k10d_companion_env->icount : 0), g->pcsr, (hi >> 2) & 3);
+            if (hi & 0x20) { g->running = false; break; }
+            g->ptmr = g->pcsr;
+        }
+    }
+    if (!(sub_io[0xDB] & 0x10)) {
         uint32_t div = 4u << (sub_io[0xDB] & 3);
         for (sub_frt_pre += sub_cpi; sub_frt_pre >= div; sub_frt_pre -= div) {
             sub_frt++;
