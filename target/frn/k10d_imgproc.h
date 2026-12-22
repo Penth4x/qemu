@@ -16,6 +16,16 @@ int k10d_img_read32(uint32_t a, uint32_t *v);
 int k10d_img_write16(uint32_t a, uint32_t v, FILE *log,
                      uint32_t (*ram16)(uint32_t), uint32_t (*ram32)(uint32_t));
 int k10d_img_tick(void);                          /* per instruction; 1 = op completed now */
+/* k10d_img_tick runs at every instruction boundary but only counts down while an operation is running; with
+ * every countdown idle (-1) it does nothing, which this checks inline (all negative <=> the AND is negative). */
+extern long k10d_img_countdown[3], k10d_rc_countdown[2];
+static inline void k10d_img_tick_fast(void)
+{
+    if ((k10d_img_countdown[0] & k10d_img_countdown[1] & k10d_img_countdown[2] &
+         k10d_rc_countdown[0] & k10d_rc_countdown[1]) < 0)
+        return;
+    k10d_img_tick();
+}
 int k10d_img_irq(void);                           /* 1 = request vector 35 */
 int k10d_rc_irq(int unit);
 /* k10d_rc_irq is checked at every instruction boundary; it can only be true while a status bit is set. */
