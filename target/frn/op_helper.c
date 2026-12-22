@@ -2825,6 +2825,42 @@ static void frn_dev_tick_lean(CPUFRNState *env)
     k10d_cpucom_tick();
 }
 
+/* FRN_ENDSTATE=path: at the FRN_MAXINSN stop, write both CPUs' registers and an FNV-1a hash of every
+ * host-backed memory region, so two runs (e.g. FRN_JIT=1 against the default path) can be compared at a
+ * fixed instruction count without tracing.  Read only at exit; costs nothing per instruction. */
+static CPUFRNState *frn_main_env_p;
+static uint64_t frn_fnv(const uint8_t *p, size_t n)
+{
+    uint64_t h = 1469598103934665603ull;
+    if (!p) return 0;
+    for (size_t i = 0; i < n; i++) { h ^= p[i]; h *= 1099511628211ull; }
+    return h;
+}
+static void frn_endstate_cpu(FILE *f, const char *tag, CPUFRNState *e)
+{
+    if (!e) return;
+    fprintf(f, "%s pc=%08x ps=%08x tbr=%08x rp=%08x mdh=%08x mdl=%08x ilm=%u delay=%d:%08x icount=%llu\n", tag,
+            e->pc, pack_ps(e), e->tbr, e->rp, e->mdh, e->mdl, e->ilm, e->delay_armed, e->delay_pc,
+            (unsigned long long)e->icount);
+    for (int i = 0; i < 16; i++) fprintf(f, "%s r%d=%08x\n", tag, i, e->regs[i]);
+}
+static void frn_endstate_dump(void)
+{
+    const char *path = getenv("FRN_ENDSTATE");
+    if (!path) return;
+    FILE *f = fopen(path, "w");
+    if (!f) return;
+    fprintf(f, "frn_ic=%ld clk=%ld\n", frn_ic, (long)frn_now());
+    frn_endstate_cpu(f, "main", frn_main_env_p);
+    frn_endstate_cpu(f, "comp", k10d_companion_env);
+    fprintf(f, "lowram=%016llx\n", (unsigned long long)frn_fnv(k10d_host_lowram, 0x01000000));
+    fprintf(f, "sdram=%016llx\n",  (unsigned long long)frn_fnv(k10d_host_sdram, 0x10000000));
+    fprintf(f, "wram=%016llx\n",   (unsigned long long)frn_fnv(k10d_host_wram, 0x00100000));
+    fprintf(f, "rom=%016llx\n",    (unsigned long long)frn_fnv(k10d_host_rom, 0x00800000));
+    fprintf(f, "rom_hi=%016llx\n", (unsigned long long)frn_fnv(k10d_host_rom_hi, 0x00800000));
+    fclose(f);
+}
+
 /* FRN_FRAMES sampling + FRN_MAXINSN stop, shared by frn_interp_one and the FRN_JIT lean loop. */
 static inline __attribute__((always_inline)) void frn_frames_step(void)
 {
@@ -2839,7 +2875,8 @@ static inline __attribute__((always_inline)) void frn_frames_step(void)
          * fixed amount of guest work without the tracing that FRN_ETRACE_MAXINSN needs. */
         static long frn_maxinsn = -1;
         if (unlikely(frn_maxinsn < 0)) { const char *m = getenv("FRN_MAXINSN"); frn_maxinsn = m ? strtol(m, NULL, 0) : 0; }
-        if (frn_maxinsn && frn_ic >= frn_maxinsn) { fprintf(stderr, "[frn] FRN_MAXINSN reached at %ld\n", frn_ic); exit(0); }
+        if (frn_maxinsn && frn_ic >= frn_maxinsn) { fprintf(stderr, "[frn] FRN_MAXINSN reached at %ld\n", frn_ic);
+                                                      frn_endstate_dump(); exit(0); }
         uint64_t fh; int fn = k10d_frames_tick(frn_now(), &fh);
         if (fn >= 0) frn_etr_frame(fn, (uint32_t)fh);
     }
@@ -3445,7 +3482,9 @@ static const char *const frn_lean_knobs[] = {
     "FRN_STOCK_EXEC", "FRN_PCLOG", "FRN_TCB_DUMP", "FRN_POKE", "FRN_SPWATCH", "FRN_JMPIN", "FRN_IVAR3PC",
     "FRN_DUMP_REG", "FRN_DUMP_NOTIFY", "FRN_FT", "FRN_LOG_USER", "FRN_LOG_FLG", "FRN_LOG_GATE", "FRN_SET38",
     "FRN_LOG_TEXT", "FRN_LOG_DRAW", "FRN_DUMP_CMDH", "FRN_DUMP_POLL", "FRN_WATCHCALL", "FRN_DUMP_MSG",
-    "FRN_DUMP_SPI", "FRN_DUMP_FLAG", "FRN_DUMP_DEV2", "FRN_DUMP_FLG", "FRN_DUMP_TF", NULL };
+    "FRN_DUMP_SPI", "FRN_DUMP_FLAG", "FRN_DUMP_DEV2", "FRN_DUMP_FLG", "FRN_DUMP_TF",
+    /* per-instruction hooks inside frn_exec_insn that the lean idle-spin path below skips */
+    "FRN_COMP_FIRSTHIT", "FRN_MAIN_FIRSTHIT", "FRN_DISAS_LO", "FRN_GUARD_LO", NULL };
 
 static int frn_lean_ok(void)
 {
@@ -3561,6 +3600,20 @@ static void frn_interp_lean(CPUFRNState *env)
         else if (++frn_clk_ecnt >= frn_clk_e) { frn_clk_ecnt = 0; frn_clk_owed++; }
     }
     frn_frames_step();
+    /* `bra .` (0xe0ff) is the firmware's idle spin: it only sets pc to itself.  frn_exec_insn would
+     * fetch it, run its knob-gated hooks (all off here, frn_lean_knobs) and fall through ~40 decode
+     * tests to the branch family; skip all that.  Only outside a delay slot (there it would also take
+     * the pending jump) and only for a word read from host RAM/ROM (a device fetch keeps its path).
+     * The first pass through a spin runs frn_exec_insn normally; it is the repeat that is skipped. */
+    {   /* a self-branch leaves pc unchanged, so only a repeated pc is worth the fetch */
+        static uint32_t prev_pc = 0xffffffffu;
+        uint32_t cur = env->pc;
+        if (cur == prev_pc && likely(!env->delay_armed)) {
+            const uint8_t *h = frn_host(cur, 2);
+            if (h && h[0] == 0xe0 && h[1] == 0xff) return;
+        }
+        prev_pc = cur;
+    }
     frn_exec_insn(env);
 }
 
@@ -4077,6 +4130,7 @@ void HELPER(frn_interp)(CPUFRNState *env)
     if (batch < 0) { const char *b = getenv("FRN_BATCH"); batch = b ? atoi(b) : 64; if (batch < 1) batch = 1; }
     if (env->board_main) {
         frn_main_active = 1;
+        frn_main_env_p = env;
         /* with the companion MCU modelled, the main CPU only runs once the companion has powered it
          * (port D bit 0); until then only the companion's time passes */
         if (!k10d_companion_env || k10d_companion_main_power())
