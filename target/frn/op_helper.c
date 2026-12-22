@@ -29,6 +29,7 @@
  * (0x80000000, 256 MiB) and work RAM (0x6a000000, 1 MiB) use this; all device models and
  * debug hooks still run before the load. */
 extern uint8_t *k10d_host_lowram, *k10d_host_rom, *k10d_host_rom_hi, *k10d_host_sdram, *k10d_host_wram;
+extern uint8_t *k10d_host_blk5c;
 /* 1 while the K10D main CPU executes, 0 for a CPU without the main-board model (the companion):
  * main-board hooks, traces and debug knobs act only for the main CPU. One vCPU thread at a time. */
 static int frn_main_active = 1;
@@ -1440,7 +1441,9 @@ static int frn_tmr_irq(CPUFRNState *e)
     int any = 0;
     for (int ch = 0; ch < 4; ch++) {
         frn_tmr_poll(e, ch);
-        if (frn_tmr_uf[ch] && (cpu_lduw_be_data(e, FRN_TMR_BASE + ch * 0x10) & 0x8)) any = 1;
+        /* the timer bank is plain RAM in blk5c (hw/frn/k10d.c): read it directly, as the softmmu load would */
+        if (frn_tmr_uf[ch] && ((k10d_host_blk5c ? lduw_be_p(k10d_host_blk5c + (FRN_TMR_BASE - 0x5c000000u) + ch * 0x10)
+                                                : cpu_lduw_be_data(e, FRN_TMR_BASE + ch * 0x10)) & 0x8)) any = 1;
     }
     return any;
 }
@@ -2369,71 +2372,57 @@ static void frn_autotimer_tick(CPUFRNState *e)
     }
 }
 
-static void frn_deliver(CPUFRNState *e)
+/* Interrupt delivery, split in two.  frn_deliver (inline, runs at every instruction boundary) evaluates every
+ * source exactly once, in the original order -- several have side effects (frn_tmr_irq polls the reload
+ * timers, the companion attention lines latch) -- and records which are pending in a mask.  Only when one is
+ * pending does frn_deliver_slow build the priority list and take the trap; it re-reads only pure state
+ * (pending flags, ICR levels), which the source checks do not modify.  The common nothing-pending case used to
+ * pay a large function's prologue/epilogue at every instruction. */
+enum {
+    DS_TIMER = 1u << 0, DS_DICR = 1u << 1, DS_WC = 1u << 2, DS_FIRE = 1u << 3, DS_AUTO = 1u << 4,
+    DS_TMR = 1u << 5, DS_CPUCOM = 1u << 6, DS_SUBCPU = 1u << 7, DS_IMG = 1u << 8, DS_RC0 = 1u << 9,
+    DS_RC1 = 1u << 10, DS_C34 = 1u << 11, DS_C36 = 1u << 12, DS_C37 = 1u << 13, DS_C38 = 1u << 14,
+    DS_C41 = 1u << 15, DS_C42 = 1u << 16, DS_C44 = 1u << 17, DS_C47 = 1u << 18,
+};
+static int cpucom_attn = 0;      /* companion-CPU attention line (vector 31), latched until delivered */
+static int subcpu_rel_irq = 0;   /* companion capture sync line (vector 30), latched until delivered */
+
+static void __attribute__((noinline)) frn_deliver_slow(CPUFRNState *e, uint32_t m)
 {
-    if (!e->i_flag) return;
-    /* fixed sources: timer, dicr, watch-counter, timer bank, cpucom, imgproc, 2 x rescon */
     /* static: QEMU builds with -ftrivial-auto-var-init=zero, which zero-filled these locals on
-     * every instruction (75% of this function's time). One vCPU thread uses them. */
+     * every call. One vCPU thread uses them. */
     static uint32_t lev[8 + FRN_FIRE_MAX + FRN_AUTOTIMER_N], vec[8 + FRN_FIRE_MAX + FRN_AUTOTIMER_N];
     static int kind[8 + FRN_FIRE_MAX + FRN_AUTOTIMER_N];
     int n = 0;
-    if (e->pending_valid) { lev[n] = e->pending_level; vec[n] = e->pending_vec; kind[n] = 0; n++; }
-    if (e->dicr_pending)  { lev[n] = frn_icr(e, 0x46f) & 0x1F; vec[n] = DELAYED_VEC; kind[n] = 1; n++; }
-    if (e->wc_pending)    { lev[n] = frn_icr(e, WC_ICR) & 0x1F; vec[n] = WC_VECTOR; kind[n] = 2; n++; }
-    for (int i = 0; i < frn_fire_n; i++) {
-        if (frn_fire_pending[i]) {
-            lev[n] = frn_icr(e, 0x440 + (frn_fire_vec[i] - 16)) & 0x1F;
-            vec[n] = frn_fire_vec[i]; kind[n] = 10 + i; n++;
-        }
-    }
-    for (int i = 0; i < FRN_AUTOTIMER_N; i++) {
-        if (frn_autotimer_pending[i]) {
-            lev[n] = frn_icr(e, 0x440 + (frn_autotimer_vec[i] - 16)) & 0x1F;
-            vec[n] = frn_autotimer_vec[i]; kind[n] = 30 + i; n++;
-        }
-    }
-    if (frn_tmr_irq(e)) {
-        lev[n] = frn_icr(e, 0x440 + (FRN_TMR_VEC - 16)) & 0x1F;
-        vec[n] = FRN_TMR_VEC; kind[n] = 3; n++;
-    }
-    /* Companion-CPU attention line (k10d_companion.c, or the k10d_cpucom.c message model): vector 31,
-     * level from ICR15. */
-    static int cpucom_attn = 0;
-    if (!cpucom_attn) {
-        if (k10d_companion_env) { if (k10d_companion_link_irq31()) cpucom_attn = 1; }
-        else if (k10d_cpucom_enabled() && k10d_cpucom_attention()) cpucom_attn = 1;
-    }
-    if (cpucom_attn) { lev[n] = frn_icr(e, 0x44f) & 0x1F; vec[n] = 31; kind[n] = 4; n++; }
-    /* Companion-CPU capture sync line (P0A.7 -> 0x50000106 bit 0): vector 30, ICR14 (0x44e). */
-    static int subcpu_rel_irq = 0;
-    if (k10d_companion_env) {
-        if (k10d_companion_link_irq30()
-            && (frn_icr(e, 0x44e) & 0x1F) < 0x1F) {
-            subcpu_rel_irq = 1;
-        }
-        if (subcpu_rel_irq) {
-            lev[n] = frn_icr(e, 0x44e) & 0x1F; vec[n] = 30; kind[n] = 7; n++;
-        }
-    }
-    /* Image-processor operation engine (k10d_imgproc.c): vector 35, level from ICR19,
-     * level-triggered while an enabled status bit is pending. */
-    if (k10d_img_irq()) {
-        lev[n] = frn_icr(e, 0x453) & 0x1F; vec[n] = 35; kind[n] = 5; n++; }
-    /* Resolution converters (k10d_imgproc.c): vectors 39 / 40, levels ICR23 / ICR24. */
-    for (int u = 0; u < 2; u++)
-        if (k10d_rc_irq(u)) { lev[n] = frn_icr(e, 0x457 + u) & 0x1F; vec[n] = 39 + u; kind[n] = 6; n++; }
-    /* Milbeaut M-4 capture/develop/codec blocks (k10d_capture.c): opt-in (FRN_CAP_MODEL=1). */
-    if (k10d_cap_enabled()) {
-        if (k10d_cap_irq34()) { lev[n] = frn_icr(e, 0x452) & 0x1F; vec[n] = 34; kind[n] = 8; n++; }
-        if (k10d_cap_irq36()) { lev[n] = frn_icr(e, 0x454) & 0x1F; vec[n] = 36; kind[n] = 8; n++; }
-        if (k10d_cap_irq37()) { lev[n] = frn_icr(e, 0x455) & 0x1F; vec[n] = 37; kind[n] = 8; n++; }
-        if (k10d_cap_irq38()) { lev[n] = frn_icr(e, 0x456) & 0x1F; vec[n] = 38; kind[n] = 8; n++; }
-        if (k10d_cap_irq41()) { lev[n] = frn_icr(e, 0x459) & 0x1F; vec[n] = 41; kind[n] = 8; n++; }
-        if (k10d_cap_irq42()) { lev[n] = frn_icr(e, 0x45a) & 0x1F; vec[n] = 42; kind[n] = 8; n++; }
-        if (k10d_cap_irq44()) { lev[n] = frn_icr(e, 0x45c) & 0x1F; vec[n] = 44; kind[n] = 8; n++; }
-        if (k10d_cap_irq47()) { lev[n] = frn_icr(e, 0x45f) & 0x1F; vec[n] = 47; kind[n] = 8; n++; }
-    }
+    if (m & DS_TIMER) { lev[n] = e->pending_level; vec[n] = e->pending_vec; kind[n] = 0; n++; }
+    if (m & DS_DICR)  { lev[n] = frn_icr(e, 0x46f) & 0x1F; vec[n] = DELAYED_VEC; kind[n] = 1; n++; }
+    if (m & DS_WC)    { lev[n] = frn_icr(e, WC_ICR) & 0x1F; vec[n] = WC_VECTOR; kind[n] = 2; n++; }
+    if (m & DS_FIRE)
+        for (int i = 0; i < frn_fire_n; i++)
+            if (frn_fire_pending[i]) {
+                lev[n] = frn_icr(e, 0x440 + (frn_fire_vec[i] - 16)) & 0x1F;
+                vec[n] = frn_fire_vec[i]; kind[n] = 10 + i; n++;
+            }
+    if (m & DS_AUTO)
+        for (int i = 0; i < FRN_AUTOTIMER_N; i++)
+            if (frn_autotimer_pending[i]) {
+                lev[n] = frn_icr(e, 0x440 + (frn_autotimer_vec[i] - 16)) & 0x1F;
+                vec[n] = frn_autotimer_vec[i]; kind[n] = 30 + i; n++;
+            }
+    if (m & DS_TMR)    { lev[n] = frn_icr(e, 0x440 + (FRN_TMR_VEC - 16)) & 0x1F; vec[n] = FRN_TMR_VEC; kind[n] = 3; n++; }
+    if (m & DS_CPUCOM) { lev[n] = frn_icr(e, 0x44f) & 0x1F; vec[n] = 31; kind[n] = 4; n++; }
+    if (m & DS_SUBCPU) { lev[n] = frn_icr(e, 0x44e) & 0x1F; vec[n] = 30; kind[n] = 7; n++; }
+    if (m & DS_IMG)    { lev[n] = frn_icr(e, 0x453) & 0x1F; vec[n] = 35; kind[n] = 5; n++; }
+    if (m & DS_RC0)    { lev[n] = frn_icr(e, 0x457) & 0x1F; vec[n] = 39; kind[n] = 6; n++; }
+    if (m & DS_RC1)    { lev[n] = frn_icr(e, 0x458) & 0x1F; vec[n] = 40; kind[n] = 6; n++; }
+    if (m & DS_C34)    { lev[n] = frn_icr(e, 0x452) & 0x1F; vec[n] = 34; kind[n] = 8; n++; }
+    if (m & DS_C36)    { lev[n] = frn_icr(e, 0x454) & 0x1F; vec[n] = 36; kind[n] = 8; n++; }
+    if (m & DS_C37)    { lev[n] = frn_icr(e, 0x455) & 0x1F; vec[n] = 37; kind[n] = 8; n++; }
+    if (m & DS_C38)    { lev[n] = frn_icr(e, 0x456) & 0x1F; vec[n] = 38; kind[n] = 8; n++; }
+    if (m & DS_C41)    { lev[n] = frn_icr(e, 0x459) & 0x1F; vec[n] = 41; kind[n] = 8; n++; }
+    if (m & DS_C42)    { lev[n] = frn_icr(e, 0x45a) & 0x1F; vec[n] = 42; kind[n] = 8; n++; }
+    if (m & DS_C44)    { lev[n] = frn_icr(e, 0x45c) & 0x1F; vec[n] = 44; kind[n] = 8; n++; }
+    if (m & DS_C47)    { lev[n] = frn_icr(e, 0x45f) & 0x1F; vec[n] = 47; kind[n] = 8; n++; }
     if (n == 0) return;
     /* insertion sort ascending by level (highest priority = lowest number first) */
     for (int i = 1; i < n; i++) {
@@ -2490,6 +2479,47 @@ static void frn_deliver(CPUFRNState *e)
         }
         return;
     }
+}
+
+static inline __attribute__((always_inline)) void frn_deliver(CPUFRNState *e)
+{
+    if (!e->i_flag) return;
+    uint32_t m = 0;
+    if (e->pending_valid) m |= DS_TIMER;
+    if (e->dicr_pending)  m |= DS_DICR;
+    if (e->wc_pending)    m |= DS_WC;
+    for (int i = 0; i < frn_fire_n; i++) if (frn_fire_pending[i]) { m |= DS_FIRE; break; }
+    for (int i = 0; i < FRN_AUTOTIMER_N; i++) if (frn_autotimer_pending[i]) { m |= DS_AUTO; break; }
+    if (frn_tmr_irq(e)) m |= DS_TMR;
+    /* Companion-CPU attention line (k10d_companion.c, or the k10d_cpucom.c message model): vector 31,
+     * level from ICR15. */
+    if (!cpucom_attn) {
+        if (k10d_companion_env) { if (k10d_companion_link_irq31()) cpucom_attn = 1; }
+        else if (k10d_cpucom_enabled() && k10d_cpucom_attention()) cpucom_attn = 1;
+    }
+    if (cpucom_attn) m |= DS_CPUCOM;
+    /* Companion-CPU capture sync line (P0A.7 -> 0x50000106 bit 0): vector 30, ICR14 (0x44e). */
+    if (k10d_companion_env) {
+        if (k10d_companion_link_irq30() && (frn_icr(e, 0x44e) & 0x1F) < 0x1F) subcpu_rel_irq = 1;
+        if (subcpu_rel_irq) m |= DS_SUBCPU;
+    }
+    /* Image-processor operation engine (k10d_imgproc.c): vector 35, level-triggered. */
+    if (k10d_img_irq()) m |= DS_IMG;
+    /* Resolution converters (k10d_imgproc.c): vectors 39 / 40. */
+    if (k10d_rc_irq(0)) m |= DS_RC0;
+    if (k10d_rc_irq(1)) m |= DS_RC1;
+    /* Milbeaut M-4 capture/develop/codec blocks (k10d_capture.c): opt-in (FRN_CAP_MODEL=1). */
+    if (k10d_cap_enabled()) {
+        if (k10d_cap_irq34()) m |= DS_C34;
+        if (k10d_cap_irq36()) m |= DS_C36;
+        if (k10d_cap_irq37()) m |= DS_C37;
+        if (k10d_cap_irq38()) m |= DS_C38;
+        if (k10d_cap_irq41()) m |= DS_C41;
+        if (k10d_cap_irq42()) m |= DS_C42;
+        if (k10d_cap_irq44()) m |= DS_C44;
+        if (k10d_cap_irq47()) m |= DS_C47;
+    }
+    if (unlikely(m)) frn_deliver_slow(e, m);
 }
 
 /* UI-wake diagnostic (FRN_WAKE=flagobj_hex[,FRN_WAKE_PAT=pattern][,FRN_WAKE_AT=idle-hits]):

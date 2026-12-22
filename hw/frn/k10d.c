@@ -26,6 +26,7 @@
 #include "hw/core/qdev-properties.h"
 #include "hw/frn/frn_env.h"   /* last: caches every getenv */
 uint8_t *k10d_host_lowram, *k10d_host_rom, *k10d_host_sdram, *k10d_host_wram;
+uint8_t *k10d_host_blk5c;   /* 0x5c000000 RAM block (holds the reload-timer bank at +0x2000) */
 /* The low 8 MiB of the ROM window is the main flash chip (k10d_flash_mr): k10d_host_rom points at
  * its storage and is only used while the chip is in read-array mode (k10d_flash_array_mode);
  * k10d_host_rom_hi is the plain-RAM upper 8 MiB (0x10800000). */
@@ -822,6 +823,7 @@ static void k10d_init(MachineState *machine)
     MemoryRegion *blk5c = g_new(MemoryRegion, 1);
     memory_region_init_ram(blk5c, NULL, "k10d.blk5c", 0x00100000, &error_fatal);
     memory_region_add_subregion(sysmem, 0x5c000000, blk5c);
+    k10d_host_blk5c = memory_region_get_ram_ptr(blk5c);
     /* 0x5c002000-0x5c00203f is a bank of four reload timers (firmware timer class,
      * vtable 0x105a05a0), not OSDC status. Their behavior is modeled in
      * target/frn/op_helper.c (frn_tmr_*); here they are plain RAM in blk5c. */
