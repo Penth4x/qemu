@@ -33,4 +33,6 @@ functions defined in headers by absolute path, so a profile trained in another c
     cd ../build && meson configure -Db_pgo=use . && ninja qemu-system-frn
 Then validate.sh + diag.sh + scenario.sh against the previous binary (must be byte-identical) and
 hostinsn.sh for cost.  "profile count data file not found" for vhost/qapi/util files is expected.
-A changed source file without fresh profile data just builds without the profile for that file.
+qemu-frn/build also has c_args=-Wno-error=coverage-mismatch: GCC makes a stale profile an ERROR by default, so
+without it the first edit to op_helper.c after training breaks `ninja` (tested: 16 errors, exit 1); with it the
+edited functions build without profile data (16 warnings) and everything else keeps it.  Retrain when convenient.
