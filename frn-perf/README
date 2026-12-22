@@ -19,15 +19,18 @@ Recommended build: link-time optimization (pure compiler change; validated ident
   ../configure --target-list=frn-softmmu --disable-werror --disable-docs --enable-lto
   ninja qemu-system-frn
 
-Profile-guided build (what qemu-frn/build/qemu-system-frn and /tmp/k10d-run run since d355 23:15)
-------------------------------------------------------------------------------------------------
-A plain `ninja` in qemu-frn/build relinks WITHOUT the profile (about 25-40% slower, same output).
-To rebuild the PGO binary from a source tree:
-    mkdir build-pgo && cd build-pgo
+Profile-guided build (qemu-frn/build since d356 01:25)
+------------------------------------------------------
+qemu-frn/build is configured b_lto=true + b_pgo=use and keeps its profile (*.gcda) in the build dir, so a plain
+`ninja` there builds the fast binary.  The profile must come from a build dir of the SAME source tree: GCC keys
+functions defined in headers by absolute path, so a profile trained in another checkout fails with
+-Werror=coverage-mismatch.  To retrain (after large emulator changes):
+    mkdir -p ../build-pgogen && cd ../build-pgogen     # sibling of build/, same source tree
     ../configure --target-list=frn-softmmu --disable-werror --disable-docs --enable-lto
     meson configure -Db_pgo=generate . && ninja qemu-system-frn
-    ../frn-perf/pgo-train.sh $PWD/qemu-system-frn <scratch dir>   # traced gate boots + interactive + plain
-    meson configure -Db_pgo=use . && ninja qemu-system-frn
-Then validate.sh + diag.sh against the previous binary (must be byte-identical) before installing.
-"profile count data file not found" warnings for vhost/qapi/util files are expected (code the
-emulator never runs).
+    <qemu-frn-perf>/frn-perf/pgo-train.sh $PWD/qemu-system-frn <scratch dir>
+    (cd ../build-pgogen && find . -name '*.gcda' -print0 | cpio -0pdm ../build)
+    cd ../build && meson configure -Db_pgo=use . && ninja qemu-system-frn
+Then validate.sh + diag.sh + scenario.sh against the previous binary (must be byte-identical) and
+hostinsn.sh for cost.  "profile count data file not found" for vhost/qapi/util files is expected.
+A changed source file without fresh profile data just builds without the profile for that file.
