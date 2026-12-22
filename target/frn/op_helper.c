@@ -3058,6 +3058,12 @@ static void frn_interp_one(CPUFRNState *env)
         static long frn_frames_next = 1L << 20;
         if (unlikely(frn_now() >= frn_frames_next)) {
             frn_frames_next += 1L << 20;
+            /* FRN_MAXINSN=n: exit after n instructions (checked here, every 2^20, so it costs nothing per
+             * instruction; the stop point is the first 2^20 boundary at or after n).  For benchmarks: a
+             * fixed amount of guest work without the tracing that FRN_ETRACE_MAXINSN needs. */
+            static long frn_maxinsn = -1;
+            if (unlikely(frn_maxinsn < 0)) { const char *m = getenv("FRN_MAXINSN"); frn_maxinsn = m ? strtol(m, NULL, 0) : 0; }
+            if (frn_maxinsn && frn_ic >= frn_maxinsn) { fprintf(stderr, "[frn] FRN_MAXINSN reached at %ld\n", frn_ic); exit(0); }
             uint64_t fh; int fn = k10d_frames_tick(frn_now(), &fh);
             if (fn >= 0) frn_etr_frame(fn, (uint32_t)fh);
         }
