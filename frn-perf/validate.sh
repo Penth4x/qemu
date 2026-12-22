@@ -16,7 +16,7 @@ run() {  # name bin  [extra env...]
     local d="$O/$name"; rm -rf "$d"; mkdir -p "$d"
     cp "$bin" "$d/state.BIN"; cp "$CARD" "$d/card.img"
     local t0=$(date +%s.%N)
-    ( cd "$d" && env -i PATH="$PATH" HOME="$HOME" \
+    ( cd "$d" && env -i PATH="$PATH" HOME="$HOME" ${FRN_PERF_EXTRA_ENV:-} \
         FRN_ETRACE="$d/trace.etr" FRN_ETRACE_MAXINSN="$N" FRN_INPUT_IDLE_IGNORE=2,5,6,23 "$@" \
         timeout 900 "$Q" -M k10d -bios "$d/state.BIN" -display none -audio none \
         > "$d/stdout.log" 2> "$d/stderr.log" ); local rc=$?
