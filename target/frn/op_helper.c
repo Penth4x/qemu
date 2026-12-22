@@ -2792,7 +2792,7 @@ static void frn_exec_insn(CPUFRNState *env);
 /* one tick of device time: image-processor and capture engine countdowns, the timed companion-CPU messages */
 static void frn_dev_tick(CPUFRNState *env)
 {
-    k10d_img_tick();                                  /* image-processor operation timing */
+    k10d_img_tick_fast();                             /* image-processor operation timing */
     if (k10d_cap_enabled()) {
         k10d_img_env = env; k10d_cap_set_mem(k10d_img_ld8, k10d_img_st8);
         k10d_cap_tick();

@@ -45,7 +45,7 @@ static long latency = 20000;
 static const struct { uint32_t ctrl; uint16_t bit; char name; } eng[3] = {
     { 0x40060080u, 0x20, 'A' }, { 0x40060100u, 0x04, 'B' }, { 0x400600c0u, 0x08, 'C' },
 };
-static long countdown[3] = { -1, -1, -1 };
+long k10d_img_countdown[3] = { -1, -1, -1 };   /* exported: k10d_img_tick_fast (k10d_imgproc.h) */
 static FILE *out;
 static void (*st8)(uint32_t, uint8_t);
 void k10d_img_set_store(void (*f)(uint32_t, uint8_t)) { st8 = f; }
@@ -74,7 +74,7 @@ static const uint32_t rc_base[RC_N] = { 0x40020000u, 0x400f0000u };
 static uint16_t rc_regs[RC_N][0x1000]; static uint8_t rc_written[RC_N][0x1000];
 uint16_t k10d_rc_st_hi[RC_N], k10d_rc_st_lo[RC_N];   /* exported: k10d_rc_irq_fast (k10d_imgproc.h) */
 _Static_assert(RC_N == K10D_RC_N, "k10d_imgproc.h K10D_RC_N must match RC_N");
-static long rc_countdown[RC_N] = { -1, -1 };
+long k10d_rc_countdown[RC_N] = { -1, -1 };       /* exported: k10d_img_tick_fast */
 static uint16_t rc_get(int u, unsigned off) { unsigned i = off >> 1; return rc_written[u][i] ? rc_regs[u][i] : 0; }
 static int rc_unit(uint32_t a);
 static uint8_t rc_lut[RC_N][0x400];   /* lookup tables: table j at +0x400 + j*0x100 */
@@ -277,7 +277,7 @@ int k10d_img_write16(uint32_t a, uint32_t v, FILE *log, uint32_t (*ram16)(uint32
         if (off == 0x1ffe) { k10d_rc_st_hi[u] &= ~(uint16_t)v; return 1; }
         if (off == 0x000e) { k10d_rc_st_lo[u] &= ~(uint16_t)v; return 1; }
         rc_regs[u][i] = (uint16_t)v; rc_written[u][i] = 1;
-        if (off == 0x1000 && (v & 0x4000)) rc_countdown[u] = latency;
+        if (off == 0x1000 && (v & 0x4000)) k10d_rc_countdown[u] = latency;
         if (log_on) fprintf(out, "[rc%d] +%04x <- %04x\n", u, off, v & 0xffff);
         return 0;
     }
@@ -287,7 +287,7 @@ int k10d_img_write16(uint32_t a, uint32_t v, FILE *log, uint32_t (*ram16)(uint32
     }
     for (int k = 0; k < 3; k++) {
         if (a != eng[k].ctrl || !(v & 0x4000)) continue;
-        countdown[k] = latency;
+        k10d_img_countdown[k] = latency;
         /* Engine A, mode 0x700 = rectangle fill with the low byte of the control word:
          * destination +0x98, destination stride +0x8e, width +0x90, height +0x92 (bytes /
          * rows). The firmware clears each display back buffer this way before a redraw
@@ -363,16 +363,16 @@ int k10d_img_tick(void)
 {
     int done = 0;
     for (int k = 0; k < 3; k++) {
-        if (countdown[k] < 0 || --countdown[k] > 0) continue;
-        countdown[k] = -1;
+        if (k10d_img_countdown[k] < 0 || --k10d_img_countdown[k] > 0) continue;
+        k10d_img_countdown[k] = -1;
         img_stat |= eng[k].bit;
         regs[(eng[k].ctrl - IMG_BASE) >> 1] &= ~0x4000;   /* start bit self-clears */
         if (log_on && out) fprintf(out, "[img] operation %c complete: status=%04x\n", eng[k].name, img_stat);
         done = 1;
     }
     for (int u = 0; u < RC_N; u++) {
-        if (rc_countdown[u] < 0 || --rc_countdown[u] > 0) continue;
-        rc_countdown[u] = -1;
+        if (k10d_rc_countdown[u] < 0 || --k10d_rc_countdown[u] > 0) continue;
+        k10d_rc_countdown[u] = -1;
         k10d_rc_st_hi[u] |= 0x8000;
         rc_regs[u][0x1000 >> 1] &= ~0x4000;            /* start bit self-clears */
         rc_perform(u);
