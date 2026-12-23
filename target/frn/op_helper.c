@@ -2395,9 +2395,44 @@ enum {
     DS_RC1 = 1u << 10, DS_C34 = 1u << 11, DS_C36 = 1u << 12, DS_C37 = 1u << 13, DS_C38 = 1u << 14,
     DS_C41 = 1u << 15, DS_C42 = 1u << 16, DS_C44 = 1u << 17, DS_C47 = 1u << 18,
     DS_USB = 1u << 19, DS_SD = 1u << 20, DS_P43 = 1u << 21, DS_P50 = 1u << 22, DS_CSIO = 1u << 23,
-    DS_BTM = 1u << 24, DS_GDMA = 1u << 25,
+    DS_BTM = 1u << 24, DS_GDMA = 1u << 25, DS_VD = 1u << 26,
 };
 static int cpucom_attn = 0;      /* companion-CPU attention line (vector 31), latched until delivered */
+/* Sensor frame-done edge -> external interrupt bank 2 channel 2 (EIRR 0x38 / ENIR 0x39 bit 2, falling edge per
+ * ELVR 0x3b = 0xfa; IRQ 0x10 = vector 32, ICR 0x450; no GPIO pin).  Stock enables it around each exposure
+ * (capture_seq_ctrl via aeev_set_irq_enable_bit 0x104f9596 case -0x7fffffe6); its ISR posts AE event 0x8000001a ->
+ * capture_seq_ctrl_on_frame_done 0x1041d9ea, which capture_seq_ctrl_wait_with_timeout 0x1041daea waits up to
+ * 500 ticks for.  The source is the CCD timing generator's frame signal, whose period is not in anything
+ * decompiled, so it is OFF unless FRN_VD_US=<period in microseconds> is given: then, while ENIR bit 2 is set, EIRR
+ * bit 2 is set once per period and vector 32 is raised while EIRR & ENIR bit 2 (the ISR clears EIRR).  Without it
+ * every such wait times out, as before. */
+static long frn_vd_period = -1, frn_vd_next;   /* frn_now units; <= 0: off */
+static void frn_vd_init(void)
+{
+    const char *s = getenv("FRN_VD_US");
+    long us = s ? strtol(s, NULL, 0) : 0;
+    if (frn_tmr_ipt < 0) { const char *t = getenv("FRN_TMR_IPT"); frn_tmr_ipt = t ? strtol(t, NULL, 0) : 1;
+                           if (frn_tmr_ipt < 1) frn_tmr_ipt = 1; }
+    frn_vd_period = us > 0 ? us * 33 * frn_tmr_ipt : 0;   /* 33 counts per us, as the timers */
+    if (frn_vd_period > 0) fprintf(stderr, "[vd] FRN_VD_US=%ld: sensor frame edge on vector 32 every %ld us while enabled\n", us, us);
+}
+static inline __attribute__((always_inline)) int frn_vd_irq(void)
+{
+    if (likely(frn_vd_period == 0)) return 0;
+    if (unlikely(frn_vd_period < 0)) { frn_vd_init(); if (frn_vd_period == 0) return 0; }
+    if (!k10d_host_lowram) return 0;
+    uint8_t *eirr = k10d_host_lowram + 0x38, enir = k10d_host_lowram[0x39];
+    if (enir & 0x04) {
+        long now = frn_now();
+        if (frn_vd_next == 0) frn_vd_next = now + frn_vd_period;
+        if (now >= frn_vd_next) {
+            *eirr |= 0x04;
+            frn_vd_next += frn_vd_period;
+            if (frn_vd_next <= now) frn_vd_next = now + frn_vd_period;
+        }
+    } else frn_vd_next = 0;
+    return (*eirr & enir & 0x04) != 0;
+}
 static int subcpu_rel_irq = 0;   /* companion capture sync line (vector 30), latched until delivered */
 
 static void __attribute__((noinline)) frn_deliver_slow(CPUFRNState *e, uint32_t m)
@@ -2418,6 +2453,7 @@ static void __attribute__((noinline)) frn_deliver_slow(CPUFRNState *e, uint32_t 
     if (m & DS_TMR)    { lev[n] = frn_icr(e, 0x440 + (FRN_TMR_VEC - 16)) & 0x1F; vec[n] = FRN_TMR_VEC; kind[n] = 3; n++; }
     if (m & DS_BTM)    for (int ch = 0; ch < 2; ch++) if (frn_btm_irq(e, ch)) {
         lev[n] = frn_icr(e, 0x449 + ch) & 0x1F; vec[n] = 25 + ch; kind[n] = 14; n++; }
+    if (m & DS_VD)     { lev[n] = frn_icr(e, 0x450) & 0x1F; vec[n] = 32; kind[n] = 16; n++; }
     if (m & DS_GDMA)   for (int ch = 0; ch < 3; ch++) if (frn_gdma_irq(e, ch)) {
         lev[n] = frn_icr(e, 0x46a + ch) & 0x1F; vec[n] = 58 + ch; kind[n] = 15; n++; }
     if (m & DS_CPUCOM) { lev[n] = frn_icr(e, 0x44f) & 0x1F; vec[n] = 31; kind[n] = 4; n++; }
@@ -2471,7 +2507,7 @@ static void __attribute__((noinline)) frn_deliver_slow(CPUFRNState *e, uint32_t 
         if (frn_tr_irq) {
             fprintf(frn_tr_out, "[irq] vec%-2u %-9s -> 0x%08x  ilm->%-2u  "
                     "from 0x%08x\n", vec[i],
-                    kind[i]==0?"timer":kind[i]==3?"tmrbank":kind[i]==1?"dicr":kind[i]==4?"cpucom":kind[i]==5?"imgproc":kind[i]==6?"rescon":kind[i]==7?"subcpu":kind[i]==8?"cap":kind[i]==9?"usb":kind[i]==10?"sdhc":kind[i]==11?"prime43":kind[i]==12?"prime50":kind[i]==13?"csio":kind[i]==14?"btimer":kind[i]==15?"dma":"fire",
+                    kind[i]==0?"timer":kind[i]==3?"tmrbank":kind[i]==1?"dicr":kind[i]==4?"cpucom":kind[i]==5?"imgproc":kind[i]==6?"rescon":kind[i]==7?"subcpu":kind[i]==8?"cap":kind[i]==9?"usb":kind[i]==10?"sdhc":kind[i]==11?"prime43":kind[i]==12?"prime50":kind[i]==13?"csio":kind[i]==14?"btimer":kind[i]==15?"dma":kind[i]==16?"vd":"fire",
                     handler, lev[i], rd32(e, e->regs[15]));
         }
         return;
@@ -2539,6 +2575,7 @@ static inline __attribute__((always_inline)) void frn_deliver_impl(CPUFRNState *
         if ((db & K10D_DEV_IRQ_BTM_ANY) && (frn_btm_irq(e, 0) || frn_btm_irq(e, 1))) m |= DS_BTM;
         if ((db & K10D_DEV_IRQ_GDMA) && (frn_gdma_irq(e, 0) || frn_gdma_irq(e, 1) || frn_gdma_irq(e, 2))) m |= DS_GDMA;
     }
+    if (unlikely(frn_vd_period != 0) && frn_vd_irq()) m |= DS_VD;
     if (unlikely(m)) frn_deliver_slow(e, m);
 }
 static inline __attribute__((always_inline)) void frn_deliver(CPUFRNState *e) { frn_deliver_impl(e, 0); }
