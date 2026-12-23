@@ -80,9 +80,26 @@ static void cap_init_srgb_lut(void)
 static uint8_t *cap_sdram_ptr(uint32_t addr, uint32_t len)
 {
     if (!k10d_host_sdram) return NULL;
-    uint32_t off = addr & 0x0fffffffu;
-    if (off >= CAP_SDRAM_SIZE || len > CAP_SDRAM_SIZE - off) return NULL;
-    return k10d_host_sdram + off;
+    /*
+     * Real Milbeaut M-4 PRIME DMA registers hold 30-bit physical SDRAM offsets
+     * (0x00000000..0x0fffffff), NOT unmasked FR30 CPU virtual addresses
+     * (0x80000000..0x8fffffff). Every stock DMA address setter masks with
+     * 0x3ffffff0 (or 0x3fffffff for 0x40128104):
+     *   - img_engine_400d_set_reg_0024/0028 (0x1044d192, 0x1044d1b6)
+     *   - prime_sensor_fe_set_reg_8104/8204/8208/820c (0x1044d734..0x1044d96e)
+     *   - prime_jpeg_dma_1045302c/3050/3074/30cc (0x1045302c..0x104530cc)
+     *   - prime_isp_sub_27a8_driver 0x4009000c/0010 (0x3ffffff0)
+     * Reject any out-of-range / unmasked address (>= 256 MiB SDRAM).
+     */
+    if (addr >= CAP_SDRAM_SIZE || len > CAP_SDRAM_SIZE - addr) {
+        if (cap_log) {
+            fprintf(stderr,
+                    "[cap] STRICT: DMA addr 0x%08x (len %u) outside 256 MiB physical SDRAM\n",
+                    addr, len);
+        }
+        return NULL;
+    }
+    return k10d_host_sdram + addr;
 }
 
 static uint8_t *cap_bank(uint32_t a, uint32_t *off, uint8_t **wr_out)
@@ -428,8 +445,8 @@ static void cap_raw_exec(void)
 {
     uint32_t w    = b_rd16(bank_4009, 0x0008u) & 0x1fe0u;
     uint32_t h    = b_rd16(bank_4009, 0x000au) & 0x0ffeu;
-    uint32_t msa  = b_rd32(bank_4009, 0x000cu) & 0x3ffffff0u;
-    uint32_t mda  = b_rd32(bank_4009, 0x0010u) & 0x3ffffff0u;
+    uint32_t msa  = b_rd32(bank_4009, 0x000cu);
+    uint32_t mda  = b_rd32(bank_4009, 0x0010u);
     uint32_t clmt = b_rd32(bank_4009, 0x0030u) & 0x03ffffc0u;
     uint16_t init = b_rd16(bank_4009, 0x0014u) & 0x03ffu;
     uint16_t ctrl = b_rd16(bank_4009, 0x0002u);
@@ -516,8 +533,43 @@ static void cap_jpg_err(j_common_ptr c)
     siglongjmp(((CapJerr *)c->err)->jb, 1);
 }
 
+static int cap_jpg_huffman_loaded(void)
+{
+    /*
+     * Stock initialize_white_balance_tables (0x10500964) loads all 4 standard
+     * Annex K Huffman tables into 0x40030200..0x400303d1 via
+     * prime_jpeg_core_104536e2 (0x104536e2, cases 4..11) on every encode.
+     * Verify all 4 bit-length count tables (Luma DC/AC, Chroma DC/AC) are non-zero.
+     */
+    static const uint32_t offs[4] = { 0x0200u, 0x0220u, 0x0300u, 0x0320u };
+    for (int t = 0; t < 4; t++) {
+        uint32_t sum = 0;
+        for (uint32_t i = 0; i < 16u; i++) {
+            sum += bank_4003[offs[t] + i];
+        }
+        if (sum == 0) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 static void cap_jpg_encode(void)
 {
+    /* Clear output byte count first so a rejected/failed encode never leaks stale length */
+    bank_4003[0x000bu] = 0;
+    bank_4003[0x000cu] = 0;
+    bank_4003[0x000du] = 0;
+    wr_4003[0x000bu] = wr_4003[0x000cu] = wr_4003[0x000du] = 1;
+
+    if (!cap_jpg_huffman_loaded()) {
+        if (cap_log) {
+            fprintf(stderr,
+                    "[cap] STRICT: JPEG encode rejected — Huffman tables 0x40030200..0x4003032f not loaded\n");
+        }
+        return;
+    }
+
     uint32_t dma_w = b_rd16(bank_4003, 0x0f04u);
     uint32_t dma_h = b_rd16(bank_4003, 0x0f06u);
     uint32_t ystr  = b_rd16(bank_4003, 0x0f02u);
@@ -853,8 +905,30 @@ int k10d_cap_write8(uint32_t a, uint32_t v, uint32_t pc, FILE *log)
         return 1;
     }
     b[off] = (uint8_t)v;
-    /* JPEG core start: 0x40030001 <- 1 */
+    /*
+     * JPEG core start: 0x40030001 <- 1.
+     * Stock encode (configure_sensor_readout_params_10500602 @ 0x10500602),
+     * decode (configure_and_start_sensor_readout @ 0x1050133c), and
+     * AnalyzeMarker (sensor_sync_ctx.c:58,76) all enable:
+     *   1. JPEG IF ready: 0x40030400 & 0xc000 == 0xc000
+     *      (prime_jpeg_if_set_bit14 @ 0x104530f0, polled by 0x1045312e)
+     *   2. Both JPEG DMA channels: 0x40030f00 & 0x4000 and 0x40030f20 & 0x4000
+     *      (prime_jpeg_dma_10452b14 @ 0x10452b14)
+     * Without these enables on real silicon the codec DMA cannot move data.
+     */
     if (a == 0x40030001u && (v & 1u)) {
+        uint16_t jif = b_rd16(bank_4003, 0x0400u);
+        uint16_t dma0 = b_rd16(bank_4003, 0x0f00u);
+        uint16_t dma2 = b_rd16(bank_4003, 0x0f20u);
+        if ((jif & 0xc000u) != 0xc000u || !(dma0 & 0x4000u) || !(dma2 & 0x4000u)) {
+            if (cap_log) {
+                fprintf(log ? log : stderr,
+                        "[cap] STRICT: JPEG start ignored (0x40030400=0x%04x "
+                        "0x40030f00=0x%04x 0x40030f20=0x%04x pc=0x%08x)\n",
+                        jif, dma0, dma2, pc);
+            }
+            return 1;
+        }
         jpg_cd = 15000;
         if (cap_log) {
             fprintf(log ? log : stderr,
@@ -945,9 +1019,26 @@ int k10d_cap_write16(uint32_t a, uint32_t v, uint32_t pc, FILE *log)
     if (a == 0x400d0002u && (val & 0x0003u) == 0x0001u && (b_rd16(bank_400d, 0x0004u) & 0x8000u)) {
         deint_cd = 15000;
     }
-    /* 0x4010/0x40128 (B2Y Bayer->YCbCr develop, vec 34): 0x40128100 bit 14 while 0x40128002 & 0x0300 */
+    /*
+     * 0x4010/0x40128 (B2Y Bayer->YCbCr develop, vec 34):
+     * Stock ae_spi_transfer.c:415-417 & :676-678 always enable B2Y output DMA
+     * (prime_sensor_fe_set_reg_8200 @ 0x1044d882 -> 0x40128200 = 0x4000) and
+     * B2Y ISP/LUT core (prime_b2y_lut_set_reg_0000 @ 0x1044e20c -> 0x40100000 = 0x0040)
+     * before triggering input DMA (0x40128100 bit 14) with 0x40128002 & 0x0300.
+     */
     if (a == 0x40128100u && (val & 0x4000u) && (b_rd16(bank_4012, 0x8002u) & 0x0300u)) {
-        b2y_cd = 15000;
+        uint16_t out_en = b_rd16(bank_4012, 0x8200u);
+        uint16_t isp_en = b_rd16(bank_4010, 0x0000u);
+        if (!(out_en & 0x4000u) || !(isp_en & 0x0040u)) {
+            if (cap_log) {
+                fprintf(log ? log : stderr,
+                        "[cap] STRICT: B2Y start ignored (0x40128200=0x%04x "
+                        "0x40100000=0x%04x pc=0x%08x)\n",
+                        out_en, isp_en, pc);
+            }
+        } else {
+            b2y_cd = 15000;
+        }
     }
     /* 0x40090000 (RAW PEF lossless Huffman codec, vec 41): 0x40090002 bit 14 while 0x40090004 & 0x8000 */
     if (a == 0x40090002u && (val & 0x4000u) && (b_rd16(bank_4009, 0x0004u) & 0x8000u)) {
