@@ -19,6 +19,7 @@
 #include "qemu/timer.h"
 #include "cpu.h"
 #include "k10d_display.h"
+#include "k10d_rtc.h"
 #include "k10d_sd.h"
 #include "k10d_sound.h"
 #include "hw/block/flash.h"
@@ -824,6 +825,7 @@ static void k10d_init(MachineState *machine)
     memory_region_init_ram(blk5c, NULL, "k10d.blk5c", 0x00100000, &error_fatal);
     memory_region_add_subregion(sysmem, 0x5c000000, blk5c);
     k10d_host_blk5c = memory_region_get_ram_ptr(blk5c);
+    k10d_rtc_init(sysmem);
     /* 0x5c002000-0x5c00203f is a bank of four reload timers (firmware timer class,
      * vtable 0x105a05a0), not OSDC status. Their behavior is modeled in
      * target/frn/op_helper.c (frn_tmr_*); here they are plain RAM in blk5c. */
