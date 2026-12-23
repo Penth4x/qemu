@@ -22,6 +22,7 @@
 #include "system/memory.h"
 #include "hw/frn/k10d_companion.h"
 #include "hw/frn/k10d_usb.h"
+#include "hw/frn/k10d_sd.h"
 #include "hw/frn/frn_env.h"   /* last: caches every getenv */
 
 /* Direct host access to the board's plain-RAM regions (hw/frn/k10d.c sets these). The
@@ -64,10 +65,7 @@ void frn_etr_hw(int w, uint32_t a, uint32_t v);      /* FRN_ETRACE hardware stor
 void frn_etr_frame(int n, uint32_t h);               /* FRN_ETRACE FRAME record (below) */
 int k10d_frames_tick(long ic, uint64_t *hash_out);   /* hw/frn/k10d_display.c (FRN_FRAMES) */
 int k10d_frames_final(long ic, uint64_t *hash_out);  /* hw/frn/k10d_display.c: the screen at exit */
-int  k10d_sd_read_cmd_fresh(void);                   /* hw/frn/k10d_sd.c: SDHC command/DMA ordering */
-void k10d_sd_clear_read_fresh(void);
-int  k10d_sd_write_cmd_fresh(void);
-void k10d_sd_clear_write_fresh(void);
+/* k10d_sd_* declarations come from hw/frn/k10d_sd.h */
 static CPUFRNState *k10d_img_env;
 static uint32_t k10d_img_ram16(uint32_t a) { return cpu_lduw_be_data(k10d_img_env, a); }
 static uint32_t k10d_img_ram32(uint32_t a) { return cpu_ldl_be_data(k10d_img_env, a); }
@@ -2334,13 +2332,14 @@ static inline __attribute__((always_inline)) void frn_fire_tick(CPUFRNState *e)
 /*
  * Legacy synthetic periodic IRQ firer for vectors not yet wired to their true
  * hardware peripherals (originally mislabelled as free-run / base timers):
- *   - vec 48 (0x1d, MB86S02 USB HDC): REMOVED here, now driven by k10d_usb_irq48().
- *   - vec 43 (0x1b, PRIME 0x401c0000), vec 49 (0x1e, SDHCI 0x67000000),
- *     vec 50 (0x1f, PRIME 0x4004/4005/4007), vec 53 (0x22, imaging_irq_mux50,
- *     masked 0x1f at boot): remaining until their real hardware IRQ commits land.
+ *   - vec 48 (0x1d, MB86S02 USB HDC): REMOVED, driven by k10d_usb_irq48().
+ *   - vec 49 (0x1e, SDHCI 0x67000000): REMOVED, driven by k10d_sd_irq49().
+ *   - vec 43 (0x1b, PRIME 0x401c0000), vec 50 (0x1f, PRIME 0x4004/4005/4007),
+ *     vec 53 (0x22, imaging_irq_mux50, masked 0x1f at boot): remaining until
+ *     their real hardware IRQ commit lands.
  */
-#define FRN_AUTOTIMER_N 4
-static const uint32_t frn_autotimer_vec[FRN_AUTOTIMER_N] = { 43, 49, 50, 53 };   /* vec56 = timer bank, modeled (frn_tmr_*) */
+#define FRN_AUTOTIMER_N 3
+static const uint32_t frn_autotimer_vec[FRN_AUTOTIMER_N] = { 43, 50, 53 };   /* vec56 = timer bank, modeled (frn_tmr_*) */
 static uint32_t frn_autotimer_div[FRN_AUTOTIMER_N];
 static uint8_t  frn_autotimer_pending[FRN_AUTOTIMER_N];
 static long frn_autotimer_period = 200000;
@@ -2374,7 +2373,7 @@ enum {
     DS_TMR = 1u << 5, DS_CPUCOM = 1u << 6, DS_SUBCPU = 1u << 7, DS_IMG = 1u << 8, DS_RC0 = 1u << 9,
     DS_RC1 = 1u << 10, DS_C34 = 1u << 11, DS_C36 = 1u << 12, DS_C37 = 1u << 13, DS_C38 = 1u << 14,
     DS_C41 = 1u << 15, DS_C42 = 1u << 16, DS_C44 = 1u << 17, DS_C47 = 1u << 18,
-    DS_USB = 1u << 19,
+    DS_USB = 1u << 19, DS_SD = 1u << 20,
 };
 static int cpucom_attn = 0;      /* companion-CPU attention line (vector 31), latched until delivered */
 static int subcpu_rel_irq = 0;   /* companion capture sync line (vector 30), latched until delivered */
@@ -2416,6 +2415,7 @@ static void __attribute__((noinline)) frn_deliver_slow(CPUFRNState *e, uint32_t 
     if (m & DS_C44)    { lev[n] = frn_icr(e, 0x45c) & 0x1F; vec[n] = 44; kind[n] = 8; n++; }
     if (m & DS_C47)    { lev[n] = frn_icr(e, 0x45f) & 0x1F; vec[n] = 47; kind[n] = 8; n++; }
     if (m & DS_USB)    { lev[n] = frn_icr(e, 0x460) & 0x1F; vec[n] = 48; kind[n] = 9; n++; }
+    if (m & DS_SD)     { lev[n] = frn_icr(e, 0x461) & 0x1F; vec[n] = 49; kind[n] = 10; n++; }
     if (n == 0) return;
     /* insertion sort ascending by level (highest priority = lowest number first) */
     for (int i = 1; i < n; i++) {
@@ -2467,7 +2467,7 @@ static void __attribute__((noinline)) frn_deliver_slow(CPUFRNState *e, uint32_t 
         if (frn_tr_irq) {
             fprintf(frn_tr_out, "[irq] vec%-2u %-9s -> 0x%08x  ilm->%-2u  "
                     "from 0x%08x\n", vec[i],
-                    kind[i]==0?"timer":kind[i]==3?"tmrbank":kind[i]==1?"dicr":kind[i]==2?"watch-cnt":kind[i]==4?"cpucom":kind[i]==5?"imgproc":kind[i]==6?"rescon":kind[i]==9?"usb":kind[i]>=30?"autotmr":"fire",
+                    kind[i]==0?"timer":kind[i]==3?"tmrbank":kind[i]==1?"dicr":kind[i]==2?"watch-cnt":kind[i]==4?"cpucom":kind[i]==5?"imgproc":kind[i]==6?"rescon":kind[i]==9?"usb":kind[i]==10?"sdhc":kind[i]>=30?"autotmr":"fire",
                     handler, lev[i], rd32(e, e->regs[15]));
         }
         return;
@@ -2526,6 +2526,8 @@ static inline __attribute__((always_inline)) void frn_deliver_impl(CPUFRNState *
     }
     /* MB86S02 USB 2.0 HDC (hw/frn/k10d_usb.c): opt-in (FRN_USB_SOCK), vector 48, ICR32 (0x460). */
     if (unlikely(k10d_usb_active) && k10d_usb_irq48()) m |= DS_USB;
+    /* SDHCI Slot 1 (0x67000000, hw/frn/k10d.c): level-triggered vector 49, ICR33 (0x461). */
+    if (k10d_sd_irq49()) m |= DS_SD;
     if (unlikely(m)) frn_deliver_slow(e, m);
 }
 static inline __attribute__((always_inline)) void frn_deliver(CPUFRNState *e) { frn_deliver_impl(e, 0); }
@@ -2808,6 +2810,7 @@ static void frn_dev_tick(CPUFRNState *env)
     }
     k10d_cpucom_tick();                               /* timed companion-CPU messages */
     if (unlikely(k10d_usb_active)) k10d_usb_tick();   /* opt-in MB86S02 USB socket poll */
+    k10d_sd_tick();                                   /* SDHCI card-eject transition poll */
 }
 /* FRN_JIT: frn_dev_tick with the capture model's no-op ticks skipped (k10d_cap_tick_lean) */
 static void frn_dev_tick_lean(CPUFRNState *env)
@@ -2819,6 +2822,7 @@ static void frn_dev_tick_lean(CPUFRNState *env)
     }
     k10d_cpucom_tick();
     if (unlikely(k10d_usb_active)) k10d_usb_tick();
+    k10d_sd_tick();
 }
 
 /* FRN_ENDSTATE=path: at the FRN_MAXINSN stop, write both CPUs' registers and an FNV-1a hash of every

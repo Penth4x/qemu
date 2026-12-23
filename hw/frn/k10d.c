@@ -351,11 +351,83 @@ static uint8_t frn_sd_present_bits(void)
     return st == 2 ? (k10d_sd_write_protected() ? 0xf7 : 0xff) : st == 1 ? 0xf7 : 0xf2;
 }
 
-/* Interrupt status (+0x30) is synthesised in the read path because the write handler
- * clears 0x28-0x33: command-complete / transfer-complete (bits 0-1) toggle on each
- * poll so sdhc_wait_int_status catches them, buffer-read-ready (bit 5) is always set,
- * error interrupt (bit 15) stays clear (an earlier reading of +0x30 as a video
- * frame-sync register was wrong). */
+/*
+ * SDHCI Slot 1 (0x67000000) latched interrupt status registers (SDHCI 2.00 + stock
+ * sdhc_regs.c @ 0x1044b32c..0x1044b50a, reset_sdhc_controller_regs @ 0x1044898a,
+ * sdhc_ctrl_irq_handler @ 0x1044796c, sdhc_ctrl_set_card_irq_enable @ 0x10447bdc):
+ *   +0x30/+0x31 normal_int_status  (W1C & 0x81ff: b0 CMD_DONE, b1 XFER_DONE, b6 CARD_INS, b7 CARD_REM, b15 ERR)
+ *   +0x32/+0x33 error_int_status   (W1C & 0x01ff: b0..3 CMD err, b4..6 DAT err, b7 cur-lim, b8 ACMD12)
+ *   +0x34/+0x35 normal_int_stat_en (& 0x81ff)
+ *   +0x36/+0x37 error_int_stat_en  (& 0x01ff)
+ *   +0x38/+0x39 normal_int_sig_en  (& 0x81ff; stock enables 0x00c0 = Card Insert/Remove)
+ *   +0x3a/+0x3b error_int_sig_en   (& 0x01ff; stock disables 0x0000 = errors polled)
+ * Level-triggered IRQ -> FR30 Vector 49 (ICR33 @ 0x461, irq_idx 0x1e).
+ */
+static uint16_t p67_norm_st = 0;
+static uint16_t p67_err_st  = 0;
+static int p67_last_present = -1;
+static int p67_eject_configured = -1;
+static uint32_t p67_tick_div = 0;
+
+static void frn_sd_check_cd(void)
+{
+    int cur = (frn_sd_present_bits() & 0x01u) ? 1 : 0;
+    if (p67_last_present < 0) {
+        p67_last_present = cur;
+        return;
+    }
+    if (cur != p67_last_present) {
+        p67_last_present = cur;
+        uint16_t norm_en = ((uint16_t)frn_p67[0x34] << 8) | frn_p67[0x35];
+        if (!cur) {
+            if (norm_en & 0x0080u) {
+                p67_norm_st |= 0x0080u; /* Card Removal Interrupt */
+            }
+            if (getenv("FRN_SD_LOG") || getenv("FRN_LOG_P67")) {
+                fprintf(stderr, "[sd] card removed -> p67_norm_st=0x%04x (stat_en=0x%04x sig_en=0x%04x)\n",
+                        p67_norm_st, norm_en, ((uint16_t)frn_p67[0x38] << 8) | frn_p67[0x39]);
+            }
+        } else {
+            if (norm_en & 0x0040u) {
+                p67_norm_st |= 0x0040u; /* Card Insertion Interrupt */
+            }
+        }
+    }
+}
+
+void k10d_sd_tick(void)
+{
+    if (p67_eject_configured < 0) {
+        p67_eject_configured = getenv("FRN_SD_EJECT_MS") ? 1 : 0;
+    }
+    if (!p67_eject_configured) {
+        return;
+    }
+    if ((++p67_tick_div & 0x0fffu) == 0u) {
+        frn_sd_check_cd();
+    }
+}
+
+int k10d_sd_irq49(void)
+{
+    if ((p67_norm_st | p67_err_st) == 0u) {
+        return 0;
+    }
+    uint16_t norm_en  = ((uint16_t)frn_p67[0x34] << 8) | frn_p67[0x35];
+    uint16_t err_en   = ((uint16_t)frn_p67[0x36] << 8) | frn_p67[0x37];
+    uint16_t norm_sig = ((uint16_t)frn_p67[0x38] << 8) | frn_p67[0x39];
+    uint16_t err_sig  = ((uint16_t)frn_p67[0x3a] << 8) | frn_p67[0x3b];
+    if ((p67_norm_st & norm_en & norm_sig & 0x01ffu) != 0u) {
+        return 1;
+    }
+    if ((p67_err_st & err_en & err_sig & 0x01ffu) != 0u) {
+        return 1;
+    }
+    return 0;
+}
+
+/* Interrupt status (+0x30) combines polled command/transfer/buffer readiness with
+ * real latched W1C card-detect (bits 6-7) and error summary (bit 15 = p67_err_st != 0). */
 /* FRN_P67_371A_DG diagnostic flag: set true while a 0x371a command txn is in flight
  * (see the 0x30 read handler + the 0x0e command-write handler). */
 int frn_p67_371a_dg = 0;
@@ -384,12 +456,16 @@ static uint64_t frn_p67_read(void *opaque, hwaddr off, unsigned size)
         fprintf(stderr, "[p67rd] off 0x%03x sz%u = 0x%0*llx\n",
                 (unsigned)off, size, size * 2, (unsigned long long)rv);
     }
-    if (off <= 0x25 && off + size > 0x25) frn_p67[0x25] = frn_sd_present_bits();
+    if (off <= 0x25 && off + size > 0x25) {
+        frn_sd_check_cd();
+        frn_p67[0x25] = frn_sd_present_bits();
+    }
     if (off <= 0x31 && off + size > 0x30) {
+        frn_sd_check_cd();
         static uint32_t frame;
         frame++;
         /* bit 15 = SDHCI error interrupt: sdhc_error_interrupt_pending FUN_1044b35e
-         * fails every command while it is set. Clear unless FRN_P67_READY forces it. */
+         * fails every command while it is set. Clear unless FRN_P67_READY or p67_err_st sets it. */
         static int ready = -1;
         if (ready < 0) ready = getenv("FRN_P67_READY") ? 0x8000 : 0;
         /* bits 0-1 command/transfer complete (toggled per poll), bit 5 buffer read
@@ -398,11 +474,19 @@ static uint64_t frn_p67_read(void *opaque, hwaddr off, unsigned size)
         if (k10d_sd_present())           /* image-backed card: real buffer-ready bits */
             sync = (uint16_t)ready | ((frame & 1) ? 0x0003 : 0x0000)
                  | (k10d_sd_read_ready() ? 0x0020 : 0) | (k10d_sd_write_ready() ? 0x0010 : 0);
+        /* Merge real latched W1C status bits (Card Insert/Remove bits 6-7, CMD/XFER) and error summary */
+        sync |= (p67_norm_st & 0x01ffu);
+        if (p67_err_st & 0x01ffu) sync |= 0x8000u;
         /* FRN_P67_371A_DG (diagnostic): raise the error interrupt during CMD55, so the
          * card does not answer APP_CMD and sd_card_init_worker takes the MMC init table. */
         if (frn_p67_371a_dg) sync |= 0x8000;
         frn_p67[0x30] = sync >> 8;
         frn_p67[0x31] = sync & 0xff;
+    }
+    if (off <= 0x33 && off + size > 0x32) {
+        uint16_t es = p67_err_st & 0x01ffu;
+        frn_p67[0x32] = es >> 8;
+        frn_p67[0x33] = es & 0xff;
     }
     /* 0x67000020 = SDHCI buffer data port: data-transfer commands are read from it word by
      * word (sdhc_read_buffer FUN_104499ca). The data depends on the command (last write to
@@ -429,8 +513,28 @@ static void frn_p67_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
       if (wl && off < 0x40) fprintf(stderr, "[p67wr] off 0x%03x sz%u = 0x%0*llx\n",
           (unsigned)off, size, size*2, (unsigned long long)val); }
     if (off == 0x20 && size == 4 && k10d_sd_data_write32((uint32_t)val)) return;   /* card data */
+    /* W1C interrupt status registers (+0x30/+0x32) and software reset (+0x2f) */
+    if (off == 0x30 && size == 2) {
+        p67_norm_st &= ~(uint16_t)(val & 0x81ffu);
+        frn_p67[0x30] = p67_norm_st >> 8;
+        frn_p67[0x31] = p67_norm_st & 0xff;
+        return;
+    }
+    if (off == 0x32 && size == 2) {
+        p67_err_st &= ~(uint16_t)(val & 0x01ffu);
+        frn_p67[0x32] = p67_err_st >> 8;
+        frn_p67[0x33] = p67_err_st & 0xff;
+        return;
+    }
     for (unsigned i = 0; i < size; i++) {
         frn_p67[(off + size - 1 - i) & 0xfff] = (val >> (8 * i)) & 0xff;
+    }
+    if (off <= 0x2f && off + size > 0x2f) {
+        uint8_t rst = frn_p67[0x2f];
+        if (rst & 0x01u) { p67_norm_st = 0; p67_err_st = 0; }
+        if (rst & 0x02u) { p67_err_st &= ~0x000fu; }
+        if (rst & 0x04u) { p67_err_st &= ~0x0070u; }
+        frn_p67[0x2f] = 0; /* software reset self-clears immediately */
     }
     /* SD command response. Writing the command register (+0x0E) issues the command whose
      * argument is at +0x08; the response lands in +0x10..+0x1C (sdhc_latch_response copies
@@ -492,13 +596,36 @@ static void frn_p67_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
               if (ri == 17 || ri == 18) frn_dma_d60_flush_read(de);
               if (ri == 24 || ri == 25) frn_dma_d60_flush_write(de);
           } }
+        /* Latch real SDHCI command/transfer completion (and optional FRN_SD_ERR fault injection) */
+        {
+            uint16_t norm_en = ((uint16_t)frn_p67[0x34] << 8) | frn_p67[0x35];
+            uint16_t err_en  = ((uint16_t)frn_p67[0x36] << 8) | frn_p67[0x37];
+            uint16_t done_bits = 0x0001u | ((cmd & 0x20u) ? 0x0002u : 0u);
+            p67_norm_st |= (done_bits & norm_en);
+            /* Optional fault injection FRN_SD_ERR=<hex_mask>[,<cmd_idx>]: inject SDHCI +0x32
+             * error bits (e.g. 0x0001 CMD timeout, 0x0020 DATA CRC) on command execution. */
+            static int err_init = 0;
+            static uint16_t err_mask = 0;
+            static int err_cmd = -1;
+            if (!err_init) {
+                err_init = 1;
+                const char *es = getenv("FRN_SD_ERR");
+                if (es && *es) {
+                    char *ep = NULL;
+                    err_mask = (uint16_t)(strtoul(es, &ep, 0) & 0x01ffu);
+                    if (ep && *ep == ',') {
+                        err_cmd = (int)strtol(ep + 1, NULL, 0);
+                    }
+                }
+            }
+            if (err_mask && (err_cmd < 0 || (cmd >> 8) == err_cmd)) {
+                p67_err_st |= (err_mask & err_en);
+            }
+        }
     }
     frn_p67[0x24] = 0x01; frn_p67[0x25] = frn_sd_present_bits();
     frn_p67[0x26] = 0x0f; frn_p67[0x27] = 0x00;
-    for (int b = 0x28; b < 0x34; b++) {
-        frn_p67[b] = 0;
-    }
-    frn_p67[0x2d] |= 0x02;
+    frn_p67[0x2d] |= 0x02; /* internal clock stable */
 }
 static const MemoryRegionOps frn_p67_ops = {
     .read = frn_p67_read,
