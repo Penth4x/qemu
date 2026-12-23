@@ -61,6 +61,16 @@ static int sd_open(void)
 
 int k10d_sd_present(void) { return sd_open(); }
 
+int k10d_sd_write_protected(void)
+{
+    static int wp = -1;
+    if (wp < 0) {
+        const char *e = getenv("FRN_SD_WP");
+        wp = (e && e[0] && e[0] != '0') ? 1 : 0;
+    }
+    return wp;
+}
+
 /* 136-bit register (16 bytes, MSB first, byte 15 = CRC) -> SDHCI response regs. */
 static void put_r2(uint8_t *resp, const uint8_t reg[16])
 {
@@ -182,6 +192,11 @@ int k10d_sd_command(uint16_t cmd, uint32_t arg, uint8_t *resp, uint32_t blksize)
              read_cmd_fresh = 1;
              load_block(); put_r1(resp, R1); break;
     case 24: case 25:
+             if (k10d_sd_write_protected()) {
+                 wr_active = 0; rd_active = 0; write_cmd_fresh = 0;
+                 put_r1(resp, R1 | 0x04000000u); /* R1 WP_VIOLATION (bit 26) */
+                 break;
+             }
              xfer_addr = arg; wr_multi = idx == 25; wr_active = 1; rd_active = 0;
              write_cmd_fresh = 1;
              buf_len = blklen; buf_pos = 0; put_r1(resp, R1); break;
@@ -215,7 +230,7 @@ int k10d_sd_data_read32(uint32_t *v)
 /* 32-bit write of the buffer port during CMD24/25. */
 int k10d_sd_data_write32(uint32_t v)
 {
-    if (!sd_open() || !wr_active) return 0;
+    if (!sd_open() || !wr_active || k10d_sd_write_protected()) return 0;
     buf[buf_pos] = v >> 24; buf[buf_pos + 1] = v >> 16; buf[buf_pos + 2] = v >> 8; buf[buf_pos + 3] = v;
     buf_pos += 4;
     if (buf_pos >= buf_len) {

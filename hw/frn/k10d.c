@@ -347,7 +347,7 @@ static uint8_t frn_sd_present_bits(void)
         if (t0 < 0) t0 = now;
         if (now - t0 >= eject_ms) return 0xf2;
     }
-    return st == 2 ? 0xff : st == 1 ? 0xf7 : 0xf2;
+    return st == 2 ? (k10d_sd_write_protected() ? 0xf7 : 0xff) : st == 1 ? 0xf7 : 0xf2;
 }
 
 /* Interrupt status (+0x30) is synthesised in the read path because the write handler
@@ -545,35 +545,100 @@ static const MemoryRegionOps frn_wc_ops = {
 
 
 
-/* 0x401c0000 SD card door / card detect controller.
- * Status registers (0x106/0x126) always return 0x00 (door closed, no card). */
-static uint8_t frn_sdcard_mem[0x200];
-static uint64_t frn_sdcard_read(void *opaque, hwaddr off, unsigned size)
+/* 0x66000000 = SDHCI slot 0 (unpopulated on K10D PCB; ROM table 0x105a1888 entry 0:
+ * mmio=0x66000000, irq=0x3f, reg_svc=0xa0, gpio_svc=0x6f; touched at +0x38 by
+ * sdhc_disable_int_signal @ 0x1044b43a). Persists register writes and reports an empty
+ * stable slot (present_state +0x24 = 0x01f20f00: bit 17 stable, bit 16 card inserted = 0). */
+static uint8_t frn_p66[0x1000];
+static uint64_t frn_p66_read(void *opaque, hwaddr off, unsigned size)
 {
-    /* Status registers: 0x00 by default; FRN_SDDOOR=<value> overrides (experiment: which bit is card-present) */
-    if ((off == 0x106 || off == 0x126) && size <= 2) {
-        static int init; static long v;
-        if (!init) { const char *s = getenv("FRN_SDDOOR"); v = s ? strtol(s, NULL, 0) : 0; init = 1; }
-        return v;
+    frn_p66[0x24] = 0x01; frn_p66[0x25] = 0xf2;
+    frn_p66[0x26] = 0x0f; frn_p66[0x27] = 0x00;
+    uint64_t v = 0;
+    for (unsigned i = 0; i < size; i++) {
+        v = (v << 8) | frn_p66[(off + i) & 0xfff];
     }
-    if (size == 1) return frn_sdcard_mem[off];
-    if (size == 2) return (frn_sdcard_mem[off] << 8) | frn_sdcard_mem[off+1];
-    if (size == 4) return (frn_sdcard_mem[off] << 24) | (frn_sdcard_mem[off+1] << 16) |
-                          (frn_sdcard_mem[off+2] << 8) | frn_sdcard_mem[off+3];
+    return v;
+}
+static void frn_p66_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+{
+    for (unsigned i = 0; i < size; i++) {
+        frn_p66[(off + size - 1 - i) & 0xfff] = (uint8_t)(val >> (8 * i));
+    }
+}
+static const MemoryRegionOps frn_p66_ops = {
+    .read = frn_p66_read,
+    .write = frn_p66_write,
+    .endianness = DEVICE_BIG_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 4,
+};
+
+/* 0x401c0000 = PRIME system/ASIC IRQ status & enable block (NOT SD card door):
+ * Derived from prime_sys_irq_driver.c @ 0x104528a6..0x10452930 and
+ * asic_irq_handlers.c @ 0x104faea6 (clock_rtc_handler):
+ *   +0x104 / +0x124 (16-bit BE, bits 0..1): W1C IRQ status (default 0)
+ *   +0x106 / +0x126 (16-bit BE, bits 0..1): R/W IRQ enable mask (ae_ev_offset_control_ops) */
+static uint8_t frn_prime_irq_mem[0x200];
+static uint16_t frn_prime_irq_stat0, frn_prime_irq_stat1;
+static uint16_t frn_prime_irq_mask0, frn_prime_irq_mask1;
+static uint64_t frn_prime_irq_read(void *opaque, hwaddr off, unsigned size)
+{
+    /* Optional legacy FRN_SDDOOR override if explicitly set in env */
+    static int sddoor_init; static int sddoor_has; static long sddoor_v;
+    if (!sddoor_init) {
+        const char *s = getenv("FRN_SDDOOR");
+        sddoor_has = (s && s[0]) ? 1 : 0;
+        sddoor_v = sddoor_has ? strtol(s, NULL, 0) : 0;
+        sddoor_init = 1;
+    }
+    if (size == 2) {
+        if (off == 0x104) return frn_prime_irq_stat0 & 3u;
+        if (off == 0x124) return frn_prime_irq_stat1 & 3u;
+        if (off == 0x106) return sddoor_has ? (uint64_t)(sddoor_v & 3u) : (frn_prime_irq_mask0 & 3u);
+        if (off == 0x126) return sddoor_has ? (uint64_t)(sddoor_v & 3u) : (frn_prime_irq_mask1 & 3u);
+        return (frn_prime_irq_mem[off] << 8) | frn_prime_irq_mem[off + 1];
+    }
+    if (size == 1) {
+        if (off == 0x105) return frn_prime_irq_stat0 & 3u;
+        if (off == 0x125) return frn_prime_irq_stat1 & 3u;
+        if (off == 0x107) return sddoor_has ? (uint64_t)(sddoor_v & 3u) : (frn_prime_irq_mask0 & 3u);
+        if (off == 0x127) return sddoor_has ? (uint64_t)(sddoor_v & 3u) : (frn_prime_irq_mask1 & 3u);
+        return frn_prime_irq_mem[off];
+    }
+    if (size == 4) {
+        return (frn_prime_irq_mem[off] << 24) | (frn_prime_irq_mem[off + 1] << 16) |
+               (frn_prime_irq_mem[off + 2] << 8) | frn_prime_irq_mem[off + 3];
+    }
     return 0;
 }
-static void frn_sdcard_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+static void frn_prime_irq_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
 {
-    if (size == 1) frn_sdcard_mem[off] = (uint8_t)val;
-    else if (size == 2) { frn_sdcard_mem[off] = (uint8_t)(val >> 8); frn_sdcard_mem[off+1] = (uint8_t)val; }
-    else if (size == 4) {
-        frn_sdcard_mem[off] = (uint8_t)(val >> 24); frn_sdcard_mem[off+1] = (uint8_t)(val >> 16);
-        frn_sdcard_mem[off+2] = (uint8_t)(val >> 8); frn_sdcard_mem[off+3] = (uint8_t)val;
+    if (size == 2) {
+        if (off == 0x104) { frn_prime_irq_stat0 &= (uint16_t)~(val & 3u); return; }
+        if (off == 0x124) { frn_prime_irq_stat1 &= (uint16_t)~(val & 3u); return; }
+        if (off == 0x106) { frn_prime_irq_mask0 = (uint16_t)(val & 3u); return; }
+        if (off == 0x126) { frn_prime_irq_mask1 = (uint16_t)(val & 3u); return; }
+        frn_prime_irq_mem[off] = (uint8_t)(val >> 8);
+        frn_prime_irq_mem[off + 1] = (uint8_t)val;
+        return;
+    }
+    if (size == 1) {
+        if (off == 0x105) { frn_prime_irq_stat0 &= (uint16_t)~(val & 3u); return; }
+        if (off == 0x125) { frn_prime_irq_stat1 &= (uint16_t)~(val & 3u); return; }
+        if (off == 0x107) { frn_prime_irq_mask0 = (uint16_t)(val & 3u); return; }
+        if (off == 0x127) { frn_prime_irq_mask1 = (uint16_t)(val & 3u); return; }
+        frn_prime_irq_mem[off] = (uint8_t)val;
+    } else if (size == 4) {
+        frn_prime_irq_mem[off] = (uint8_t)(val >> 24);
+        frn_prime_irq_mem[off + 1] = (uint8_t)(val >> 16);
+        frn_prime_irq_mem[off + 2] = (uint8_t)(val >> 8);
+        frn_prime_irq_mem[off + 3] = (uint8_t)val;
     }
 }
-static const MemoryRegionOps frn_sdcard_ops = {
-    .read = frn_sdcard_read,
-    .write = frn_sdcard_write,
+static const MemoryRegionOps frn_prime_irq_ops = {
+    .read = frn_prime_irq_read,
+    .write = frn_prime_irq_write,
     .endianness = DEVICE_BIG_ENDIAN,
     .valid.min_access_size = 1,
     .valid.max_access_size = 4,
@@ -760,13 +825,10 @@ static void k10d_init(MachineState *machine)
     memory_region_init_io(wc, NULL, &frn_wc_ops, NULL, "frn.watchcnt", 0x10);
     memory_region_add_subregion_overlap(sysmem, 0x40090000, wc, 1);
 
-    /* 0x401c0000 peripheral (SD card door / card detect controller).
-     * Boot trace: fw writes 0x3 to 0x401c0104/0x401c0124, then reads 0x401c0106/0x401c0126.
-     * Status register (0x106/0x126) bits: bit0=card present?, bit1=door open?
-     * Return 0x00 (all clear) = door closed, no card = good boot state. */
-    MemoryRegion *sdcard = g_new(MemoryRegion, 1);
-    memory_region_init_io(sdcard, NULL, &frn_sdcard_ops, NULL, "frn.sdcard", 0x200);
-    memory_region_add_subregion_overlap(sysmem, 0x401c0000, sdcard, 1);
+    /* 0x401c0000 PRIME system/ASIC IRQ status (+0x104/+0x124 W1C) & mask (+0x106/+0x126 R/W). */
+    MemoryRegion *prime_irq = g_new(MemoryRegion, 1);
+    memory_region_init_io(prime_irq, NULL, &frn_prime_irq_ops, NULL, "frn.prime_irq", 0x200);
+    memory_region_add_subregion_overlap(sysmem, 0x401c0000, prime_irq, 1);
 
     /* ROM window. The low 8 MiB is the main flash chip, an AMD-command-set 64 Mbit dual-boot part (8 x 8 KiB,
      * 126 x 64 KiB, 8 x 8 KiB; 16-bit big-endian bus; unlock 0x555/0x2AA). Its CFI boot-sector
@@ -842,6 +904,9 @@ static void k10d_init(MachineState *machine)
     MemoryRegion *blk66 = g_new(MemoryRegion, 1);
     memory_region_init_ram(blk66, NULL, "k10d.blk66", 0x00100000, &error_fatal);
     memory_region_add_subregion(sysmem, 0x66000000, blk66);
+    MemoryRegion *p66 = g_new(MemoryRegion, 1);
+    memory_region_init_io(p66, NULL, &frn_p66_ops, NULL, "frn.sdhc0", 0x1000);
+    memory_region_add_subregion_overlap(sysmem, 0x66000000, p66, 1);
     MemoryRegion *blk68 = g_new(MemoryRegion, 1);
     memory_region_init_ram(blk68, NULL, "k10d.blk68", 0x00100000, &error_fatal);
     memory_region_add_subregion(sysmem, 0x68000000, blk68);
