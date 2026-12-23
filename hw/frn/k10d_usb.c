@@ -16,11 +16,22 @@
  *   +0x78 EP1_CMD  (bits10..0=EP1 IN len)
  *   +0x80 EP2_CMD  (bits10..0=EP2 OUT len)
  *   +0x88 EP3_CMD  (bits10..0=EP3 IN len)
- *   +0xF0 F0       (USB device address)
- *   +0x100/+0x104  EP0 CTRL/STAT (OUT rdy=0x10 irq=0x20000, IN commit=0x04 irq=0x10000)
- *   +0x108/+0x10C  EP1 Bulk IN  CTRL/STAT (IN commit=0x08 irq=0x10000)
- *   +0x110/+0x114  EP2 Bulk OUT CTRL/STAT (OUT rdy=0x08 irq=0x10000)
- *   +0x118/+0x11C  EP3 Int  IN  CTRL/STAT (IN commit=0x04 irq=0x10000)
+ *   +0xF0 F0       (USB device address; hardware-managed on MB86S02)
+ *   +0x100/+0x104  EP0 CTRL/STAT (ROM ctrl idx0/2 @ 0x105b6ed4/0x105b6f1c,
+ *                  stat idx0/2 @ 0x105b70ac/0x105b70dc via SDRAM 0x80010610/0x80010624
+ *                  <- ROM 0x1001e308/0x1001e31c & usb_hdc_mgr_init @ 0x104aba3e:
+ *                  CTRL reset_val=0x00e70000, b0=IN_RST, b1=OUT_RST, b2(0x04)=STALL;
+ *                  STAT W0C set_mask=0x00e70000, OUT rdy/rel=0x10 irq=0x20000,
+ *                  IN commit=0x08 irq=0x10000 per usb_rx_ep_start_xfer @ 0x104ac69a)
+ *   +0x108/+0x10C  EP1 Bulk IN  CTRL/STAT (idx3 @ 0x105b6f64/0x105b710c:
+ *                  CTRL reset_val=0x00ff0000 b0=RST b1=STALL; STAT set_mask=0x00ff0000
+ *                  IN commit=0x04 irq=0x10000)
+ *   +0x110/+0x114  EP2 Bulk OUT CTRL/STAT (idx1 @ 0x105b6fac/0x105b713c:
+ *                  CTRL reset_val=0x00ff6000 b0=RST b1=STALL; STAT set_mask=0x00ff6000
+ *                  OUT rdy/rel=0x08 irq=0x10000)
+ *   +0x118/+0x11C  EP3 Int  IN  CTRL/STAT (idx4 @ 0x105b6ff4/0x105b716c:
+ *                  CTRL reset_val=0x00f70000 b0=RST b1=STALL; STAT set_mask=0x00ff0000
+ *                  IN commit=0x04 irq=0x10000)
  *   +0x180..+0x183 EP0 IN  FIFO (write 1/2/4B big-endian)
  *   +0x184..+0x187 EP1 IN  FIFO (write 1/2/4B big-endian)
  *   +0x18C..+0x18F EP3 IN  FIFO (write 1/2/4B big-endian)
@@ -485,62 +496,80 @@ static void k10d_usb_write(void *opaque, hwaddr off, uint64_t val, unsigned size
             fprintf(stderr, "[usb] F0 dev_addr = 0x%08x\n", v);
         }
         break;
-    case 0x100: /* EP0_CTRL (bit0=enable, bit1=stall) */
-        g_usb.ep_ctrl[0] = v;
-        if ((v & 0x02u) && g_usb.connected_sent) {
+    case 0x100: /* EP0_CTRL (ROM idx0/2: b0=IN_RST, b1=OUT_RST, b2=0x04 STALL) */
+        if (v & 0x01u) {
+            g_usb.ep0_in_len = 0;
+        }
+        if (v & 0x02u) {
+            g_usb.ep0_out_busy = 0;
+            g_usb.ep0_out_len = 0;
+            g_usb.ep0_out_pos = 0;
+            g_usb.ep_stat[0] &= ~0x00020010u;
+        }
+        g_usb.ep_ctrl[0] = v & ~0x03u;
+        if ((v & 0x04u) && g_usb.connected_sent) {
             usb_send_msg(USB_MSG_STALL, 0, NULL, 0);
-            g_usb.ep_ctrl[0] &= ~0x02u;
+            g_usb.ep_ctrl[0] &= ~0x04u;
         }
         break;
-    case 0x104: /* EP0_STAT */
+    case 0x104: /* EP0_STAT (ROM idx0/2: W0C set_mask=0x00e70000, OUT rel=0x10, IN commit=0x08) */
         /* W0C on IRQ flags (0x30000) */
         g_usb.ep_stat[0] = (g_usb.ep_stat[0] & ~0x00030000u) | (g_usb.ep_stat[0] & v & 0x00030000u);
         if (v & 0x10u) {
-            /* Release EP0 OUT packet buffer */
+            /* Release EP0 OUT packet buffer (idx0 status_masks[1] = 0x10) */
             g_usb.ep_stat[0] &= ~0x00020010u;
             g_usb.ep0_out_busy = 0;
             g_usb.ep0_out_len = 0;
             g_usb.ep0_out_pos = 0;
             usb_deliver_next_ep0();
         }
-        if (v & 0x04u) {
-            /* Commit EP0 IN packet to host (0-len sends ZLP) */
+        if (v & 0x08u) {
+            /* Commit EP0 IN packet to host (idx2 status_masks[1] = 0x08; 0-len sends ZLP) */
             usb_send_msg(USB_MSG_EP0_IN, 0, g_usb.ep0_in_buf, g_usb.ep0_in_len);
             if (g_usb.log_on) {
                 fprintf(stderr, "[usb] sent EP0_IN len=%u\n", g_usb.ep0_in_len);
             }
             g_usb.ep0_in_len = 0;
-            g_usb.ep_stat[0] &= ~0x04u;
+            g_usb.ep_stat[0] &= ~0x08u;
             g_usb.ep_stat[0] |= 0x00010000u; /* TX complete IRQ */
         }
         break;
-    case 0x108: /* EP1_CTRL (Bulk IN: bit0=enable, bit1=stall) */
-        g_usb.ep_ctrl[1] = v;
+    case 0x108: /* EP1_CTRL (Bulk IN, ROM idx3: b0=FIFO_RST, b1=0x02 STALL) */
+        if (v & 0x01u) {
+            g_usb.ep1_in_len = 0;
+        }
+        g_usb.ep_ctrl[1] = v & ~0x01u;
         if ((v & 0x02u) && g_usb.connected_sent) {
             usb_send_msg(USB_MSG_STALL, 1, NULL, 0);
             g_usb.ep_ctrl[1] &= ~0x02u;
         }
         break;
-    case 0x10c: /* EP1_STAT (Bulk IN) */
+    case 0x10c: /* EP1_STAT (Bulk IN, ROM idx3: W0C set_mask=0x00ff0000, IN commit=0x04) */
         g_usb.ep_stat[1] = (g_usb.ep_stat[1] & ~0x00010000u) | (g_usb.ep_stat[1] & v & 0x00010000u);
-        if (v & 0x08u) {
+        if (v & 0x04u) {
             usb_send_msg(USB_MSG_BULK_IN, 1, g_usb.ep1_in_buf, g_usb.ep1_in_len);
             if (g_usb.log_on) {
                 fprintf(stderr, "[usb] sent EP1 BULK_IN len=%u\n", g_usb.ep1_in_len);
             }
             g_usb.ep1_in_len = 0;
-            g_usb.ep_stat[1] &= ~0x08u;
+            g_usb.ep_stat[1] &= ~0x04u;
             g_usb.ep_stat[1] |= 0x00010000u;
         }
         break;
-    case 0x110: /* EP2_CTRL (Bulk OUT: bit0=enable, bit1=stall) */
-        g_usb.ep_ctrl[2] = v;
+    case 0x110: /* EP2_CTRL (Bulk OUT, ROM idx1: b0=FIFO_RST, b1=0x02 STALL) */
+        if (v & 0x01u) {
+            g_usb.ep2_out_busy = 0;
+            g_usb.ep2_out_len = 0;
+            g_usb.ep2_out_pos = 0;
+            g_usb.ep_stat[2] &= ~0x00010008u;
+        }
+        g_usb.ep_ctrl[2] = v & ~0x01u;
         if ((v & 0x02u) && g_usb.connected_sent) {
             usb_send_msg(USB_MSG_STALL, 2, NULL, 0);
             g_usb.ep_ctrl[2] &= ~0x02u;
         }
         break;
-    case 0x114: /* EP2_STAT (Bulk OUT) */
+    case 0x114: /* EP2_STAT (Bulk OUT, ROM idx1: W0C set_mask=0x00ff6000, OUT rel=0x08) */
         g_usb.ep_stat[2] = (g_usb.ep_stat[2] & ~0x00010000u) | (g_usb.ep_stat[2] & v & 0x00010000u);
         if (v & 0x08u) {
             g_usb.ep_stat[2] &= ~0x00010008u;
@@ -550,14 +579,17 @@ static void k10d_usb_write(void *opaque, hwaddr off, uint64_t val, unsigned size
             usb_deliver_next_ep2();
         }
         break;
-    case 0x118: /* EP3_CTRL (Int IN: bit0=enable, bit1=stall) */
-        g_usb.ep_ctrl[3] = v;
+    case 0x118: /* EP3_CTRL (Int IN, ROM idx4: b0=FIFO_RST, b1=0x02 STALL) */
+        if (v & 0x01u) {
+            g_usb.ep3_in_len = 0;
+        }
+        g_usb.ep_ctrl[3] = v & ~0x01u;
         if ((v & 0x02u) && g_usb.connected_sent) {
             usb_send_msg(USB_MSG_STALL, 3, NULL, 0);
             g_usb.ep_ctrl[3] &= ~0x02u;
         }
         break;
-    case 0x11c: /* EP3_STAT (Int IN) */
+    case 0x11c: /* EP3_STAT (Int IN, ROM idx4: W0C set_mask=0x00ff0000, IN commit=0x04) */
         g_usb.ep_stat[3] = (g_usb.ep_stat[3] & ~0x00010000u) | (g_usb.ep_stat[3] & v & 0x00010000u);
         if (v & 0x04u) {
             usb_send_msg(USB_MSG_INT_IN, 3, g_usb.ep3_in_buf, g_usb.ep3_in_len);
@@ -600,6 +632,10 @@ int k10d_usb_init(MemoryRegion *sysmem)
     g_usb.mode = 0xff004020u; /* disconnected, phy_pd, bus IRQs masked */
     g_usb.epinten = 0x0fu;
     g_usb.ints = 0x20000u;    /* HS capable, not busy */
+    g_usb.ep_ctrl[0] = 0x00e70000u;
+    g_usb.ep_ctrl[1] = 0x00ff0000u;
+    g_usb.ep_ctrl[2] = 0x00ff6000u;
+    g_usb.ep_ctrl[3] = 0x00f70000u;
 
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) {
