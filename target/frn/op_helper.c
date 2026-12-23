@@ -79,12 +79,6 @@ static uint8_t k10d_img_ld8(uint32_t a) { const uint8_t *h = frn_host(a, 1); ret
 #define TIMER_VECTOR 24u
 #define TIMER_ICR    0x448u
 #define DELAYED_VEC  63u
-/* Watch-counter / RTC: vec41 = ICR index 25 => ICR reg 0x440+25 = 0x459. The
- * firmware's watch-counter ISR drives the clock tick and (clock-unset) the
- * "Date Adjust" first-boot screen. Fire it periodically once enabled. */
-#define WC_VECTOR    41u
-#define WC_ICR       0x459u
-#define WC_PERIOD    200000u   /* instructions between watch-counter ticks */
 
 static void frn_timer_reg_written(CPUFRNState *e);
 
@@ -2268,29 +2262,13 @@ static inline __attribute__((always_inline)) void frn_timer_tick(CPUFRNState *e)
 }
 
 
-/* Watch-counter / RTC tick: once the firmware has enabled ICR25 (level != the
- * masked value 0x1f), raise vec41 every WC_PERIOD instructions. The ISR reads
- * its device regs at 0x40090000 (background MMIO => 0xffffffff => status/clock
- * bits set) and posts the clock event. Delivery itself is gated by ilm>level in
- * frn_deliver, so a masked ICR25 simply never fires. */
-static void frn_watch_tick(CPUFRNState *e)
-{
-    uint32_t icr = frn_icr(e, WC_ICR) & 0x1F;
-    /* DIAG (FRN_TRACE_IRQ): log the first time firmware unmasks ICR25 (vec41). If this
-     * never prints for a candidate, intc_init never ran / never wrote 0x459 != 0x1f. */
-    if (frn_tr_irq) {
-        static uint32_t wc_icr_last = 0x1F;
-        if (icr != wc_icr_last) {
-            fprintf(frn_tr_out, "[irq] ICR25(0x459) %u -> %u  (vec41 %s)  pc=0x%08x\n",
-                    wc_icr_last, icr, icr==0x1F?"MASKED":"ENABLED", e->pc);
-            wc_icr_last = icr;
-        }
-    }
-    if (icr == 0x1F) return;              /* not enabled by firmware yet */
-    if (++e->wc_div < WC_PERIOD) return;
-    e->wc_div = 0;
-    e->wc_pending = 1;
-}
+/*
+ * Legacy frn_watch_tick (vec 41) RETIRED: stock ROM 0x1049122e -> 0x104fae06 ->
+ * 0x1045281c/32/48 and PrimeIspSub27a8Driver / prime_huff_sched_on_irq @ 0x10503b58
+ * prove 0x40090000 (irq_idx 0x19, vec 41, ICR25 0x459) is the PRIME RAW lossless
+ * Huffman (PEF) codec — NOT a watch-counter/RTC (real RTC is Ricoh R2025S I2C at
+ * 0x5c005000). Real vec 41 delivery is driven by DS_C41 (k10d_cap_irq41).
+ */
 
 /* Generic periodic-IRQ firer (FRN_FIRE_VECS="43,46,47,..."): fire each listed
  * vector periodically once the firmware has enabled its ICR (level != 0x1f).
@@ -2347,7 +2325,7 @@ static inline __attribute__((always_inline)) void frn_fire_tick(CPUFRNState *e)
  * (pending flags, ICR levels), which the source checks do not modify.  The common nothing-pending case used to
  * pay a large function's prologue/epilogue at every instruction. */
 enum {
-    DS_TIMER = 1u << 0, DS_DICR = 1u << 1, DS_WC = 1u << 2, DS_FIRE = 1u << 3,
+    DS_TIMER = 1u << 0, DS_DICR = 1u << 1, DS_FIRE = 1u << 3,
     DS_TMR = 1u << 5, DS_CPUCOM = 1u << 6, DS_SUBCPU = 1u << 7, DS_IMG = 1u << 8, DS_RC0 = 1u << 9,
     DS_RC1 = 1u << 10, DS_C34 = 1u << 11, DS_C36 = 1u << 12, DS_C37 = 1u << 13, DS_C38 = 1u << 14,
     DS_C41 = 1u << 15, DS_C42 = 1u << 16, DS_C44 = 1u << 17, DS_C47 = 1u << 18,
@@ -2365,7 +2343,6 @@ static void __attribute__((noinline)) frn_deliver_slow(CPUFRNState *e, uint32_t 
     int n = 0;
     if (m & DS_TIMER) { lev[n] = e->pending_level; vec[n] = e->pending_vec; kind[n] = 0; n++; }
     if (m & DS_DICR)  { lev[n] = frn_icr(e, 0x46f) & 0x1F; vec[n] = DELAYED_VEC; kind[n] = 1; n++; }
-    if (m & DS_WC)    { lev[n] = frn_icr(e, WC_ICR) & 0x1F; vec[n] = WC_VECTOR; kind[n] = 2; n++; }
     if (m & DS_FIRE)
         for (int i = 0; i < frn_fire_n; i++)
             if (frn_fire_pending[i]) {
@@ -2403,30 +2380,13 @@ static void __attribute__((noinline)) frn_deliver_slow(CPUFRNState *e, uint32_t 
     }
     for (int i = 0; i < n; i++) {
         if (!(e->ilm > lev[i])) {
-            /* DIAG: a pending source blocked by the interrupt level mask (ILM). */
-            if (frn_tr_irq && kind[i] == 2) {
-                static long wc_ilm_drop = 0;
-                if ((wc_ilm_drop++ & 0x3FF) == 0)
-                    fprintf(frn_tr_out, "[irq] vec41 wc_pending DROPPED by ILM: ilm=%u level=%u (#%ld)\n",
-                            e->ilm, lev[i], wc_ilm_drop);
-            }
             continue;
         }
         uint32_t handler = rd32(e, e->tbr + 0x3FC - vec[i] * 4);
         if (!(handler >= FW_BASE && handler < FW_END)) {
-            /* DIAG: a pending source whose vector-table handler is out of FW range
-             * (bad TBR table / relocation). */
-            if (frn_tr_irq && kind[i] == 2) {
-                static long wc_h_drop = 0;
-                if ((wc_h_drop++ & 0x3FF) == 0)
-                    fprintf(frn_tr_out, "[irq] vec41 wc_pending DROPPED by handler-range: "
-                            "tbr=0x%08x entry@0x%08x handler=0x%08x (#%ld)\n",
-                            e->tbr, e->tbr + 0x3FC - vec[i] * 4, handler, wc_h_drop);
-            }
             continue;
         }
         if (kind[i] == 0) e->pending_valid = 0;  /* DICR stays until FW clears 0x44 */
-        if (kind[i] == 2) e->wc_pending = 0;
         if (kind[i] == 4) cpucom_attn = 0;
         if (kind[i] == 7) subcpu_rel_irq = 0;
         if (kind[i] >= 40 && kind[i] < 40 + FRN_FIRE_MAX) frn_fire_pending[kind[i] - 40] = 0;
@@ -2441,7 +2401,7 @@ static void __attribute__((noinline)) frn_deliver_slow(CPUFRNState *e, uint32_t 
         if (frn_tr_irq) {
             fprintf(frn_tr_out, "[irq] vec%-2u %-9s -> 0x%08x  ilm->%-2u  "
                     "from 0x%08x\n", vec[i],
-                    kind[i]==0?"timer":kind[i]==3?"tmrbank":kind[i]==1?"dicr":kind[i]==2?"watch-cnt":kind[i]==4?"cpucom":kind[i]==5?"imgproc":kind[i]==6?"rescon":kind[i]==7?"subcpu":kind[i]==8?"cap":kind[i]==9?"usb":kind[i]==10?"sdhc":kind[i]==11?"prime43":kind[i]==12?"prime50":kind[i]==13?"csio":"fire",
+                    kind[i]==0?"timer":kind[i]==3?"tmrbank":kind[i]==1?"dicr":kind[i]==4?"cpucom":kind[i]==5?"imgproc":kind[i]==6?"rescon":kind[i]==7?"subcpu":kind[i]==8?"cap":kind[i]==9?"usb":kind[i]==10?"sdhc":kind[i]==11?"prime43":kind[i]==12?"prime50":kind[i]==13?"csio":"fire",
                     handler, lev[i], rd32(e, e->regs[15]));
         }
         return;
@@ -2454,7 +2414,6 @@ static inline __attribute__((always_inline)) void frn_deliver_impl(CPUFRNState *
     uint32_t m = 0;
     if (e->pending_valid) m |= DS_TIMER;
     if (e->dicr_pending)  m |= DS_DICR;
-    if (e->wc_pending)    m |= DS_WC;
     for (int i = 0; i < frn_fire_n; i++) if (frn_fire_pending[i]) { m |= DS_FIRE; break; }
     if (frn_tmr_irq(e)) m |= DS_TMR;
     /* Companion-CPU attention line (k10d_companion.c, or the k10d_cpucom.c message model): vector 31,
@@ -3011,12 +2970,11 @@ static void frn_interp_one(CPUFRNState *env)
             long n_ = frn_clk_owed; frn_clk_owed = 0;
             for (long t_ = 0; t_ < n_; t_++) {
                 frn_clk++;
-                frn_timer_tick(env); frn_watch_tick(env); frn_fire_tick(env);
+                frn_timer_tick(env); frn_fire_tick(env);
                 frn_dev_tick(env);
             }
         } else {
             frn_timer_tick(env);
-            frn_watch_tick(env);
             frn_fire_tick(env);
         }
         frn_deliver(env);          /* may set env->pc to an ISR handler */
@@ -3488,34 +3446,6 @@ static int frn_lean_ok(void)
     return ok = 1;
 }
 
-/* FRN_JIT: frn_watch_tick on a deadline (frn_autotimer retired). */
-static long frn_wa_calls, frn_wa_base, frn_wa_due = -1;
-static uint8_t frn_wa_icr[16];
-static inline __attribute__((always_inline)) void frn_wa_tick_lean(CPUFRNState *e)
-{
-    long c = ++frn_wa_calls;
-    if (frn_wa_due >= 0 && c < frn_wa_due && !memcmp(frn_wa_icr, k10d_host_lowram + 0x458, 16)) return;
-    if (frn_wa_due >= 0) {                     /* settle the skipped calls under the bytes they saw */
-        long k = c - 1 - frn_wa_base;
-        if (k > 0) {
-            if ((frn_wa_icr[WC_ICR - 0x458] & 0x1F) != 0x1F) e->wc_div += (uint32_t)k;
-        }
-    }
-    frn_watch_tick(e);
-    frn_wa_base = c;
-    memcpy(frn_wa_icr, k10d_host_lowram + 0x458, 16);
-    long due = -1;
-    if ((frn_wa_icr[WC_ICR - 0x458] & 0x1F) != 0x1F) due = c + (long)(WC_PERIOD - e->wc_div);
-    frn_wa_due = due < 0 ? (1L << 62) : due;   /* masked: nothing until an ICR byte changes */
-}
-static int frn_wa_ok = -1;                     /* lazy ticks need host low RAM and no IRQ trace / fire knob */
-static inline __attribute__((always_inline)) void frn_wa_ticks(CPUFRNState *e)
-{
-    if (unlikely(frn_wa_ok < 0)) frn_wa_ok = k10d_host_lowram && !frn_tr_irq;
-    if (likely(frn_wa_ok)) frn_wa_tick_lean(e);
-    else { frn_watch_tick(e); }
-}
-
 static void frn_interp_lean(CPUFRNState *env)
 {
     if (unlikely(!env->board_main && k10d_companion_xrom_base && env->pc < k10d_companion_xrom_base
@@ -3536,13 +3466,12 @@ static void frn_interp_lean(CPUFRNState *env)
             long n_ = frn_clk_owed; frn_clk_owed = 0;
             for (long t_ = 0; t_ < n_; t_++) {
                 frn_clk++;
-                frn_timer_tick(env); frn_fire_tick(env); frn_wa_ticks(env);
+                frn_timer_tick(env); frn_fire_tick(env);
                 frn_dev_tick_lean(env);
             }
         } else {
             frn_timer_tick(env);
             frn_fire_tick(env);
-            frn_wa_ticks(env);
         }
         frn_deliver_impl(env, 1);
         frn_wake_inject(env);

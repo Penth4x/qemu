@@ -629,36 +629,48 @@ static const MemoryRegionOps frn_p67_ops = {
 };
 
 /*
- * Watch-counter / RTC device at 0x40090000. The ISR (FUN_104fae06) reads:
- *   +0x06 bit15 : interrupt pending (acked by writing 0x8000) -> keep asserted
- *   +0x04 bit15 : "is the clock set?"  First boot = UNSET (bit15=0), which is
- *                 what makes the firmware raise the "Date Adjust" screen. Modeled
- *                 explicitly here rather than inheriting the 0xffffffff background
- *                 (which read as clock-SET and drove the wrong, time-running
- *                 branch, posting event 0x80000013 thousands of times).
+ * 0x40090000: PRIME RAW Lossless Huffman (PEF) Codec (PrimeIspSub27a8Driver,
+ * prime_isp_sub_27a8_driver.c @ 0x10456ff0..0x10457200; Vec 41 / irq_idx 0x19 /
+ * ICR25 0x459 -> asic_irq_handle_watch_counter @ 0x104fae06 -> event 0x80000013 ->
+ * prime_huff_sched_on_irq @ 0x10503b58).
+ *
+ * Historically misidentified as a "watch-counter / RTC" (real RTC is Ricoh R2025S
+ * I2C at 0x5c005000). When FRN_CAP_MODEL=1, target/frn/k10d_capture.c owns this
+ * register bank and raises real Vec 41 (DS_C41) on PEF encode/decode completion.
+ * When FRN_CAP_MODEL=0, keep an idle register file (+0x04 enable R/W & 0x8000,
+ * +0x06 status W1C default 0) so reads never see the old hardcoded +0x06=0x8000.
  */
-static uint64_t frn_wc_read(void *opaque, hwaddr off, unsigned size)
+static uint8_t frn_rawhuff_reg[0x40];
+static uint64_t frn_rawhuff_read(void *opaque, hwaddr off, unsigned size)
 {
-    uint8_t reg[0x10] = { 0 };
-    reg[0x06] = 0x80;              /* +0x06 = 0x8000: IRQ pending */
-    /* +0x04 bit15 = "clock set?". Default NOT set (first boot). Env override to
-     * compare the clock-set branch (does it drive the rear-UI redraw?). */
-    static int clkset = -1;
-    if (clkset < 0) clkset = getenv("FRN_CLOCK_SET") ? 1 : 0;
-    if (clkset) reg[0x04] = 0x80;  /* +0x04 = 0x8000: clock IS set */
     uint64_t v = 0;
     for (unsigned i = 0; i < size; i++) {
-        v = (v << 8) | reg[(off + i) & 0xf];   /* big-endian */
+        v = (v << 8) | frn_rawhuff_reg[(off + i) & 0x3fu];
     }
     return v;
 }
-static void frn_wc_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+static void frn_rawhuff_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
 {
-    /* ack (write 0x8000 to +0x06) is a no-op: the counter re-asserts each tick */
+    if (size == 2 && off == 0x04) {
+        uint16_t m = (uint16_t)(val & 0x8000u);
+        frn_rawhuff_reg[0x04] = (uint8_t)(m >> 8);
+        frn_rawhuff_reg[0x05] = 0;
+        return;
+    }
+    if (size == 2 && off == 0x06) {
+        uint16_t cur = (uint16_t)((frn_rawhuff_reg[0x06] << 8) | frn_rawhuff_reg[0x07]);
+        cur &= (uint16_t)~(val & 0x8000u);
+        frn_rawhuff_reg[0x06] = (uint8_t)(cur >> 8);
+        frn_rawhuff_reg[0x07] = (uint8_t)cur;
+        return;
+    }
+    for (unsigned i = 0; i < size; i++) {
+        frn_rawhuff_reg[(off + size - 1 - i) & 0x3fu] = (uint8_t)(val >> (8 * i));
+    }
 }
-static const MemoryRegionOps frn_wc_ops = {
-    .read = frn_wc_read,
-    .write = frn_wc_write,
+static const MemoryRegionOps frn_rawhuff_ops = {
+    .read = frn_rawhuff_read,
+    .write = frn_rawhuff_write,
     .endianness = DEVICE_BIG_ENDIAN,
     .valid.min_access_size = 1,
     .valid.max_access_size = 4,
@@ -1160,10 +1172,10 @@ static void k10d_init(MachineState *machine)
     memory_region_init_io(p67, NULL, &frn_p67_ops, NULL, "frn.sdhc", 0x1000);
     memory_region_add_subregion(sysmem, 0x67000000, p67);
 
-    /* Watch-counter / RTC (clock-unset first-boot state) at 0x40090000. */
-    MemoryRegion *wc = g_new(MemoryRegion, 1);
-    memory_region_init_io(wc, NULL, &frn_wc_ops, NULL, "frn.watchcnt", 0x10);
-    memory_region_add_subregion_overlap(sysmem, 0x40090000, wc, 1);
+    /* PRIME RAW Lossless Huffman (PEF) codec idle register block at 0x40090000 (active path in k10d_capture.c). */
+    MemoryRegion *rawhuff = g_new(MemoryRegion, 1);
+    memory_region_init_io(rawhuff, NULL, &frn_rawhuff_ops, NULL, "frn.rawhuff", 0x40);
+    memory_region_add_subregion_overlap(sysmem, 0x40090000, rawhuff, 1);
 
     /* 0x401c0000 PRIME system/ASIC IRQ status (+0x104/+0x124 W1C) & mask (+0x106/+0x126 R/W). */
     frn_prime_irq43_seed();
