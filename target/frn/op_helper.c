@@ -803,32 +803,6 @@ static int frn_force_lookup(uint32_t a, uint32_t *out)
     return 0;
 }
 
-/* --- Black-box DSP reply feeder (FRN_DSP_REPLY=hexbytes) ------------------
- * The CPUCOM task sends a command over TDR(0x58) then waits for the DSP's reply.
- * There is no DSP, so the reply never arrives (InSize=0 -> timeout). This models
- * the DSP as a black box: after the firmware writes the command to TDR, offer the
- * configured reply bytes on RDR(0x58) reads and assert RDRF in SSR(0x5e); fire
- * vec26 (FRN_FIRE_VECS=26) to drive the RX ISR. Discover the reply the firmware
- * accepts empirically by watching the cmd_handler transaction struct (FRN_DUMP_CMDH). */
-static uint8_t  frn_dsp_reply[64]; static int frn_dsp_reply_len = -1;
-static int      frn_dsp_pos = 0, frn_dsp_armed = 0;
-static int      frn_dsp_rdrf = 0x10;      /* candidate RDRF bit; override FRN_SCI_RDRF */
-static long     frn_dsp_feeds = 0, frn_dsp_maxfeeds = 0;
-static void frn_dsp_init(void)
-{
-    if (frn_dsp_reply_len >= 0) return;
-    frn_dsp_reply_len = 0;
-    const char *s = getenv("FRN_DSP_REPLY");
-    while (s && *s && frn_dsp_reply_len < 64) {
-        while (*s==' '||*s==',') s++;
-        if (!*s) break;
-        char buf[3]={0}; int n=0; while (n<2 && isxdigit((unsigned char)*s)) buf[n++]=*s++;
-        if (!n) break;
-        frn_dsp_reply[frn_dsp_reply_len++] = (uint8_t)strtoul(buf,NULL,16);
-    }
-    const char *r = getenv("FRN_SCI_RDRF"); if (r) frn_dsp_rdrf = (int)strtoul(r,NULL,16);
-    const char *m = getenv("FRN_DSP_MAXFEEDS"); frn_dsp_maxfeeds = m ? strtol(m,NULL,0) : 2000;
-}
 /* --- Black-box DSP: CPUCOM SPI/CSIO at 0x5c004040(status)/0x5c004043(data) ----
  * The Cmd:04 handshake is a full-duplex SPI transfer (cpucom_spi_xfer 0x10465958):
  * firmware writes a TX byte to the data reg then reads the simultaneous RX byte;
@@ -1432,6 +1406,69 @@ static uint32_t frn_tmr_ctrl_read(CPUFRNState *e, int ch, uint32_t stored)
 /* vec56 level: any channel with INTE and UF. */
 /* always_inline: frn_deliver is inlined into both interpreter loops; left to itself GCC outlines this
  * per-instruction poll once it has two callers. */
+/* --- Main-CPU on-chip base timers, channels 0/1 at 0x50/0x58 ------------------------------------------
+ * Semantics from the firmware's own driver (base_timer_channel.c; reload_timer_subsys_mgr builds both
+ * channels: TMRLR +0, TMR +2, TMCSR +6, services 0x8a/0x8b, IRQs 9/10 = vectors 25/26, ICR 0x449/0x44a):
+ * TMCSR bit0 TRG (start, reads 0), bit1 CNTE, bit2 UF (write 0 clears), bit3 INTE, bit4 RELD, bits 11-9
+ * the count-clock select.  The driver's own constants give the clock: base_timer_channel_delay_us
+ * loads us*0x21-1 with select 0 (33 counts/us = 33 MHz) and delay_ms loads ms*0x407-1 with select
+ * 0xa00 (= field 5, 1031 counts/ms = 33 MHz / 32); poll_delay (0x1043c166) starts the channel and spins
+ * on UF.  Those are the only two selects the firmware uses; any other is reported once and counted at
+ * 33 MHz.  Time base: the same as the 0x5c002000 bank (frn_now, FRN_TMR_IPT). */
+static long frn_btm_deadline[2];
+static uint8_t frn_btm_run[2], frn_btm_uf[2];
+static int frn_btm_ch(uint32_t a) { return (a >= 0x50u && a < 0x60u) ? (int)((a - 0x50u) >> 3) : -1; }
+static long frn_btm_div(uint32_t csr)
+{
+    uint32_t sel = (csr >> 9) & 7;
+    if (sel == 0) return 1;
+    if (sel == 5) return 32;
+    static int warned; if (!warned) { warned = 1; fprintf(stderr, "[btm] TMCSR count-clock select %u not used by stock; counting at 33 MHz\n", sel); }
+    return 1;
+}
+static void frn_btm_poll(CPUFRNState *e, int ch)
+{
+    if (!frn_btm_run[ch] || frn_now() < frn_btm_deadline[ch]) return;
+    frn_btm_uf[ch] = 1;
+    uint32_t csr = cpu_lduw_be_data(e, 0x56u + ch * 8);
+    if (csr & 0x10) {                                   /* RELD: next period from TMRLR */
+        long per = ((long)cpu_lduw_be_data(e, 0x50u + ch * 8) + 1) * frn_btm_div(csr) * frn_tmr_ipt;
+        frn_btm_deadline[ch] += per > 0 ? per : 1;
+    } else frn_btm_run[ch] = 0;
+}
+/* after the firmware's TMCSR store */
+static void frn_btm_csr_written(CPUFRNState *e, int ch, uint32_t v)
+{
+    if (frn_tmr_ipt < 0) { const char *s = getenv("FRN_TMR_IPT"); frn_tmr_ipt = s ? strtol(s, NULL, 0) : 1;
+                           if (frn_tmr_ipt < 1) frn_tmr_ipt = 1; }
+    frn_btm_poll(e, ch);
+    if (!(v & 0x4)) frn_btm_uf[ch] = 0;
+    if (!(v & 0x2)) { frn_btm_run[ch] = 0; }
+    else if (v & 0x1) {
+        long per = ((long)cpu_lduw_be_data(e, 0x50u + ch * 8) + 1) * frn_btm_div(v) * frn_tmr_ipt;
+        frn_btm_deadline[ch] = frn_now() + (per > 0 ? per : 1);
+        frn_btm_run[ch] = 1;
+    }
+    cpu_stw_be_data(e, 0x56u + ch * 8, (v & ~0x5u) | (frn_btm_uf[ch] ? 0x4u : 0));   /* TRG reads 0 */
+}
+static uint32_t frn_btm_read(CPUFRNState *e, int ch, uint32_t off, uint32_t stored)
+{
+    frn_btm_poll(e, ch);
+    if (off == 6) return (stored & ~0x5u) | (frn_btm_uf[ch] ? 0x4u : 0);
+    if (off == 2) {                                     /* TMR: counts left in the current period */
+        if (!frn_btm_run[ch]) return stored;
+        uint32_t csr = cpu_lduw_be_data(e, 0x56u + ch * 8);
+        long left = (frn_btm_deadline[ch] - frn_now()) / (frn_btm_div(csr) * frn_tmr_ipt);
+        return left < 0 ? 0 : (uint32_t)(left > 0xffff ? 0xffff : left);
+    }
+    return stored;
+}
+static inline __attribute__((always_inline)) int frn_btm_irq(CPUFRNState *e, int ch)
+{
+    if (likely(!frn_btm_run[ch] && !frn_btm_uf[ch])) return 0;
+    frn_btm_poll(e, ch);
+    return frn_btm_uf[ch] && (cpu_lduw_be_data(e, 0x56u + ch * 8) & 0x8);
+}
 static inline __attribute__((always_inline)) int frn_tmr_irq(CPUFRNState *e)
 {
     int any = 0;
@@ -1806,10 +1843,6 @@ static inline uint32_t rd16_raw(CPUFRNState *e, uint32_t a)
     { uint32_t fv; if (frn_force_lookup(a, &fv)) return fv & 0xffff; }
     { uint32_t iv; if (k10d_img_read16(a, &iv)) return iv & 0xffff; }   /* image-processor model */
     { uint32_t cv; if (((a >> 20) == 0x400u || (a >> 20) == 0x401u) && k10d_cap_read16(a, &cv)) return cv & 0xffff; }
-    /* CPUCOM (main<->DSP) SCI status reg at 0x5e: bit2 (0x0004) = TX-complete. The
-     * send loop (cpucom_sci_send_byte 0x1043c186) busy-waits while((st & 4)==0);
-     * 0x5e is RAM so bit2 never sets -> spin. Report TX-complete so the send
-     * progresses and the DSP handshake can proceed. Gated by FRN_DSP_OFF to disable. */
     { int ch = frn_tmr_ch(a); if (ch >= 0) {
         uint32_t r = frn_tmr_ctrl_read(e, ch, cpu_lduw_be_data(e, a));
         if (frn_ft_active) fprintf(frn_ft_fp, "  R2 @0x%08x =0x%08x\n", a, r);
@@ -1825,20 +1858,7 @@ static inline uint32_t rd16_raw(CPUFRNState *e, uint32_t a)
           if (frn_spi_on && hold > 0 && frn_spi_busy > 0) {
               if (frn_spi_busy++ <= hold) r |= 0x0400u; else frn_spi_busy = 0; } }
         return r; }
-    if (a == 0x5e) { static int off = -1; if (off < 0) off = getenv("FRN_DSP_OFF") ? 1 : 0;
-        frn_dsp_init();
-        uint32_t r = cpu_lduw_be_data(e, a); if (!off) r |= 0x0004;
-        /* assert RDRF while a black-box reply byte is pending */
-        if (frn_dsp_armed && frn_dsp_pos < frn_dsp_reply_len) r |= frn_dsp_rdrf;
-        return r; }
-    /* RDR(0x58) read: hand the next black-box reply byte to the firmware's RX reader */
-    if (a == 0x58) { frn_dsp_init();
-        if (frn_dsp_armed && frn_dsp_pos < frn_dsp_reply_len) {
-            uint32_t b = frn_dsp_reply[frn_dsp_pos++]; frn_dsp_feeds++;
-            if (frn_dsp_pos >= frn_dsp_reply_len) frn_dsp_armed = 0;
-            if (getenv("FRN_DSP_LOG")) fprintf(frn_tr_out?frn_tr_out:stderr,
-                "[dsp-reply] RDR read -> byte 0x%02x (%d/%d) pc=0x%08x\n", b, frn_dsp_pos, frn_dsp_reply_len, e->pc);
-            return b; } }
+    { int bc = frn_btm_ch(a); if (bc >= 0) return frn_btm_read(e, bc, a & 7, cpu_lduw_be_data(e, a)); }
     { uint32_t r = frn_ld16(e, a); frn_rbw_check(e, a, 2, r); return r; }
 }
 static inline uint32_t rd32_raw(CPUFRNState *e, uint32_t a)
@@ -1958,6 +1978,7 @@ static inline void wr16_raw(CPUFRNState *e, uint32_t a, uint32_t v)
         k10d_cap_write16(a, v & 0xffff, e->pc, frn_tr_out ? frn_tr_out : stderr);
     }
     { int ch = frn_tmr_ch(a); if (ch >= 0) frn_tmr_ctrl_written(e, ch, v & 0xffff); }
+    { int bc = frn_btm_ch(a); if (bc >= 0 && (a & 7) == 6) frn_btm_csr_written(e, bc, v & 0xffff); }
     /* CPUCOM SPI black-box: status write with config bit 0x200 = a new transaction
      * is being set up -> reset the per-byte response position. */
     if (a == SPI_STATUS) { frn_spi_init(); if (frn_spi_on) {
@@ -1971,12 +1992,6 @@ static inline void wr16_raw(CPUFRNState *e, uint32_t a, uint32_t v)
             else frn_spi_busy = 1;   /* bit8 start -> transfer in progress */
         }
     } }
-    /* DSP black-box: the firmware just wrote a byte to TDR(0x58) = sent a command
-     * byte. Arm the reply (reset position) so the configured reply is offered on
-     * the subsequent RDR reads once the firmware enters its receive state. */
-    if (a == 0x58) { frn_dsp_init();
-        if (frn_dsp_reply_len > 0 && (frn_dsp_maxfeeds==0 || frn_dsp_feeds < frn_dsp_maxfeeds)) {
-            frn_dsp_armed = 1; frn_dsp_pos = 0; } }
 }
 uint64_t frn_lcd_writes;      /* debug: count of LCD-reg writes */
 uint32_t frn_lcd_scanout;     /* debug: scanout base once programmed */
@@ -2330,6 +2345,7 @@ enum {
     DS_RC1 = 1u << 10, DS_C34 = 1u << 11, DS_C36 = 1u << 12, DS_C37 = 1u << 13, DS_C38 = 1u << 14,
     DS_C41 = 1u << 15, DS_C42 = 1u << 16, DS_C44 = 1u << 17, DS_C47 = 1u << 18,
     DS_USB = 1u << 19, DS_SD = 1u << 20, DS_P43 = 1u << 21, DS_P50 = 1u << 22, DS_CSIO = 1u << 23,
+    DS_BTM = 1u << 24,
 };
 static int cpucom_attn = 0;      /* companion-CPU attention line (vector 31), latched until delivered */
 static int subcpu_rel_irq = 0;   /* companion capture sync line (vector 30), latched until delivered */
@@ -2338,8 +2354,8 @@ static void __attribute__((noinline)) frn_deliver_slow(CPUFRNState *e, uint32_t 
 {
     /* static: QEMU builds with -ftrivial-auto-var-init=zero, which zero-filled these locals on
      * every call. One vCPU thread uses them. */
-    static uint32_t lev[28 + FRN_FIRE_MAX], vec[28 + FRN_FIRE_MAX];
-    static int kind[28 + FRN_FIRE_MAX];
+    static uint32_t lev[32 + FRN_FIRE_MAX], vec[32 + FRN_FIRE_MAX];   /* one entry per source and channel */
+    static int kind[32 + FRN_FIRE_MAX];
     int n = 0;
     if (m & DS_TIMER) { lev[n] = e->pending_level; vec[n] = e->pending_vec; kind[n] = 0; n++; }
     if (m & DS_DICR)  { lev[n] = frn_icr(e, 0x46f) & 0x1F; vec[n] = DELAYED_VEC; kind[n] = 1; n++; }
@@ -2350,6 +2366,8 @@ static void __attribute__((noinline)) frn_deliver_slow(CPUFRNState *e, uint32_t 
                 vec[n] = frn_fire_vec[i]; kind[n] = 40 + i; n++;
             }
     if (m & DS_TMR)    { lev[n] = frn_icr(e, 0x440 + (FRN_TMR_VEC - 16)) & 0x1F; vec[n] = FRN_TMR_VEC; kind[n] = 3; n++; }
+    if (m & DS_BTM)    for (int ch = 0; ch < 2; ch++) if (frn_btm_irq(e, ch)) {
+        lev[n] = frn_icr(e, 0x449 + ch) & 0x1F; vec[n] = 25 + ch; kind[n] = 14; n++; }
     if (m & DS_CPUCOM) { lev[n] = frn_icr(e, 0x44f) & 0x1F; vec[n] = 31; kind[n] = 4; n++; }
     if (m & DS_SUBCPU) { lev[n] = frn_icr(e, 0x44e) & 0x1F; vec[n] = 30; kind[n] = 7; n++; }
     if (m & DS_IMG)    { lev[n] = frn_icr(e, 0x453) & 0x1F; vec[n] = 35; kind[n] = 5; n++; }
@@ -2401,7 +2419,7 @@ static void __attribute__((noinline)) frn_deliver_slow(CPUFRNState *e, uint32_t 
         if (frn_tr_irq) {
             fprintf(frn_tr_out, "[irq] vec%-2u %-9s -> 0x%08x  ilm->%-2u  "
                     "from 0x%08x\n", vec[i],
-                    kind[i]==0?"timer":kind[i]==3?"tmrbank":kind[i]==1?"dicr":kind[i]==4?"cpucom":kind[i]==5?"imgproc":kind[i]==6?"rescon":kind[i]==7?"subcpu":kind[i]==8?"cap":kind[i]==9?"usb":kind[i]==10?"sdhc":kind[i]==11?"prime43":kind[i]==12?"prime50":kind[i]==13?"csio":"fire",
+                    kind[i]==0?"timer":kind[i]==3?"tmrbank":kind[i]==1?"dicr":kind[i]==4?"cpucom":kind[i]==5?"imgproc":kind[i]==6?"rescon":kind[i]==7?"subcpu":kind[i]==8?"cap":kind[i]==9?"usb":kind[i]==10?"sdhc":kind[i]==11?"prime43":kind[i]==12?"prime50":kind[i]==13?"csio":kind[i]==14?"btimer":"fire",
                     handler, lev[i], rd32(e, e->regs[15]));
         }
         return;
@@ -2416,6 +2434,7 @@ static inline __attribute__((always_inline)) void frn_deliver_impl(CPUFRNState *
     if (e->dicr_pending)  m |= DS_DICR;
     for (int i = 0; i < frn_fire_n; i++) if (frn_fire_pending[i]) { m |= DS_FIRE; break; }
     if (frn_tmr_irq(e)) m |= DS_TMR;
+    if (frn_btm_irq(e, 0) || frn_btm_irq(e, 1)) m |= DS_BTM;
     /* Companion-CPU attention line (k10d_companion.c, or the k10d_cpucom.c message model): vector 31,
      * level from ICR15. */
     if (!cpucom_attn) {
