@@ -21,6 +21,7 @@
 #include "k10d_display.h"
 #include "k10d_rtc.h"
 #include "k10d_lcd.h"
+#include "k10d_usb.h"
 #include "k10d_sd.h"
 #include "k10d_sound.h"
 #include "hw/block/flash.h"
@@ -910,6 +911,7 @@ static void k10d_init(MachineState *machine)
     MemoryRegion *blk68 = g_new(MemoryRegion, 1);
     memory_region_init_ram(blk68, NULL, "k10d.blk68", 0x00100000, &error_fatal);
     memory_region_add_subregion(sysmem, 0x68000000, blk68);
+    k10d_usb_init(sysmem);
 
     /* OSDC (on-screen display controller) register file at 0x40000000 (d309).
      * Plane-base regs 0x40000000/0x40004000/0x40008000, control+palette ~0x40040000.

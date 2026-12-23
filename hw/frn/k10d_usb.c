@@ -1,0 +1,614 @@
+/*
+ * Fujitsu MB86S02 USB 2.0 High-Speed Device Controller (HDC) at 0x68000000
+ * for the Pentax K10D QEMU board (opt-in via FRN_USB_SOCK=<unix_socket_path>).
+ *
+ * Register map & bit semantics verified directly from K10D stock USB driver
+ * (cpu/src/usb/usb_hdc_ctrl.c, usb_tx_ep.c, usb_rx_ep.c, usb_xfer_buf.c,
+ *  and ROM tables 0x105b8cac..0x105b8d34 & 0x105b6f00..0x105b72e0):
+ *   +0x00 CONF     (bit2=irq_en, bit3=soft_reset W1S self-clearing, bit16=epbuf_cfg_en)
+ *   +0x04 MODE     (bits1..0=speed 0=HS/1=FS, bit5=soft_disconn, bit14=phy_pd,
+ *                   bits31..24=bus_irq_mask active-low: bit28=bus_reset, bit27=setup)
+ *   +0x08 INTS     (bit15=phy_busy, bits17..16=speed 0x10000=FS/0x20000=HS,
+ *                   bit27=setup_irq W0C, bit28=bus_reset_irq W0C)
+ *   +0x0C EPINTEN  (bits3..0=EP0..3 irq mask active-low)
+ *   +0x10 EPINTS   (bits3..0=EP0..3 pending irq)
+ *   +0x70 EP0_CMD  (bits6..0=EP0 OUT len, bits14..8=EP0 IN len)
+ *   +0x78 EP1_CMD  (bits10..0=EP1 IN len)
+ *   +0x80 EP2_CMD  (bits10..0=EP2 OUT len)
+ *   +0x88 EP3_CMD  (bits10..0=EP3 IN len)
+ *   +0xF0 F0       (USB device address)
+ *   +0x100/+0x104  EP0 CTRL/STAT (OUT rdy=0x10 irq=0x20000, IN commit=0x04 irq=0x10000)
+ *   +0x108/+0x10C  EP1 Bulk IN  CTRL/STAT (IN commit=0x08 irq=0x10000)
+ *   +0x110/+0x114  EP2 Bulk OUT CTRL/STAT (OUT rdy=0x08 irq=0x10000)
+ *   +0x118/+0x11C  EP3 Int  IN  CTRL/STAT (IN commit=0x04 irq=0x10000)
+ *   +0x180..+0x183 EP0 IN  FIFO (write 1/2/4B big-endian)
+ *   +0x184..+0x187 EP1 IN  FIFO (write 1/2/4B big-endian)
+ *   +0x18C..+0x18F EP3 IN  FIFO (write 1/2/4B big-endian)
+ *   +0x1C0..+0x1C3 EP0 OUT FIFO (read  1/2/4B big-endian)
+ *   +0x1C8..+0x1CB EP2 OUT FIFO (read  1/2/4B big-endian)
+ *   +0x200..+0x210 EPBUF[0..4]
+ *
+ * Host wire protocol on FRN_USB_SOCK (non-blocking UNIX SOCK_STREAM):
+ *   4-byte header: [type:1][ep:1][len_lo:1][len_hi:1] + payload[len]
+ *   Host -> Device:
+ *     0x01 MSG_BUS_RESET (len=0)
+ *     0x02 MSG_SETUP     (ep=0, len=8, 8-byte USB SETUP packet)
+ *     0x03 MSG_BULK_OUT  (ep=2, len=0..512)
+ *     0x04 MSG_EP0_OUT   (ep=0, len=0..64)
+ *   Device -> Host:
+ *     0x81 MSG_CONNECT   (ep=0, len=1, speed: 1=FS 2=HS)
+ *     0x82 MSG_EP0_IN    (ep=0, len=0..64)
+ *     0x83 MSG_BULK_IN   (ep=1, len=0..512)
+ *     0x84 MSG_INT_IN    (ep=3, len=0..64)
+ *     0x85 MSG_STALL     (ep=N, len=0)
+ *
+ * SPDX-License-Identifier: LGPL-2.0-or-later
+ */
+#include "qemu/osdep.h"
+#include "k10d_usb.h"
+#include "hw/frn/frn_env.h"
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <fcntl.h>
+#include <errno.h>
+
+#define USB_MSG_BUS_RESET  0x01
+#define USB_MSG_SETUP      0x02
+#define USB_MSG_BULK_OUT   0x03
+#define USB_MSG_EP0_OUT    0x04
+
+#define USB_MSG_CONNECT    0x81
+#define USB_MSG_EP0_IN     0x82
+#define USB_MSG_BULK_IN    0x83
+#define USB_MSG_INT_IN     0x84
+#define USB_MSG_STALL      0x85
+
+#define USB_MAX_PKT        1024
+#define USB_Q_DEPTH        64
+
+typedef struct {
+    uint8_t  type;
+    uint8_t  ep;
+    uint16_t len;
+    uint8_t  data[USB_MAX_PKT];
+} UsbQueuedPkt;
+
+typedef struct {
+    int listen_fd;
+    int client_fd;
+    char sock_path[256];
+    int log_on;
+
+    /* Non-blocking host receive reassembly */
+    uint8_t  rx_hdr[4];
+    size_t   rx_hdr_pos;
+    uint8_t  rx_pay[USB_MAX_PKT];
+    size_t   rx_pay_pos;
+    uint16_t rx_pay_len;
+
+    /* Queues for host -> device packets */
+    UsbQueuedPkt ep0_q[USB_Q_DEPTH];
+    int ep0_q_head, ep0_q_tail;
+    UsbQueuedPkt ep2_q[USB_Q_DEPTH];
+    int ep2_q_head, ep2_q_tail;
+
+    /* Global HDC registers */
+    uint32_t conf;
+    uint32_t mode;
+    uint32_t ints;
+    uint32_t epinten;
+    uint32_t dev_addr;
+    uint32_t epbuf[5];
+    uint32_t raw_regs[0x400]; /* fallback backing for unmodeled offsets */
+
+    /* Endpoint ctrl/stat */
+    uint32_t ep_ctrl[4];
+    uint32_t ep_stat[4];
+
+    /* Active OUT packet buffers (host -> device) */
+    uint8_t  ep0_out_buf[USB_MAX_PKT];
+    uint16_t ep0_out_len, ep0_out_pos;
+    int      ep0_out_busy;
+
+    uint8_t  ep2_out_buf[USB_MAX_PKT];
+    uint16_t ep2_out_len, ep2_out_pos;
+    int      ep2_out_busy;
+
+    /* Active IN packet buffers (device -> host) */
+    uint8_t  ep0_in_buf[USB_MAX_PKT];
+    uint16_t ep0_in_len;
+
+    uint8_t  ep1_in_buf[USB_MAX_PKT];
+    uint16_t ep1_in_len;
+
+    uint8_t  ep3_in_buf[USB_MAX_PKT];
+    uint16_t ep3_in_len;
+
+    int connected_sent;
+} K10dUsbState;
+
+static K10dUsbState g_usb;
+
+static void usb_cleanup_sock(void)
+{
+    if (g_usb.client_fd >= 0) {
+        close(g_usb.client_fd);
+        g_usb.client_fd = -1;
+    }
+    if (g_usb.listen_fd >= 0) {
+        close(g_usb.listen_fd);
+        g_usb.listen_fd = -1;
+    }
+    if (g_usb.sock_path[0]) {
+        unlink(g_usb.sock_path);
+    }
+}
+
+static void usb_send_msg(uint8_t type, uint8_t ep, const uint8_t *data, uint16_t len)
+{
+    if (g_usb.client_fd < 0) {
+        return;
+    }
+    uint8_t hdr[4] = { type, ep, (uint8_t)(len & 0xff), (uint8_t)(len >> 8) };
+    size_t total = 4 + ((len > 0 && data) ? len : 0);
+    uint8_t frame[4 + USB_MAX_PKT];
+    memcpy(frame, hdr, 4);
+    if (len > 0 && data) {
+        memcpy(frame + 4, data, len);
+    }
+    size_t off = 0;
+    while (off < total) {
+        ssize_t n = send(g_usb.client_fd, frame + off, total - off, MSG_NOSIGNAL);
+        if (n > 0) {
+            off += (size_t)n;
+        } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+            continue;
+        } else {
+            if (g_usb.log_on) {
+                fprintf(stderr, "[usb] host disconnected on send (%s)\n", strerror(errno));
+            }
+            close(g_usb.client_fd);
+            g_usb.client_fd = -1;
+            g_usb.connected_sent = 0;
+            break;
+        }
+    }
+}
+
+static void usb_deliver_next_ep0(void)
+{
+    if (g_usb.ep0_out_busy || g_usb.ep0_q_head == g_usb.ep0_q_tail) {
+        return;
+    }
+    UsbQueuedPkt *p = &g_usb.ep0_q[g_usb.ep0_q_head];
+    g_usb.ep0_q_head = (g_usb.ep0_q_head + 1) % USB_Q_DEPTH;
+    if (p->type == USB_MSG_BUS_RESET) {
+        g_usb.ints = (g_usb.ints & ~0x30000u) | 0x20000u | 0x10000000u; /* HS + BUS_RESET */
+        g_usb.dev_addr = 0;
+        g_usb.ep0_in_len = g_usb.ep1_in_len = g_usb.ep3_in_len = 0;
+        g_usb.ep0_out_busy = g_usb.ep2_out_busy = 0;
+        g_usb.ep2_q_head = g_usb.ep2_q_tail = 0;
+        g_usb.ep_stat[0] = 0;
+        g_usb.ep_stat[1] = 0;
+        g_usb.ep_stat[2] = 0;
+        g_usb.ep_stat[3] = 0;
+        if (g_usb.log_on) {
+            fprintf(stderr, "[usb] delivered BUS_RESET (INTS=0x%08x)\n", g_usb.ints);
+        }
+        return;
+    }
+    memcpy(g_usb.ep0_out_buf, p->data, p->len);
+    g_usb.ep0_out_len = p->len;
+    g_usb.ep0_out_pos = 0;
+    g_usb.ep0_out_busy = 1;
+    g_usb.ep_stat[0] |= 0x00020010u; /* EP0 OUT IRQ (0x20000) + PKT_RDY (0x10) */
+    if (p->type == USB_MSG_SETUP) {
+        g_usb.ints |= 0x08000000u;   /* SETUP_INT */
+    }
+    if (g_usb.log_on) {
+        fprintf(stderr, "[usb] delivered EP0 %s len=%u\n",
+                p->type == USB_MSG_SETUP ? "SETUP" : "OUT", p->len);
+    }
+}
+
+static void usb_deliver_next_ep2(void)
+{
+    if (g_usb.ep2_out_busy || g_usb.ep2_q_head == g_usb.ep2_q_tail) {
+        return;
+    }
+    UsbQueuedPkt *p = &g_usb.ep2_q[g_usb.ep2_q_head];
+    g_usb.ep2_q_head = (g_usb.ep2_q_head + 1) % USB_Q_DEPTH;
+    memcpy(g_usb.ep2_out_buf, p->data, p->len);
+    g_usb.ep2_out_len = p->len;
+    g_usb.ep2_out_pos = 0;
+    g_usb.ep2_out_busy = 1;
+    g_usb.ep_stat[2] |= 0x00010008u; /* EP2 OUT IRQ (0x10000) + PKT_RDY (0x08) */
+    if (g_usb.log_on) {
+        fprintf(stderr, "[usb] delivered EP2 BULK_OUT len=%u\n", p->len);
+    }
+}
+
+static void usb_enqueue_host_pkt(uint8_t type, uint8_t ep, const uint8_t *data, uint16_t len)
+{
+    if (type == USB_MSG_BULK_OUT) {
+        int next = (g_usb.ep2_q_tail + 1) % USB_Q_DEPTH;
+        if (next != g_usb.ep2_q_head) {
+            UsbQueuedPkt *q = &g_usb.ep2_q[g_usb.ep2_q_tail];
+            q->type = type;
+            q->ep = ep;
+            q->len = len;
+            if (len) memcpy(q->data, data, len);
+            g_usb.ep2_q_tail = next;
+        }
+        usb_deliver_next_ep2();
+    } else {
+        int next = (g_usb.ep0_q_tail + 1) % USB_Q_DEPTH;
+        if (next != g_usb.ep0_q_head) {
+            UsbQueuedPkt *q = &g_usb.ep0_q[g_usb.ep0_q_tail];
+            q->type = type;
+            q->ep = ep;
+            q->len = len;
+            if (len) memcpy(q->data, data, len);
+            g_usb.ep0_q_tail = next;
+        }
+        usb_deliver_next_ep0();
+    }
+}
+
+static void usb_poll_socket(void)
+{
+    if (g_usb.listen_fd < 0) {
+        return;
+    }
+    if (g_usb.client_fd < 0) {
+        int cfd = accept(g_usb.listen_fd, NULL, NULL);
+        if (cfd >= 0) {
+            int fl = fcntl(cfd, F_GETFL, 0);
+            fcntl(cfd, F_SETFL, fl | O_NONBLOCK);
+            g_usb.client_fd = cfd;
+            g_usb.rx_hdr_pos = 0;
+            g_usb.rx_pay_pos = 0;
+            g_usb.connected_sent = 0;
+            if (g_usb.log_on) {
+                fprintf(stderr, "[usb] host connected on %s\n", g_usb.sock_path);
+            }
+            /* If firmware already enabled D+ pull-up (MODE bit5==0, bit14==0), notify host */
+            if ((g_usb.mode & 0x4020u) == 0 && (g_usb.conf & 0x04u)) {
+                uint8_t sp = (g_usb.mode & 1) ? 1 : 2;
+                usb_send_msg(USB_MSG_CONNECT, 0, &sp, 1);
+                g_usb.connected_sent = 1;
+            }
+        }
+    }
+    if (g_usb.client_fd < 0) {
+        return;
+    }
+    for (int iter = 0; iter < 32; iter++) {
+        if (g_usb.rx_hdr_pos < 4) {
+            ssize_t n = recv(g_usb.client_fd, g_usb.rx_hdr + g_usb.rx_hdr_pos,
+                             4 - g_usb.rx_hdr_pos, 0);
+            if (n > 0) {
+                g_usb.rx_hdr_pos += (size_t)n;
+                if (g_usb.rx_hdr_pos == 4) {
+                    g_usb.rx_pay_len = (uint16_t)g_usb.rx_hdr[2] | ((uint16_t)g_usb.rx_hdr[3] << 8);
+                    if (g_usb.rx_pay_len > USB_MAX_PKT) {
+                        g_usb.rx_pay_len = USB_MAX_PKT;
+                    }
+                    g_usb.rx_pay_pos = 0;
+                    if (g_usb.rx_pay_len == 0) {
+                        usb_enqueue_host_pkt(g_usb.rx_hdr[0], g_usb.rx_hdr[1], NULL, 0);
+                        g_usb.rx_hdr_pos = 0;
+                    }
+                }
+            } else if (n == 0) {
+                if (g_usb.log_on) {
+                    fprintf(stderr, "[usb] host closed connection\n");
+                }
+                close(g_usb.client_fd);
+                g_usb.client_fd = -1;
+                g_usb.connected_sent = 0;
+                break;
+            } else {
+                break; /* EAGAIN */
+            }
+        } else {
+            ssize_t n = recv(g_usb.client_fd, g_usb.rx_pay + g_usb.rx_pay_pos,
+                             g_usb.rx_pay_len - g_usb.rx_pay_pos, 0);
+            if (n > 0) {
+                g_usb.rx_pay_pos += (size_t)n;
+                if (g_usb.rx_pay_pos == g_usb.rx_pay_len) {
+                    usb_enqueue_host_pkt(g_usb.rx_hdr[0], g_usb.rx_hdr[1],
+                                         g_usb.rx_pay, g_usb.rx_pay_len);
+                    g_usb.rx_hdr_pos = 0;
+                    g_usb.rx_pay_pos = 0;
+                }
+            } else if (n == 0) {
+                close(g_usb.client_fd);
+                g_usb.client_fd = -1;
+                g_usb.connected_sent = 0;
+                break;
+            } else {
+                break;
+            }
+        }
+    }
+    usb_deliver_next_ep0();
+    usb_deliver_next_ep2();
+}
+
+static uint32_t usb_compute_epints(void)
+{
+    uint32_t v = 0;
+    if (g_usb.ep_stat[0] & 0x00030000u) v |= 0x01u;
+    if (g_usb.ep_stat[1] & 0x00010000u) v |= 0x02u;
+    if (g_usb.ep_stat[2] & 0x00010000u) v |= 0x04u;
+    if (g_usb.ep_stat[3] & 0x00010000u) v |= 0x08u;
+    return v;
+}
+
+static uint64_t usb_fifo_read(uint8_t *buf, uint16_t len, uint16_t *pos, unsigned size)
+{
+    uint64_t v = 0;
+    for (unsigned i = 0; i < size; i++) {
+        uint8_t b = (*pos < len) ? buf[(*pos)++] : 0;
+        v = (v << 8) | b;
+    }
+    return v;
+}
+
+static void usb_fifo_write(uint8_t *buf, uint16_t *len, uint64_t val, unsigned size)
+{
+    for (unsigned i = 0; i < size; i++) {
+        if (*len < USB_MAX_PKT) {
+            buf[(*len)++] = (uint8_t)(val >> (8 * (size - 1 - i)));
+        }
+    }
+}
+
+static uint64_t k10d_usb_read(void *opaque, hwaddr off, unsigned size)
+{
+    usb_poll_socket();
+
+    /* Endpoint OUT FIFOs (exact 1/2/4-byte big-endian pop) */
+    if (off >= 0x1c0 && off < 0x1c4) {
+        return usb_fifo_read(g_usb.ep0_out_buf, g_usb.ep0_out_len, &g_usb.ep0_out_pos, size);
+    }
+    if (off >= 0x1c8 && off < 0x1cc) {
+        return usb_fifo_read(g_usb.ep2_out_buf, g_usb.ep2_out_len, &g_usb.ep2_out_pos, size);
+    }
+
+    uint32_t word = 0;
+    hwaddr woff = off & ~3ULL;
+    switch (woff) {
+    case 0x00: word = g_usb.conf; break;
+    case 0x04: word = g_usb.mode; break;
+    case 0x08: word = g_usb.ints; break;
+    case 0x0c: word = g_usb.epinten; break;
+    case 0x10: word = usb_compute_epints(); break;
+    case 0x70: word = (uint32_t)(g_usb.ep0_out_len & 0x7fu) | ((uint32_t)(g_usb.ep0_in_len & 0x7fu) << 8); break;
+    case 0x78: word = g_usb.ep1_in_len & 0x7ffu; break;
+    case 0x80: word = g_usb.ep2_out_len & 0x7ffu; break;
+    case 0x88: word = g_usb.ep3_in_len & 0x7ffu; break;
+    case 0xf0: word = g_usb.dev_addr; break;
+    case 0x100: word = g_usb.ep_ctrl[0]; break;
+    case 0x104: word = g_usb.ep_stat[0]; break;
+    case 0x108: word = g_usb.ep_ctrl[1]; break;
+    case 0x10c: word = g_usb.ep_stat[1]; break;
+    case 0x110: word = g_usb.ep_ctrl[2]; break;
+    case 0x114: word = g_usb.ep_stat[2]; break;
+    case 0x118: word = g_usb.ep_ctrl[3]; break;
+    case 0x11c: word = g_usb.ep_stat[3]; break;
+    case 0x200: case 0x204: case 0x208: case 0x20c: case 0x210:
+        word = g_usb.epbuf[(woff - 0x200) / 4];
+        break;
+    default:
+        if (woff < sizeof(g_usb.raw_regs)) {
+            word = g_usb.raw_regs[woff / 4];
+        }
+        break;
+    }
+
+    if (size == 4) return word;
+    unsigned shift = (4 - size - (off & 3)) * 8;
+    return (word >> shift) & ((1ULL << (size * 8)) - 1);
+}
+
+static void k10d_usb_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+{
+    /* Endpoint IN FIFOs (exact 1/2/4-byte big-endian push matching usb_xfer_buf_read_to_fifo!) */
+    if (off >= 0x180 && off < 0x184) {
+        usb_fifo_write(g_usb.ep0_in_buf, &g_usb.ep0_in_len, val, size);
+        return;
+    }
+    if (off >= 0x184 && off < 0x188) {
+        usb_fifo_write(g_usb.ep1_in_buf, &g_usb.ep1_in_len, val, size);
+        return;
+    }
+    if (off >= 0x18c && off < 0x190) {
+        usb_fifo_write(g_usb.ep3_in_buf, &g_usb.ep3_in_len, val, size);
+        return;
+    }
+
+    uint32_t v = (uint32_t)val;
+    hwaddr woff = off & ~3ULL;
+    switch (woff) {
+    case 0x00: /* CONF */
+        if (v & 0x08u) {
+            /* Soft reset: clear endpoints & auto-clear bit 3 */
+            g_usb.ep0_in_len = g_usb.ep1_in_len = g_usb.ep3_in_len = 0;
+            g_usb.ep0_out_busy = g_usb.ep2_out_busy = 0;
+            g_usb.ep_stat[0] = g_usb.ep_stat[1] = g_usb.ep_stat[2] = g_usb.ep_stat[3] = 0;
+            g_usb.ints = (g_usb.ints & ~0x18008000u) | 0x20000u; /* HS ready */
+            v &= ~0x08u;
+        }
+        g_usb.conf = v;
+        usb_poll_socket();
+        if ((g_usb.mode & 0x4020u) == 0 && (v & 0x04u) && g_usb.client_fd >= 0 && !g_usb.connected_sent) {
+            uint8_t sp = (g_usb.mode & 1u) ? 1 : 2;
+            usb_send_msg(USB_MSG_CONNECT, 0, &sp, 1);
+            g_usb.connected_sent = 1;
+        }
+        break;
+    case 0x04: /* MODE */
+        g_usb.mode = v;
+        g_usb.ints = (g_usb.ints & ~0x30000u) | ((v & 1u) ? 0x10000u : 0x20000u);
+        if (v & 0x20u) {
+            g_usb.connected_sent = 0; /* soft disconnect allows next connect to announce */
+        }
+        usb_poll_socket();
+        if ((v & 0x4020u) == 0 && (g_usb.conf & 0x04u) && g_usb.client_fd >= 0 && !g_usb.connected_sent) {
+            uint8_t sp = (v & 1u) ? 1 : 2;
+            usb_send_msg(USB_MSG_CONNECT, 0, &sp, 1);
+            g_usb.connected_sent = 1;
+        }
+        break;
+    case 0x08: /* INTS (W0C on bits 28..27) */
+        g_usb.ints = (g_usb.ints & ~0x18000000u) | (g_usb.ints & v & 0x18000000u);
+        break;
+    case 0x0c: /* EPINTEN */
+        g_usb.epinten = v;
+        break;
+    case 0xf0: /* Device address */
+        g_usb.dev_addr = v;
+        if (g_usb.log_on) {
+            fprintf(stderr, "[usb] F0 dev_addr = 0x%08x\n", v);
+        }
+        break;
+    case 0x100: /* EP0_CTRL (bit0=enable, bit1=stall) */
+        g_usb.ep_ctrl[0] = v;
+        if ((v & 0x02u) && g_usb.connected_sent) {
+            usb_send_msg(USB_MSG_STALL, 0, NULL, 0);
+            g_usb.ep_ctrl[0] &= ~0x02u;
+        }
+        break;
+    case 0x104: /* EP0_STAT */
+        /* W0C on IRQ flags (0x30000) */
+        g_usb.ep_stat[0] = (g_usb.ep_stat[0] & ~0x00030000u) | (g_usb.ep_stat[0] & v & 0x00030000u);
+        if (v & 0x10u) {
+            /* Release EP0 OUT packet buffer */
+            g_usb.ep_stat[0] &= ~0x00020010u;
+            g_usb.ep0_out_busy = 0;
+            g_usb.ep0_out_len = 0;
+            g_usb.ep0_out_pos = 0;
+            usb_deliver_next_ep0();
+        }
+        if (v & 0x04u) {
+            /* Commit EP0 IN packet to host (0-len sends ZLP) */
+            usb_send_msg(USB_MSG_EP0_IN, 0, g_usb.ep0_in_buf, g_usb.ep0_in_len);
+            if (g_usb.log_on) {
+                fprintf(stderr, "[usb] sent EP0_IN len=%u\n", g_usb.ep0_in_len);
+            }
+            g_usb.ep0_in_len = 0;
+            g_usb.ep_stat[0] &= ~0x04u;
+            g_usb.ep_stat[0] |= 0x00010000u; /* TX complete IRQ */
+        }
+        break;
+    case 0x108: /* EP1_CTRL (Bulk IN: bit0=enable, bit1=stall) */
+        g_usb.ep_ctrl[1] = v;
+        if ((v & 0x02u) && g_usb.connected_sent) {
+            usb_send_msg(USB_MSG_STALL, 1, NULL, 0);
+            g_usb.ep_ctrl[1] &= ~0x02u;
+        }
+        break;
+    case 0x10c: /* EP1_STAT (Bulk IN) */
+        g_usb.ep_stat[1] = (g_usb.ep_stat[1] & ~0x00010000u) | (g_usb.ep_stat[1] & v & 0x00010000u);
+        if (v & 0x08u) {
+            usb_send_msg(USB_MSG_BULK_IN, 1, g_usb.ep1_in_buf, g_usb.ep1_in_len);
+            if (g_usb.log_on) {
+                fprintf(stderr, "[usb] sent EP1 BULK_IN len=%u\n", g_usb.ep1_in_len);
+            }
+            g_usb.ep1_in_len = 0;
+            g_usb.ep_stat[1] &= ~0x08u;
+            g_usb.ep_stat[1] |= 0x00010000u;
+        }
+        break;
+    case 0x110: /* EP2_CTRL (Bulk OUT: bit0=enable, bit1=stall) */
+        g_usb.ep_ctrl[2] = v;
+        if ((v & 0x02u) && g_usb.connected_sent) {
+            usb_send_msg(USB_MSG_STALL, 2, NULL, 0);
+            g_usb.ep_ctrl[2] &= ~0x02u;
+        }
+        break;
+    case 0x114: /* EP2_STAT (Bulk OUT) */
+        g_usb.ep_stat[2] = (g_usb.ep_stat[2] & ~0x00010000u) | (g_usb.ep_stat[2] & v & 0x00010000u);
+        if (v & 0x08u) {
+            g_usb.ep_stat[2] &= ~0x00010008u;
+            g_usb.ep2_out_busy = 0;
+            g_usb.ep2_out_len = 0;
+            g_usb.ep2_out_pos = 0;
+            usb_deliver_next_ep2();
+        }
+        break;
+    case 0x118: /* EP3_CTRL (Int IN) */
+        g_usb.ep_ctrl[3] = v;
+        break;
+    case 0x11c: /* EP3_STAT (Int IN) */
+        g_usb.ep_stat[3] = (g_usb.ep_stat[3] & ~0x00010000u) | (g_usb.ep_stat[3] & v & 0x00010000u);
+        if (v & 0x04u) {
+            usb_send_msg(USB_MSG_INT_IN, 3, g_usb.ep3_in_buf, g_usb.ep3_in_len);
+            g_usb.ep3_in_len = 0;
+            g_usb.ep_stat[3] &= ~0x04u;
+            g_usb.ep_stat[3] |= 0x00010000u;
+        }
+        break;
+    case 0x200: case 0x204: case 0x208: case 0x20c: case 0x210:
+        g_usb.epbuf[(woff - 0x200) / 4] = v;
+        break;
+    default:
+        if (woff < sizeof(g_usb.raw_regs)) {
+            g_usb.raw_regs[woff / 4] = v;
+        }
+        break;
+    }
+    usb_poll_socket();
+}
+
+static const MemoryRegionOps k10d_usb_ops = {
+    .read = k10d_usb_read,
+    .write = k10d_usb_write,
+    .endianness = DEVICE_BIG_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 4,
+};
+
+int k10d_usb_init(MemoryRegion *sysmem)
+{
+    const char *path = getenv("FRN_USB_SOCK");
+    if (!path || !*path) {
+        return 0;
+    }
+    memset(&g_usb, 0, sizeof(g_usb));
+    g_usb.listen_fd = -1;
+    g_usb.client_fd = -1;
+    g_usb.log_on = getenv("FRN_USB_LOG") ? 1 : 0;
+    g_usb.mode = 0xff004020u; /* disconnected, phy_pd, bus IRQs masked */
+    g_usb.epinten = 0x0fu;
+    g_usb.ints = 0x20000u;    /* HS capable, not busy */
+
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) {
+        fprintf(stderr, "[usb] socket() failed: %s\n", strerror(errno));
+        return 0;
+    }
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sun_family = AF_UNIX;
+    snprintf(sa.sun_path, sizeof(sa.sun_path), "%s", path);
+    unlink(sa.sun_path);
+    if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0 || listen(fd, 2) < 0) {
+        fprintf(stderr, "[usb] bind/listen %s failed: %s\n", path, strerror(errno));
+        close(fd);
+        return 0;
+    }
+    int fl = fcntl(fd, F_GETFL, 0);
+    fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    g_usb.listen_fd = fd;
+    snprintf(g_usb.sock_path, sizeof(g_usb.sock_path), "%s", path);
+    atexit(usb_cleanup_sock);
+
+    MemoryRegion *mr = g_new(MemoryRegion, 1);
+    memory_region_init_io(mr, NULL, &k10d_usb_ops, NULL, "k10d.usb-hdc", 0x1000);
+    memory_region_add_subregion_overlap(sysmem, 0x68000000, mr, 1);
+    fprintf(stderr, "[usb] MB86S02 USB 2.0 HDC listening on %s (0x68000000)\n", path);
+    return 1;
+}
