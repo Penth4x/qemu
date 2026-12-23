@@ -287,6 +287,11 @@ uint8_t k10d_lcd_panel_reg(uint8_t reg)
     return g_lcd.panel_regs[reg];
 }
 
+bool k10d_lcd_csio0_irq(void)
+{
+    return (g_lcd.csio_ctrl & 0x1800u) == 0x1800u;
+}
+
 void k10d_lcd_init(MemoryRegion *sysmem)
 {
     memset(&g_lcd, 0, sizeof(g_lcd));

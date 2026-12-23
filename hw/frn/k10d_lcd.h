@@ -23,4 +23,8 @@ bool k10d_lcd_panel_is_on(void);
 int  k10d_lcd_brightness_offset(void);  /* signed -7..+7 (0 at neutral 0x00/0x80) */
 uint8_t k10d_lcd_panel_reg(uint8_t reg);
 
+/* CSIO ch0 (0x5c004000) IRQ condition: IE bit 12 (0x1000) && RX/done bit 11 (0x0800)
+ * per imaging_irq_mux50_isr @ 0x1043e8b8 (imaging_irq_mux_drivers.c:354). */
+bool k10d_lcd_csio0_irq(void);
+
 #endif /* HW_FRN_K10D_LCD_H */

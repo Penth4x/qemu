@@ -23,6 +23,7 @@
 #include "k10d_lcd.h"
 #include "k10d_usb.h"
 #include "k10d_sd.h"
+#include "k10d_prime_irq.h"
 #include "k10d_sound.h"
 #include "hw/block/flash.h"
 #include "k10d_companion.h"
@@ -30,6 +31,7 @@
 #include "hw/frn/frn_env.h"   /* last: caches every getenv */
 uint8_t *k10d_host_lowram, *k10d_host_rom, *k10d_host_sdram, *k10d_host_wram;
 uint8_t *k10d_host_blk5c;   /* 0x5c000000 RAM block (holds the reload-timer bank at +0x2000) */
+static uint8_t *k10d_host_sram6b; /* 0x6b000000 IRQ mux mask/status block (imaging_irq_mux50) */
 /* The low 8 MiB of the ROM window is the main flash chip (k10d_flash_mr): k10d_host_rom points at
  * its storage and is only used while the chip is in read-array mode (k10d_flash_array_mode);
  * k10d_host_rom_hi is the plain-RAM upper 8 MiB (0x10800000). */
@@ -197,15 +199,6 @@ static uint64_t frn_bg_read(void *opaque, hwaddr addr, unsigned size)
                (addr >= 0x40000000 && addr < 0x50000000) ||
                (addr >= 0x67000000 && addr < 0x67001000);
     uint64_t dflt = mmio ? 0xffffffffffffffffULL : 0;
-    /* Rear LCD controller 0x40070000: status +0x0c bit 0x80 acknowledges the enable bit
-     * written to control +0x0e (app-main 0x104395f4 writes +0x0e = 0x80, then polls
-     * +0x0c & 0x80 at 0x104395fc). With read-your-writes this status must reflect the
-     * control register, not an earlier write to +0x0c. */
-    if (frn_bg_ram_on() && frn_bg_store && addr == 0x4007000c && size == 2) {
-        int any; uint64_t st = frn_bg_stored(addr, 2, 0xffff, &any);
-        uint64_t ctl = frn_bg_stored(0x4007000e, 2, 0xffff, &any);
-        return (st & ~0x80ULL) | (ctl & 0x80);
-    }
     if (frn_bg_ram_on() && frn_bg_store) {
         int any; uint64_t v = frn_bg_stored(addr, size, dflt, &any);
         if (any) {
@@ -702,14 +695,34 @@ static const MemoryRegionOps frn_p66_ops = {
     .valid.max_access_size = 4,
 };
 
-/* 0x401c0000 = PRIME system/ASIC IRQ status & enable block (NOT SD card door):
+/* 0x401c0000 = PRIME system/ASIC IRQ status & enable block (Vector 43 / irq_idx 0x1b):
  * Derived from prime_sys_irq_driver.c @ 0x104528a6..0x10452930 and
- * asic_irq_handlers.c @ 0x104faea6 (clock_rtc_handler):
+ * asic_irq_handlers.c @ 0x104faea6 (asic_irq_handle_rtc):
  *   +0x104 / +0x124 (16-bit BE, bits 0..1): W1C IRQ status (default 0)
- *   +0x106 / +0x126 (16-bit BE, bits 0..1): R/W IRQ enable mask (ae_ev_offset_control_ops) */
+ *   +0x106 / +0x126 (16-bit BE, bits 0..1): R/W IRQ enable mask (ae_ev_offset_control_ops)
+ * Optional diagnostic seed: FRN_PRIME_IRQ43=<hex> sets initial stat0=(v>>8)&3, stat1=v&3. */
 static uint8_t frn_prime_irq_mem[0x200];
 static uint16_t frn_prime_irq_stat0, frn_prime_irq_stat1;
 static uint16_t frn_prime_irq_mask0, frn_prime_irq_mask1;
+static int frn_prime_irq43_seeded;
+static void frn_prime_irq43_seed(void)
+{
+    if (frn_prime_irq43_seeded) {
+        return;
+    }
+    frn_prime_irq43_seeded = 1;
+    const char *s = getenv("FRN_PRIME_IRQ43");
+    if (s && s[0]) {
+        unsigned long v = strtoul(s, NULL, 0);
+        frn_prime_irq_stat0 = (uint16_t)((v >> 8) & 3u);
+        frn_prime_irq_stat1 = (uint16_t)(v & 3u);
+    }
+}
+int k10d_prime_irq43(void)
+{
+    return (((frn_prime_irq_stat0 & frn_prime_irq_mask0) & 3u) != 0) ||
+           (((frn_prime_irq_stat1 & frn_prime_irq_mask1) & 3u) != 0);
+}
 static uint64_t frn_prime_irq_read(void *opaque, hwaddr off, unsigned size)
 {
     /* Optional legacy FRN_SDDOOR override if explicitly set in env */
@@ -771,6 +784,205 @@ static const MemoryRegionOps frn_prime_irq_ops = {
     .valid.min_access_size = 1,
     .valid.max_access_size = 4,
 };
+
+/*
+ * PRIME ASIC Vector 50 (irq_idx 0x1f, ICR34 0x462) interrupt sub-sources:
+ * Derived from aeev_hw_irq_source_demux @ 0x104f94a0 (case 0x1f),
+ * asic_irq_handlers.c (@ 0x104faf48, 0x104faf98, 0x104fafea), and
+ * asic_irq_regs.c (@ 0x1045299e..0x10452a68):
+ *   1. 0x400403f4 (R/W mask & 0xb802) / 0x400403f6 (W1C status & 0xb802)
+ *   2. 0x40050008 (R/W mask & 0x8800) / 0x4005000a (W1C status & 0x8800)
+ *   3. 0x4007000c (b15 enable, b7 pending W1C) / 0x4007000e (b7 start latches +0x0c b7;
+ *      boot init @ 0x100f031c & 0x10439594 writes +0x0c=0, +0x0e=0x80, polls +0x0c & 0x80).
+ * Optional diagnostic seed: FRN_PRIME_IRQ50=4004:<hex>[,4005:<hex>] seeds status bits.
+ */
+static uint16_t frn_p50_4004_mask, frn_p50_4004_stat;
+static uint16_t frn_p50_4005_mask, frn_p50_4005_stat;
+static uint16_t frn_p50_4007_ctl;
+static uint8_t  frn_p50_4007_en, frn_p50_4007_st;
+static void frn_prime_irq50_seed(void)
+{
+    const char *s = getenv("FRN_PRIME_IRQ50");
+    while (s && *s) {
+        char *e = NULL;
+        unsigned long blk = strtoul(s, &e, 16);
+        if (e == s || *e != ':') {
+            break;
+        }
+        unsigned long v = strtoul(e + 1, &e, 16);
+        if (blk == 0x4004u) {
+            frn_p50_4004_stat |= (uint16_t)(v & 0xb802u);
+        } else if (blk == 0x4005u) {
+            frn_p50_4005_stat |= (uint16_t)(v & 0x8800u);
+        }
+        s = (*e == ',') ? e + 1 : e;
+    }
+}
+static uint64_t frn_p50_4004_read(void *opaque, hwaddr off, unsigned size)
+{
+    uint16_t w = (off < 2) ? (frn_p50_4004_mask & 0xb802u) : (frn_p50_4004_stat & 0xb802u);
+    if (size == 2) {
+        return w;
+    }
+    if (size == 1) {
+        return (off & 1u) ? (w & 0xffu) : (w >> 8);
+    }
+    return ((uint64_t)(frn_p50_4004_mask & 0xb802u) << 16) | (frn_p50_4004_stat & 0xb802u);
+}
+static void frn_p50_4004_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+{
+    if (size == 2) {
+        if (off == 0) {
+            frn_p50_4004_mask = (uint16_t)(val & 0xb802u);
+        } else if (off == 2) {
+            frn_p50_4004_stat &= (uint16_t)~(val & 0xb802u);
+        }
+    } else if (size == 4 && off == 0) {
+        frn_p50_4004_mask = (uint16_t)((val >> 16) & 0xb802u);
+        frn_p50_4004_stat &= (uint16_t)~(val & 0xb802u);
+    } else if (size == 1) {
+        uint16_t b = (uint16_t)((off & 1u) ? (val & 0xffu) : ((val & 0xffu) << 8));
+        uint16_t m = (uint16_t)((off & 1u) ? 0x00ffu : 0xff00u);
+        if (off < 2) {
+            frn_p50_4004_mask = (uint16_t)(((frn_p50_4004_mask & ~m) | b) & 0xb802u);
+        } else {
+            frn_p50_4004_stat &= (uint16_t)~(b & 0xb802u);
+        }
+    }
+}
+static const MemoryRegionOps frn_p50_4004_ops = {
+    .read = frn_p50_4004_read,
+    .write = frn_p50_4004_write,
+    .endianness = DEVICE_BIG_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 4,
+};
+
+static uint64_t frn_p50_4005_read(void *opaque, hwaddr off, unsigned size)
+{
+    uint16_t w = (off < 2) ? (frn_p50_4005_mask & 0x8800u) : (frn_p50_4005_stat & 0x8800u);
+    if (size == 2) {
+        return w;
+    }
+    if (size == 1) {
+        return (off & 1u) ? (w & 0xffu) : (w >> 8);
+    }
+    return ((uint64_t)(frn_p50_4005_mask & 0x8800u) << 16) | (frn_p50_4005_stat & 0x8800u);
+}
+static void frn_p50_4005_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+{
+    if (size == 2) {
+        if (off == 0) {
+            frn_p50_4005_mask = (uint16_t)(val & 0x8800u);
+        } else if (off == 2) {
+            frn_p50_4005_stat &= (uint16_t)~(val & 0x8800u);
+        }
+    } else if (size == 4 && off == 0) {
+        frn_p50_4005_mask = (uint16_t)((val >> 16) & 0x8800u);
+        frn_p50_4005_stat &= (uint16_t)~(val & 0x8800u);
+    } else if (size == 1) {
+        uint16_t b = (uint16_t)((off & 1u) ? (val & 0xffu) : ((val & 0xffu) << 8));
+        uint16_t m = (uint16_t)((off & 1u) ? 0x00ffu : 0xff00u);
+        if (off < 2) {
+            frn_p50_4005_mask = (uint16_t)(((frn_p50_4005_mask & ~m) | b) & 0x8800u);
+        } else {
+            frn_p50_4005_stat &= (uint16_t)~(b & 0x8800u);
+        }
+    }
+}
+static const MemoryRegionOps frn_p50_4005_ops = {
+    .read = frn_p50_4005_read,
+    .write = frn_p50_4005_write,
+    .endianness = DEVICE_BIG_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 4,
+};
+
+static uint16_t frn_p50_4007_reg0c(void)
+{
+    return (uint16_t)((frn_p50_4007_en ? 0x8000u : 0u) | (frn_p50_4007_st ? 0x0080u : 0u));
+}
+static uint64_t frn_p50_4007_read(void *opaque, hwaddr off, unsigned size)
+{
+    uint16_t w = (off < 2) ? frn_p50_4007_reg0c() : frn_p50_4007_ctl;
+    if (size == 2) {
+        return w;
+    }
+    if (size == 1) {
+        return (off & 1u) ? (w & 0xffu) : (w >> 8);
+    }
+    return ((uint64_t)frn_p50_4007_reg0c() << 16) | frn_p50_4007_ctl;
+}
+static void frn_p50_4007_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+{
+    if (size == 2) {
+        if (off == 0) {
+            frn_p50_4007_en = (val & 0x8000u) ? 1 : 0;
+            if (val & 0x0080u) {
+                frn_p50_4007_st = 0; /* W1C ack per asic_irq_4007_ack_pending @ 0x104529de */
+            }
+        } else if (off == 2) {
+            frn_p50_4007_ctl = (uint16_t)val;
+            if (val & 0x0080u) {
+                frn_p50_4007_st = 1; /* start bit 7 completes & latches +0x0c bit 7 */
+            }
+        }
+    } else if (size == 4 && off == 0) {
+        frn_p50_4007_write(opaque, 0, val >> 16, 2);
+        frn_p50_4007_write(opaque, 2, val & 0xffffu, 2);
+    } else if (size == 1) {
+        if (off == 0) {
+            frn_p50_4007_en = (val & 0x80u) ? 1 : 0;
+        } else if (off == 1 && (val & 0x80u)) {
+            frn_p50_4007_st = 0;
+        } else if (off == 2) {
+            frn_p50_4007_ctl = (uint16_t)((frn_p50_4007_ctl & 0x00ffu) | ((val & 0xffu) << 8));
+        } else if (off == 3) {
+            frn_p50_4007_ctl = (uint16_t)((frn_p50_4007_ctl & 0xff00u) | (val & 0xffu));
+            if (val & 0x80u) {
+                frn_p50_4007_st = 1;
+            }
+        }
+    }
+}
+static const MemoryRegionOps frn_p50_4007_ops = {
+    .read = frn_p50_4007_read,
+    .write = frn_p50_4007_write,
+    .endianness = DEVICE_BIG_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 4,
+};
+
+int k10d_prime_irq50(void)
+{
+    return ((frn_p50_4004_mask & frn_p50_4004_stat & 0xb802u) != 0) ||
+           ((frn_p50_4005_mask & frn_p50_4005_stat & 0x8800u) != 0) ||
+           (frn_p50_4007_en && frn_p50_4007_st);
+}
+
+int k10d_csio_irq53(void)
+{
+    if (!k10d_host_sram6b) {
+        return 0;
+    }
+    uint32_t pend = (~(uint32_t)ldl_be_p(k10d_host_sram6b + 0x0c)) &
+                    (uint32_t)ldl_be_p(k10d_host_sram6b + 0x2c);
+    if (!pend) {
+        return 0;
+    }
+    if ((pend & 0x01000000u) && k10d_lcd_csio0_irq()) {
+        return 1;
+    }
+    if (k10d_host_blk5c) {
+        if ((pend & 0x02000000u) && ((lduw_be_p(k10d_host_blk5c + 0x4020) & 0x1800u) == 0x1800u)) {
+            return 1;
+        }
+        if ((pend & 0x04000000u) && ((lduw_be_p(k10d_host_blk5c + 0x4040) & 0x1800u) == 0x1800u)) {
+            return 1;
+        }
+    }
+    return 0;
+}
 
 /*
  * Boot-block recovery strap inputs, 0x50000106 / 0x50000107 (read by the boot block at
@@ -954,9 +1166,22 @@ static void k10d_init(MachineState *machine)
     memory_region_add_subregion_overlap(sysmem, 0x40090000, wc, 1);
 
     /* 0x401c0000 PRIME system/ASIC IRQ status (+0x104/+0x124 W1C) & mask (+0x106/+0x126 R/W). */
+    frn_prime_irq43_seed();
     MemoryRegion *prime_irq = g_new(MemoryRegion, 1);
     memory_region_init_io(prime_irq, NULL, &frn_prime_irq_ops, NULL, "frn.prime_irq", 0x200);
     memory_region_add_subregion_overlap(sysmem, 0x401c0000, prime_irq, 1);
+
+    /* PRIME Vector 50 sub-sources: 0x400403f4/f6, 0x40050008/0a, 0x4007000c/0e */
+    frn_prime_irq50_seed();
+    MemoryRegion *p50_4004 = g_new(MemoryRegion, 1);
+    memory_region_init_io(p50_4004, NULL, &frn_p50_4004_ops, NULL, "frn.prime50.4004", 4);
+    memory_region_add_subregion_overlap(sysmem, 0x400403f4, p50_4004, 1);
+    MemoryRegion *p50_4005 = g_new(MemoryRegion, 1);
+    memory_region_init_io(p50_4005, NULL, &frn_p50_4005_ops, NULL, "frn.prime50.4005", 4);
+    memory_region_add_subregion_overlap(sysmem, 0x40050008, p50_4005, 1);
+    MemoryRegion *p50_4007 = g_new(MemoryRegion, 1);
+    memory_region_init_io(p50_4007, NULL, &frn_p50_4007_ops, NULL, "frn.prime50.4007", 4);
+    memory_region_add_subregion_overlap(sysmem, 0x4007000c, p50_4007, 1);
 
     /* ROM window. The low 8 MiB is the main flash chip, an AMD-command-set 64 Mbit dual-boot part (8 x 8 KiB,
      * 126 x 64 KiB, 8 x 8 KiB; 16-bit big-endian bus; unlock 0x555/0x2AA). Its CFI boot-sector
@@ -1012,6 +1237,7 @@ static void k10d_init(MachineState *machine)
     MemoryRegion *sram6b = g_new(MemoryRegion, 1);
     memory_region_init_ram(sram6b, NULL, "k10d.sram6b", 0x00100000, &error_fatal);
     memory_region_add_subregion(sysmem, 0x6b000000, sram6b);
+    k10d_host_sram6b = memory_region_get_ram_ptr(sram6b);
     MemoryRegion *blk5c = g_new(MemoryRegion, 1);
     memory_region_init_ram(blk5c, NULL, "k10d.blk5c", 0x00100000, &error_fatal);
     memory_region_add_subregion(sysmem, 0x5c000000, blk5c);

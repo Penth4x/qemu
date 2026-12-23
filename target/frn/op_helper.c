@@ -23,6 +23,7 @@
 #include "hw/frn/k10d_companion.h"
 #include "hw/frn/k10d_usb.h"
 #include "hw/frn/k10d_sd.h"
+#include "hw/frn/k10d_prime_irq.h"
 #include "hw/frn/frn_env.h"   /* last: caches every getenv */
 
 /* Direct host access to the board's plain-RAM regions (hw/frn/k10d.c sets these). The
@@ -2330,37 +2331,14 @@ static inline __attribute__((always_inline)) void frn_fire_tick(CPUFRNState *e)
 
 
 /*
- * Legacy synthetic periodic IRQ firer for vectors not yet wired to their true
- * hardware peripherals (originally mislabelled as free-run / base timers):
- *   - vec 48 (0x1d, MB86S02 USB HDC): REMOVED, driven by k10d_usb_irq48().
- *   - vec 49 (0x1e, SDHCI 0x67000000): REMOVED, driven by k10d_sd_irq49().
- *   - vec 43 (0x1b, PRIME 0x401c0000), vec 50 (0x1f, PRIME 0x4004/4005/4007),
- *     vec 53 (0x22, imaging_irq_mux50, masked 0x1f at boot): remaining until
- *     their real hardware IRQ commit lands.
+ * Legacy frn_autotimer_vec[] RETIRED: all 5 vectors that previously fired
+ * synthetic periodic IRQs now have real hardware peripheral sources:
+ *   - vec 43 (0x1b, ICR 0x45b): PRIME ASIC 0x401c0000 (k10d_prime_irq43)
+ *   - vec 48 (0x1d, ICR 0x460): MB86S02 USB 2.0 HDC 0x68000000 (k10d_usb_irq48)
+ *   - vec 49 (0x1e, ICR 0x461): SDHCI Slot 1 0x67000000 (k10d_sd_irq49)
+ *   - vec 50 (0x1f, ICR 0x462): PRIME 0x4004/4005/4007 (k10d_prime_irq50)
+ *   - vec 53 (0x22, ICR 0x465): CSIO ch0-2 mux 0x5c004000/20/40 (k10d_csio_irq53)
  */
-#define FRN_AUTOTIMER_N 3
-static const uint32_t frn_autotimer_vec[FRN_AUTOTIMER_N] = { 43, 50, 53 };   /* vec56 = timer bank, modeled (frn_tmr_*) */
-static uint32_t frn_autotimer_div[FRN_AUTOTIMER_N];
-static uint8_t  frn_autotimer_pending[FRN_AUTOTIMER_N];
-static long frn_autotimer_period = 200000;
-static int  frn_autotimer_init = 0;
-static inline __attribute__((always_inline)) void frn_autotimer_tick(CPUFRNState *e)
-{
-    if (!frn_autotimer_init) {
-        frn_autotimer_init = 1;
-        const char *p = getenv("FRN_AUTOTIMER_PERIOD");
-        if (p) frn_autotimer_period = strtol(p, NULL, 0);
-        if (getenv("FRN_NO_AUTOTIMER")) frn_autotimer_period = 0;   /* disable */
-    }
-    if (frn_autotimer_period <= 0) return;
-    for (int i = 0; i < FRN_AUTOTIMER_N; i++) {
-        uint32_t icr = frn_icr(e, 0x440 + (frn_autotimer_vec[i] - 16)) & 0x1F;
-        if (icr == 0x1F) continue;                 /* not unmasked by firmware */
-        if (++frn_autotimer_div[i] < (uint32_t)frn_autotimer_period) continue;
-        frn_autotimer_div[i] = 0;
-        frn_autotimer_pending[i] = 1;
-    }
-}
 
 /* Interrupt delivery, split in two.  frn_deliver (inline, runs at every instruction boundary) evaluates every
  * source exactly once, in the original order -- several have side effects (frn_tmr_irq polls the reload
@@ -2369,11 +2347,11 @@ static inline __attribute__((always_inline)) void frn_autotimer_tick(CPUFRNState
  * (pending flags, ICR levels), which the source checks do not modify.  The common nothing-pending case used to
  * pay a large function's prologue/epilogue at every instruction. */
 enum {
-    DS_TIMER = 1u << 0, DS_DICR = 1u << 1, DS_WC = 1u << 2, DS_FIRE = 1u << 3, DS_AUTO = 1u << 4,
+    DS_TIMER = 1u << 0, DS_DICR = 1u << 1, DS_WC = 1u << 2, DS_FIRE = 1u << 3,
     DS_TMR = 1u << 5, DS_CPUCOM = 1u << 6, DS_SUBCPU = 1u << 7, DS_IMG = 1u << 8, DS_RC0 = 1u << 9,
     DS_RC1 = 1u << 10, DS_C34 = 1u << 11, DS_C36 = 1u << 12, DS_C37 = 1u << 13, DS_C38 = 1u << 14,
     DS_C41 = 1u << 15, DS_C42 = 1u << 16, DS_C44 = 1u << 17, DS_C47 = 1u << 18,
-    DS_USB = 1u << 19, DS_SD = 1u << 20,
+    DS_USB = 1u << 19, DS_SD = 1u << 20, DS_P43 = 1u << 21, DS_P50 = 1u << 22, DS_CSIO = 1u << 23,
 };
 static int cpucom_attn = 0;      /* companion-CPU attention line (vector 31), latched until delivered */
 static int subcpu_rel_irq = 0;   /* companion capture sync line (vector 30), latched until delivered */
@@ -2382,8 +2360,8 @@ static void __attribute__((noinline)) frn_deliver_slow(CPUFRNState *e, uint32_t 
 {
     /* static: QEMU builds with -ftrivial-auto-var-init=zero, which zero-filled these locals on
      * every call. One vCPU thread uses them. */
-    static uint32_t lev[24 + FRN_FIRE_MAX + FRN_AUTOTIMER_N], vec[24 + FRN_FIRE_MAX + FRN_AUTOTIMER_N];
-    static int kind[24 + FRN_FIRE_MAX + FRN_AUTOTIMER_N];
+    static uint32_t lev[28 + FRN_FIRE_MAX], vec[28 + FRN_FIRE_MAX];
+    static int kind[28 + FRN_FIRE_MAX];
     int n = 0;
     if (m & DS_TIMER) { lev[n] = e->pending_level; vec[n] = e->pending_vec; kind[n] = 0; n++; }
     if (m & DS_DICR)  { lev[n] = frn_icr(e, 0x46f) & 0x1F; vec[n] = DELAYED_VEC; kind[n] = 1; n++; }
@@ -2392,13 +2370,7 @@ static void __attribute__((noinline)) frn_deliver_slow(CPUFRNState *e, uint32_t 
         for (int i = 0; i < frn_fire_n; i++)
             if (frn_fire_pending[i]) {
                 lev[n] = frn_icr(e, 0x440 + (frn_fire_vec[i] - 16)) & 0x1F;
-                vec[n] = frn_fire_vec[i]; kind[n] = 10 + i; n++;
-            }
-    if (m & DS_AUTO)
-        for (int i = 0; i < FRN_AUTOTIMER_N; i++)
-            if (frn_autotimer_pending[i]) {
-                lev[n] = frn_icr(e, 0x440 + (frn_autotimer_vec[i] - 16)) & 0x1F;
-                vec[n] = frn_autotimer_vec[i]; kind[n] = 30 + i; n++;
+                vec[n] = frn_fire_vec[i]; kind[n] = 40 + i; n++;
             }
     if (m & DS_TMR)    { lev[n] = frn_icr(e, 0x440 + (FRN_TMR_VEC - 16)) & 0x1F; vec[n] = FRN_TMR_VEC; kind[n] = 3; n++; }
     if (m & DS_CPUCOM) { lev[n] = frn_icr(e, 0x44f) & 0x1F; vec[n] = 31; kind[n] = 4; n++; }
@@ -2416,6 +2388,9 @@ static void __attribute__((noinline)) frn_deliver_slow(CPUFRNState *e, uint32_t 
     if (m & DS_C47)    { lev[n] = frn_icr(e, 0x45f) & 0x1F; vec[n] = 47; kind[n] = 8; n++; }
     if (m & DS_USB)    { lev[n] = frn_icr(e, 0x460) & 0x1F; vec[n] = 48; kind[n] = 9; n++; }
     if (m & DS_SD)     { lev[n] = frn_icr(e, 0x461) & 0x1F; vec[n] = 49; kind[n] = 10; n++; }
+    if (m & DS_P43)    { lev[n] = frn_icr(e, 0x45b) & 0x1F; vec[n] = 43; kind[n] = 11; n++; }
+    if (m & DS_P50)    { lev[n] = frn_icr(e, 0x462) & 0x1F; vec[n] = 50; kind[n] = 12; n++; }
+    if (m & DS_CSIO)   { lev[n] = frn_icr(e, 0x465) & 0x1F; vec[n] = 53; kind[n] = 13; n++; }
     if (n == 0) return;
     /* insertion sort ascending by level (highest priority = lowest number first) */
     for (int i = 1; i < n; i++) {
@@ -2454,8 +2429,7 @@ static void __attribute__((noinline)) frn_deliver_slow(CPUFRNState *e, uint32_t 
         if (kind[i] == 2) e->wc_pending = 0;
         if (kind[i] == 4) cpucom_attn = 0;
         if (kind[i] == 7) subcpu_rel_irq = 0;
-        if (kind[i] >= 10 && kind[i] < 30) frn_fire_pending[kind[i] - 10] = 0;
-        if (kind[i] >= 30) frn_autotimer_pending[kind[i] - 30] = 0;
+        if (kind[i] >= 40 && kind[i] < 40 + FRN_FIRE_MAX) frn_fire_pending[kind[i] - 40] = 0;
         uint32_t saved_ps = pack_ps(e);  /* FR: save pre-trap PS (user S=1) BEFORE entering system mode */
         set_sflag(e, 0);
         push32(e, saved_ps);
@@ -2467,7 +2441,7 @@ static void __attribute__((noinline)) frn_deliver_slow(CPUFRNState *e, uint32_t 
         if (frn_tr_irq) {
             fprintf(frn_tr_out, "[irq] vec%-2u %-9s -> 0x%08x  ilm->%-2u  "
                     "from 0x%08x\n", vec[i],
-                    kind[i]==0?"timer":kind[i]==3?"tmrbank":kind[i]==1?"dicr":kind[i]==2?"watch-cnt":kind[i]==4?"cpucom":kind[i]==5?"imgproc":kind[i]==6?"rescon":kind[i]==9?"usb":kind[i]==10?"sdhc":kind[i]>=30?"autotmr":"fire",
+                    kind[i]==0?"timer":kind[i]==3?"tmrbank":kind[i]==1?"dicr":kind[i]==2?"watch-cnt":kind[i]==4?"cpucom":kind[i]==5?"imgproc":kind[i]==6?"rescon":kind[i]==7?"subcpu":kind[i]==8?"cap":kind[i]==9?"usb":kind[i]==10?"sdhc":kind[i]==11?"prime43":kind[i]==12?"prime50":kind[i]==13?"csio":"fire",
                     handler, lev[i], rd32(e, e->regs[15]));
         }
         return;
@@ -2482,7 +2456,6 @@ static inline __attribute__((always_inline)) void frn_deliver_impl(CPUFRNState *
     if (e->dicr_pending)  m |= DS_DICR;
     if (e->wc_pending)    m |= DS_WC;
     for (int i = 0; i < frn_fire_n; i++) if (frn_fire_pending[i]) { m |= DS_FIRE; break; }
-    for (int i = 0; i < FRN_AUTOTIMER_N; i++) if (frn_autotimer_pending[i]) { m |= DS_AUTO; break; }
     if (frn_tmr_irq(e)) m |= DS_TMR;
     /* Companion-CPU attention line (k10d_companion.c, or the k10d_cpucom.c message model): vector 31,
      * level from ICR15. */
@@ -2528,6 +2501,10 @@ static inline __attribute__((always_inline)) void frn_deliver_impl(CPUFRNState *
     if (unlikely(k10d_usb_active) && k10d_usb_irq48()) m |= DS_USB;
     /* SDHCI Slot 1 (0x67000000, hw/frn/k10d.c): level-triggered vector 49, ICR33 (0x461). */
     if (k10d_sd_irq49()) m |= DS_SD;
+    /* PRIME ASIC vec 43 (0x401c0000), vec 50 (0x4004/4005/4007), CSIO mux vec 53 (0x5c004000). */
+    if (k10d_prime_irq43()) m |= DS_P43;
+    if (k10d_prime_irq50()) m |= DS_P50;
+    if (k10d_csio_irq53())  m |= DS_CSIO;
     if (unlikely(m)) frn_deliver_slow(e, m);
 }
 static inline __attribute__((always_inline)) void frn_deliver(CPUFRNState *e) { frn_deliver_impl(e, 0); }
@@ -3034,14 +3011,13 @@ static void frn_interp_one(CPUFRNState *env)
             long n_ = frn_clk_owed; frn_clk_owed = 0;
             for (long t_ = 0; t_ < n_; t_++) {
                 frn_clk++;
-                frn_timer_tick(env); frn_watch_tick(env); frn_fire_tick(env); frn_autotimer_tick(env);
+                frn_timer_tick(env); frn_watch_tick(env); frn_fire_tick(env);
                 frn_dev_tick(env);
             }
         } else {
             frn_timer_tick(env);
             frn_watch_tick(env);
             frn_fire_tick(env);
-            frn_autotimer_tick(env);
         }
         frn_deliver(env);          /* may set env->pc to an ISR handler */
         frn_wake_inject(env);      /* diagnostic: post a chosen eventflag from idle */
@@ -3512,13 +3488,7 @@ static int frn_lean_ok(void)
     return ok = 1;
 }
 
-/* FRN_JIT: frn_watch_tick + frn_autotimer_tick on a deadline.  Per call each unmasked counter (ICR level != 0x1f)
- * increments and sets its pending flag on the call where it reaches its period; masked ones do nothing.  The
- * counters are read nowhere else.  So while the ICR bytes they read (0x459 watch, 0x45b/0x460-0x462/0x465
- * autotimers, inside the 16 bytes compared here) are unchanged, the calls before the next expiry only
- * increment: those are skipped and applied in one step on the call where the ICR bytes changed (the skipped
- * calls all saw the old bytes) or where the first counter expires, and that call then runs the original
- * ticks.  Exact per call, so also under FRN_CLOCK=calls where the ticks run per owed clock tick. */
+/* FRN_JIT: frn_watch_tick on a deadline (frn_autotimer retired). */
 static long frn_wa_calls, frn_wa_base, frn_wa_due = -1;
 static uint8_t frn_wa_icr[16];
 static inline __attribute__((always_inline)) void frn_wa_tick_lean(CPUFRNState *e)
@@ -3529,32 +3499,21 @@ static inline __attribute__((always_inline)) void frn_wa_tick_lean(CPUFRNState *
         long k = c - 1 - frn_wa_base;
         if (k > 0) {
             if ((frn_wa_icr[WC_ICR - 0x458] & 0x1F) != 0x1F) e->wc_div += (uint32_t)k;
-            if (frn_autotimer_period > 0)
-                for (int i = 0; i < FRN_AUTOTIMER_N; i++)
-                    if ((frn_wa_icr[0x440 + (frn_autotimer_vec[i] - 16) - 0x458] & 0x1F) != 0x1F)
-                        frn_autotimer_div[i] += (uint32_t)k;
         }
     }
     frn_watch_tick(e);
-    frn_autotimer_tick(e);
     frn_wa_base = c;
     memcpy(frn_wa_icr, k10d_host_lowram + 0x458, 16);
     long due = -1;
     if ((frn_wa_icr[WC_ICR - 0x458] & 0x1F) != 0x1F) due = c + (long)(WC_PERIOD - e->wc_div);
-    if (frn_autotimer_period > 0)
-        for (int i = 0; i < FRN_AUTOTIMER_N; i++)
-            if ((frn_wa_icr[0x440 + (frn_autotimer_vec[i] - 16) - 0x458] & 0x1F) != 0x1F) {
-                long d = c + (long)((uint32_t)frn_autotimer_period - frn_autotimer_div[i]);
-                if (due < 0 || d < due) due = d;
-            }
-    frn_wa_due = due < 0 ? (1L << 62) : due;   /* all masked: nothing until an ICR byte changes */
+    frn_wa_due = due < 0 ? (1L << 62) : due;   /* masked: nothing until an ICR byte changes */
 }
 static int frn_wa_ok = -1;                     /* lazy ticks need host low RAM and no IRQ trace / fire knob */
 static inline __attribute__((always_inline)) void frn_wa_ticks(CPUFRNState *e)
 {
     if (unlikely(frn_wa_ok < 0)) frn_wa_ok = k10d_host_lowram && !frn_tr_irq;
     if (likely(frn_wa_ok)) frn_wa_tick_lean(e);
-    else { frn_watch_tick(e); frn_autotimer_tick(e); }
+    else { frn_watch_tick(e); }
 }
 
 static void frn_interp_lean(CPUFRNState *env)

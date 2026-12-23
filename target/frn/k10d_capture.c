@@ -554,7 +554,9 @@ static int cap_jpg_huffman_loaded(void)
     return 1;
 }
 
-static void cap_jpg_encode(void)
+/* Returns 0 = OK, 1 = stream size limit overflow (lim > 0 && n > lim -> 0x40030ff6 |= 0x4000),
+ * -1 = rejected/error (output byte count stays 0). */
+static int cap_jpg_encode(void)
 {
     /* Clear output byte count first so a rejected/failed encode never leaks stale length */
     bank_4003[0x000bu] = 0;
@@ -567,7 +569,7 @@ static void cap_jpg_encode(void)
             fprintf(stderr,
                     "[cap] STRICT: JPEG encode rejected — Huffman tables 0x40030200..0x4003032f not loaded\n");
         }
-        return;
+        return -1;
     }
 
     uint32_t dma_w = b_rd16(bank_4003, 0x0f04u);
@@ -584,7 +586,7 @@ static void cap_jpg_encode(void)
     uint8_t  mode  = bank_4003[0x0000u];
     int      sub   = mode & 7; /* 0=4:4:4, 1=4:2:2, 2=4:2:0 */
 
-    if (!dma_w || !dma_h || dma_w > 16384 || dma_h > 16384) return;
+    if (!dma_w || !dma_h || dma_w > 16384 || dma_h > 16384) return -1;
     if (!ew || !eh || ew > dma_w || eh > dma_h) {
         ew = dma_w;
         eh = dma_h;
@@ -596,7 +598,7 @@ static void cap_jpg_encode(void)
     uint32_t ch = (sub == 2) ? ((dma_h + 1u) >> 1) : dma_h;
     const uint8_t *pCb = cap_sdram_ptr(cba, ch * cstr);
     const uint8_t *pCr = cap_sdram_ptr(cra, ch * cstr);
-    if (!pY || !pCb || !pCr) return;
+    if (!pY || !pCb || !pCr) return -1;
 
     struct jpeg_compress_struct c;
     CapJerr jerr;
@@ -608,7 +610,7 @@ static void cap_jpg_encode(void)
     if (sigsetjmp(jerr.jb, 0)) {
         jpeg_destroy_compress(&c);
         free(out);
-        return;
+        return -1;
     }
     jpeg_mem_dest(&c, &out, &n);
     c.image_width = ew;
@@ -666,7 +668,8 @@ static void cap_jpg_encode(void)
     jpeg_finish_compress(&c);
     jpeg_destroy_compress(&c);
 
-    uint32_t wlen = (lim > 0 && n > lim) ? lim : (uint32_t)n;
+    int overflow = (lim > 0 && n > lim) ? 1 : 0;
+    uint32_t wlen = overflow ? lim : (uint32_t)n;
     uint8_t *dst = cap_sdram_ptr(sa, wlen);
     if (dst && wlen > 0) {
         memcpy(dst, out, wlen);
@@ -678,46 +681,91 @@ static void cap_jpg_encode(void)
     bank_4003[0x000du] = (uint8_t)(cnt & 0xffu);
     wr_4003[0x000bu] = wr_4003[0x000cu] = wr_4003[0x000du] = 1;
     if (cap_log) {
-        fprintf(stderr, "[cap] JPEG encode %ux%u (from %ux%u) -> 0x%08x %lu bytes (wrote %u, lim %u)\n",
-                ew, eh, dma_w, dma_h, sa, n, wlen, lim);
+        fprintf(stderr, "[cap] JPEG encode %ux%u (from %ux%u) -> 0x%08x %lu bytes (wrote %u, lim %u%s)\n",
+                ew, eh, dma_w, dma_h, sa, n, wlen, lim, overflow ? " OVERFLOW" : "");
     }
     free(out);
+    return overflow;
 }
 
-static void cap_jpg_analyze(void)
+/*
+ * AnalyzeMarker (mode bit 3 = 1, en00e bit 3 = 1):
+ * Derived from dispatch_apex_mode_events @ 0x105001fe (settings_entry_mgr_264.c:270-366)
+ * and configure_sensor_readout_sequence @ 0x10500fe4 (sensor_sync_ctx.c:35-77):
+ *   returns  0: valid SOI + SOF0..3 parsed -> 0x4003000f |= 0x08
+ *   returns -1: missing SOI or corrupt/missing SOF -> 0x4003000f |= 0x04 (marker error)
+ *   returns -2: valid SOI hit stream limit without SOF -> 0x40030ff6 |= 0x4000 (stream limit)
+ */
+static int cap_jpg_analyze(void)
 {
-    uint32_t sa = b_rd32(bank_4003, 0x0f28u);
-    const uint8_t *p = cap_sdram_ptr(sa, 65536);
-    uint16_t w = 640, h = 480;
-    uint8_t f = 1;
-    if (p && p[0] == 0xff && p[1] == 0xd8) {
-        uint32_t off = 2;
-        for (int i = 0; i < 64 && off + 12 < 65536; i++) {
-            if (p[off] != 0xff) break;
-            uint8_t m = p[off + 1];
-            if (m == 0xd9 || m == 0xda) break;
-            uint16_t len = (uint16_t)((p[off + 2] << 8) | p[off + 3]);
-            if (len < 2) break;
-            if (m >= 0xc0 && m <= 0xc3 && off + 12 < 65536) {
-                h = (uint16_t)((p[off + 5] << 8) | p[off + 6]);
-                w = (uint16_t)((p[off + 7] << 8) | p[off + 8]);
-                uint8_t sf = p[off + 11];
-                f = (sf == 0x11) ? 0 : (sf == 0x21) ? 1 : (sf == 0x22) ? 2 : 3;
-                break;
-            }
-            off += 2u + len;
+    uint32_t sa  = b_rd32(bank_4003, 0x0f28u);
+    uint32_t lim = (uint32_t)b_rd16(bank_4003, 0x0f24u) * 512u;
+    uint32_t scan = (lim > 0 && lim < 65536u) ? lim : 65536u;
+    const uint8_t *p = cap_sdram_ptr(sa, scan);
+    if (!p || scan < 4 || p[0] != 0xff || p[1] != 0xd8) {
+        if (cap_log) {
+            fprintf(stderr, "[cap] JPEG analyze 0x%08x -> ERR (bad/missing SOI)\n", sa);
         }
+        return -1;
     }
-    b_wr16(bank_4003, 0x0007u, h);
-    b_wr16(bank_4003, 0x0009u, w);
-    bank_4003[0x0000u] = (uint8_t)((bank_4003[0x0000u] & ~7u) | f);
-    wr_4003[0x0000u] = wr_4003[0x0007u] = wr_4003[0x0008u] = wr_4003[0x0009u] = wr_4003[0x000au] = 1;
-    if (cap_log) {
-        fprintf(stderr, "[cap] JPEG analyze 0x%08x -> %ux%u fmt=%u\n", sa, w, h, f);
+    uint32_t off = 2;
+    for (int i = 0; i < 64; i++) {
+        if (off + 4 > scan) {
+            if (cap_log) {
+                fprintf(stderr, "[cap] JPEG analyze 0x%08x -> STREAM LIMIT (scan=%u)\n", sa, scan);
+            }
+            return -2;
+        }
+        if (p[off] != 0xff) {
+            if (cap_log) {
+                fprintf(stderr, "[cap] JPEG analyze 0x%08x -> ERR (non-marker at +%u)\n", sa, off);
+            }
+            return -1;
+        }
+        uint8_t m = p[off + 1];
+        if (m == 0xd9 || m == 0xda) {
+            if (cap_log) {
+                fprintf(stderr, "[cap] JPEG analyze 0x%08x -> ERR (EOI/SOS before SOF)\n", sa);
+            }
+            return -1;
+        }
+        uint16_t len = (uint16_t)((p[off + 2] << 8) | p[off + 3]);
+        if (len < 2) {
+            return -1;
+        }
+        if (m >= 0xc0 && m <= 0xc3) {
+            if (off + 12 > scan) {
+                return -2;
+            }
+            uint16_t h = (uint16_t)((p[off + 5] << 8) | p[off + 6]);
+            uint16_t w = (uint16_t)((p[off + 7] << 8) | p[off + 8]);
+            uint8_t sf = p[off + 11];
+            uint8_t f  = (sf == 0x11) ? 0 : (sf == 0x21) ? 1 : (sf == 0x22) ? 2 : 3;
+            b_wr16(bank_4003, 0x0007u, h);
+            b_wr16(bank_4003, 0x0009u, w);
+            bank_4003[0x0000u] = (uint8_t)((bank_4003[0x0000u] & ~7u) | f);
+            wr_4003[0x0000u] = wr_4003[0x0007u] = wr_4003[0x0008u] = wr_4003[0x0009u] = wr_4003[0x000au] = 1;
+            if (cap_log) {
+                fprintf(stderr, "[cap] JPEG analyze 0x%08x -> %ux%u fmt=%u\n", sa, w, h, f);
+            }
+            return 0;
+        }
+        if (off + 2u + len > scan) {
+            return -2;
+        }
+        off += 2u + len;
     }
+    return -1;
 }
 
-static void cap_jpg_decode(void)
+/*
+ * JPEG Decode (mode bit 3 = 1, en00e bit 3 = 0):
+ * Derived from dispatch_apex_mode_events @ 0x105001fe (settings_entry_mgr_264.c:340-355)
+ * and configure_and_start_sensor_readout @ 0x1050133c (sensor_sync_ctx.c:135-190):
+ *   returns  0: decode OK -> 0x40030402 |= 0x0080 and 0x4003000f |= 0x40
+ *   returns -1: corrupt stream or invalid DMA -> 0x4003000f |= 0x20 (decode error)
+ */
+static int cap_jpg_decode(void)
 {
     uint32_t sa    = b_rd32(bank_4003, 0x0f28u);
     uint32_t lim   = (uint32_t)b_rd16(bank_4003, 0x0f24u) * 512u;
@@ -734,17 +782,17 @@ static void cap_jpg_decode(void)
                       (cra > cba && (cra - cba) <= ((dma_h + 1u) >> 1) * cstr + 4096u);
     if (!lim) lim = 8 * 1024 * 1024;
     if (lim > 32 * 1024 * 1024) lim = 32 * 1024 * 1024;
-    if (!dma_w || !dma_h || dma_w > 16384 || dma_h > 16384) return;
+    if (!dma_w || !dma_h || dma_w > 16384 || dma_h > 16384) return -1;
     if (!ystr) ystr = dma_w;
     if (!cstr) cstr = (sub == 0 && !out420) ? dma_w : (dma_w >> 1);
 
     const uint8_t *in = cap_sdram_ptr(sa, lim);
-    if (!in) return;
+    if (!in) return -1;
     uint8_t *pY  = cap_sdram_ptr(ya,  dma_h * ystr);
     uint32_t ch  = out420 ? ((dma_h + 1u) >> 1) : dma_h;
     uint8_t *pCb = cap_sdram_ptr(cba, ch * cstr);
     uint8_t *pCr = cap_sdram_ptr(cra, ch * cstr);
-    if (!pY || !pCb || !pCr) return;
+    if (!pY || !pCb || !pCr) return -1;
 
     struct jpeg_decompress_struct d;
     CapJerr jerr;
@@ -754,7 +802,7 @@ static void cap_jpg_decode(void)
     if (sigsetjmp(jerr.jb, 0)) {
         jpeg_destroy_decompress(&d);
         if (cap_log) fprintf(stderr, "[cap] JPEG decode failed at 0x%08x\n", sa);
-        return;
+        return -1;
     }
     jpeg_mem_src(&d, in, lim);
     jpeg_read_header(&d, TRUE);
@@ -793,6 +841,7 @@ static void cap_jpg_decode(void)
         fprintf(stderr, "[cap] JPEG decode 0x%08x (%ux%u -> %ux%u sub=%d) -> Y=0x%08x\n",
                 sa, ow, oh, dma_w, dma_h, sub, ya);
     }
+    return 0;
 }
 #endif /* CONFIG_VNC_JPEG */
 
@@ -1117,22 +1166,38 @@ void k10d_cap_tick(void)
         uint8_t  mode  = bank_4003[0x0000u];
         if ((mode & 0x08u) && (en00e & 0x08u)) {
             /* AnalyzeMarker (mode bit 3 = decode/analyze, en00e bit 3 = analyze) */
+            int rc = 0;
 #ifdef CONFIG_VNC_JPEG
-            cap_jpg_analyze();
+            rc = cap_jpg_analyze();
 #endif
-            bank_4003[0x000fu] |= 0x08u;
+            if (rc == 0) {
+                bank_4003[0x000fu] |= 0x08u;
+            } else if (rc == -2) {
+                b_wr16(bank_4003, 0x0ff6u, (uint16_t)(b_rd16(bank_4003, 0x0ff6u) | 0x4000u));
+            } else {
+                bank_4003[0x000fu] |= 0x04u;
+            }
         } else if (mode & 0x08u) {
             /* Decode (mode bit 3 = decode) */
+            int rc = 0;
 #ifdef CONFIG_VNC_JPEG
-            cap_jpg_decode();
+            rc = cap_jpg_decode();
 #endif
-            b_wr16(bank_4003, 0x0402u, (uint16_t)(en402 | 0x0080u));
-            bank_4003[0x000fu] |= 0x40u;
+            if (rc == 0) {
+                b_wr16(bank_4003, 0x0402u, (uint16_t)(en402 | 0x0080u));
+                bank_4003[0x000fu] |= 0x40u;
+            } else {
+                bank_4003[0x000fu] |= 0x20u;
+            }
         } else {
             /* Encode (mode bit 3 clear) */
+            int rc = 0;
 #ifdef CONFIG_VNC_JPEG
-            cap_jpg_encode();
+            rc = cap_jpg_encode();
 #endif
+            if (rc > 0) {
+                b_wr16(bank_4003, 0x0ff6u, (uint16_t)(b_rd16(bank_4003, 0x0ff6u) | 0x4000u));
+            }
             b_wr16(bank_4003, 0x0402u, (uint16_t)(en402 | 0x0080u));
         }
     }
