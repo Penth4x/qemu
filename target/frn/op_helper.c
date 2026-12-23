@@ -1955,6 +1955,51 @@ static void frn_dma_d60_start(CPUFRNState *e)
     }
     frn_dma_d60_xfer(e, src, dst, n);
 }
+/* DMA channels 0-2 (0xd00/0xd20/0xd40; channel 3 at 0xd60 is the SD block mover above).
+ * dma_ctrl_subsys_mgr builds all four from one driver (dma_channel_driver.c): +0 ctrl0, +2 status
+ * (bit 15 busy, bit 8 done; dma_channel_ack_status keeps only bit 7), +4 ctrl1 (bits 2-0 dst width,
+ * bit 3 dst increment, bits 7-5 src width, bit 8 src increment, bit 14 interrupt enable, bit 15
+ * start), +8 source, +0xc destination, +0x18 byte count.  Width 0/1/2 = 8/16/32-bit, 5 = 32-byte
+ * bursts (dma_channel_start_async picks it for 32-byte-aligned copies; moved here as words).
+ * Stock starts these channels only from dma_channel_run_sync (polls busy, then tests done) - the
+ * service-menu memory test uses channel 0 (svc 0x9c) - and never sets bit 14; the interrupt
+ * (vectors 58-60, ICR 0x46a-0x46c, level while done and enabled) is modelled for completeness. */
+static uint8_t frn_gdma_irq_en;   /* bit ch: interrupt enabled on the last start */
+static void frn_gdma_start(CPUFRNState *e, int ch, uint32_t c1)
+{
+    uint32_t b = 0xd00u + ch * 0x20u;
+    uint32_t src = cpu_ldl_be_data(e, b + 8), dst = cpu_ldl_be_data(e, b + 0xc), n = cpu_ldl_be_data(e, b + 0x18);
+    uint32_t sw = (c1 >> 5) & 7, dw = c1 & 7;
+    int sinc = (c1 >> 8) & 1, dinc = (c1 >> 3) & 1;
+    static int lg = -1; if (lg < 0) lg = getenv("FRN_DMA_LOG") ? 1 : 0;
+    uint32_t es = (sw == 0 || dw == 0) ? 1 : (sw == 1 || dw == 1) ? 2 : 4;
+    if ((sw > 2 && sw != 5) || (dw > 2 && dw != 5) || sw != dw) {
+        static int warned; if (!warned) { warned = 1; fprintf(stderr, "[dma] ch%d ctrl1 0x%04x: width src %u dst %u not used by stock; copying in %u-byte units\n", ch, c1, sw, dw, es); }
+    }
+    if (lg) fprintf(stderr, "[dma ch%d] 0x%08x%s -> 0x%08x%s  %u bytes  unit %u%s\n", ch, src, sinc ? "+" : "",
+                    dst, dinc ? "+" : "", n, es, (c1 & 0x4000) ? "  irq" : "");
+    if (n > 0x1000000) n = 0;
+    for (uint32_t i = 0; i + es <= n; i += es) {   /* the DMA's own reads/writes: hardware, not the running task */
+        uint32_t sa = sinc ? src + i : src, da = dinc ? dst + i : dst, v;
+        etr_nest++;
+        if (es == 4)      { v = rd32(e, sa); wr32(e, da, v); }
+        else if (es == 2) { v = rd16(e, sa); wr16(e, da, v); }
+        else              { v = rd8(e, sa);  wr8(e, da, v); }
+        etr_nest--;
+        frn_etr_hw(es, da, v);
+    }
+    cpu_stw_be_data(e, b + 4, c1 & 0x7fff);        /* start bit reads back clear once the transfer is over */
+    cpu_stw_be_data(e, b + 2, (cpu_lduw_be_data(e, b + 2) & 0x0080) | 0x0100); frn_etr_hw(2, b + 2, 0x0100);
+    if (c1 & 0x4000) frn_gdma_irq_en |= 1u << ch; else frn_gdma_irq_en &= ~(1u << ch);
+}
+static inline int frn_gdma_irq(CPUFRNState *e, int ch)
+{
+    if (likely(!(frn_gdma_irq_en & (1u << ch)))) return 0;
+    uint32_t b = 0xd00u + ch * 0x20u;
+    if ((cpu_lduw_be_data(e, b + 2) & 0x0100) && (cpu_lduw_be_data(e, b + 4) & 0x4000)) return 1;
+    frn_gdma_irq_en &= ~(1u << ch);                /* acked or disabled: line drops */
+    return 0;
+}
 static inline void wr16_raw(CPUFRNState *e, uint32_t a, uint32_t v)
 {
     ioc_note(e, a, 1, 16, v);
@@ -1970,6 +2015,7 @@ static inline void wr16_raw(CPUFRNState *e, uint32_t a, uint32_t v)
     frn_wr_hist(a); frn_wr_watch(e, a, v);
     cpu_stw_be_data(e, a, v & 0xffff); frn_rbw_mark(a, 2);
     if (a == 0xd64 && (v & 0x8000)) frn_dma_d60_start(e);
+    else if ((a == 0xd04 || a == 0xd24 || a == 0xd44) && (v & 0x8000)) frn_gdma_start(e, (int)((a - 0xd04) >> 5), v & 0xffff);
     if ((a & 0xffff0000u) == 0x40060000u || (a - 0x40020000u) < 0x2000u || (a - 0x400f0000u) < 0x2000u) {   /* image-processor model */
         k10d_img_env = e; k10d_img_set_store(k10d_img_st8); k10d_img_set_load(k10d_img_ld8);
         k10d_img_write16(a, v & 0xffff, frn_tr_out ? frn_tr_out : stderr, k10d_img_ram16, k10d_img_ram32);
@@ -2345,7 +2391,7 @@ enum {
     DS_RC1 = 1u << 10, DS_C34 = 1u << 11, DS_C36 = 1u << 12, DS_C37 = 1u << 13, DS_C38 = 1u << 14,
     DS_C41 = 1u << 15, DS_C42 = 1u << 16, DS_C44 = 1u << 17, DS_C47 = 1u << 18,
     DS_USB = 1u << 19, DS_SD = 1u << 20, DS_P43 = 1u << 21, DS_P50 = 1u << 22, DS_CSIO = 1u << 23,
-    DS_BTM = 1u << 24,
+    DS_BTM = 1u << 24, DS_GDMA = 1u << 25,
 };
 static int cpucom_attn = 0;      /* companion-CPU attention line (vector 31), latched until delivered */
 static int subcpu_rel_irq = 0;   /* companion capture sync line (vector 30), latched until delivered */
@@ -2368,6 +2414,8 @@ static void __attribute__((noinline)) frn_deliver_slow(CPUFRNState *e, uint32_t 
     if (m & DS_TMR)    { lev[n] = frn_icr(e, 0x440 + (FRN_TMR_VEC - 16)) & 0x1F; vec[n] = FRN_TMR_VEC; kind[n] = 3; n++; }
     if (m & DS_BTM)    for (int ch = 0; ch < 2; ch++) if (frn_btm_irq(e, ch)) {
         lev[n] = frn_icr(e, 0x449 + ch) & 0x1F; vec[n] = 25 + ch; kind[n] = 14; n++; }
+    if (m & DS_GDMA)   for (int ch = 0; ch < 3; ch++) if (frn_gdma_irq(e, ch)) {
+        lev[n] = frn_icr(e, 0x46a + ch) & 0x1F; vec[n] = 58 + ch; kind[n] = 15; n++; }
     if (m & DS_CPUCOM) { lev[n] = frn_icr(e, 0x44f) & 0x1F; vec[n] = 31; kind[n] = 4; n++; }
     if (m & DS_SUBCPU) { lev[n] = frn_icr(e, 0x44e) & 0x1F; vec[n] = 30; kind[n] = 7; n++; }
     if (m & DS_IMG)    { lev[n] = frn_icr(e, 0x453) & 0x1F; vec[n] = 35; kind[n] = 5; n++; }
@@ -2419,7 +2467,7 @@ static void __attribute__((noinline)) frn_deliver_slow(CPUFRNState *e, uint32_t 
         if (frn_tr_irq) {
             fprintf(frn_tr_out, "[irq] vec%-2u %-9s -> 0x%08x  ilm->%-2u  "
                     "from 0x%08x\n", vec[i],
-                    kind[i]==0?"timer":kind[i]==3?"tmrbank":kind[i]==1?"dicr":kind[i]==4?"cpucom":kind[i]==5?"imgproc":kind[i]==6?"rescon":kind[i]==7?"subcpu":kind[i]==8?"cap":kind[i]==9?"usb":kind[i]==10?"sdhc":kind[i]==11?"prime43":kind[i]==12?"prime50":kind[i]==13?"csio":kind[i]==14?"btimer":"fire",
+                    kind[i]==0?"timer":kind[i]==3?"tmrbank":kind[i]==1?"dicr":kind[i]==4?"cpucom":kind[i]==5?"imgproc":kind[i]==6?"rescon":kind[i]==7?"subcpu":kind[i]==8?"cap":kind[i]==9?"usb":kind[i]==10?"sdhc":kind[i]==11?"prime43":kind[i]==12?"prime50":kind[i]==13?"csio":kind[i]==14?"btimer":kind[i]==15?"dma":"fire",
                     handler, lev[i], rd32(e, e->regs[15]));
         }
         return;
@@ -2435,6 +2483,7 @@ static inline __attribute__((always_inline)) void frn_deliver_impl(CPUFRNState *
     for (int i = 0; i < frn_fire_n; i++) if (frn_fire_pending[i]) { m |= DS_FIRE; break; }
     if (frn_tmr_irq(e)) m |= DS_TMR;
     if (frn_btm_irq(e, 0) || frn_btm_irq(e, 1)) m |= DS_BTM;
+    if (unlikely(frn_gdma_irq_en) && (frn_gdma_irq(e, 0) || frn_gdma_irq(e, 1) || frn_gdma_irq(e, 2))) m |= DS_GDMA;
     /* Companion-CPU attention line (k10d_companion.c, or the k10d_cpucom.c message model): vector 31,
      * level from ICR15. */
     if (!cpucom_attn) {
