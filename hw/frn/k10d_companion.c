@@ -899,6 +899,7 @@ static uint8_t sub_rd8(uint32_t a)
 {
     if (a == 0xB3) return __atomic_load_n(&sub_udc[0], __ATOMIC_RELAXED);
     if (a == 0xB2) return __atomic_load_n(&sub_udc[1], __ATOMIC_RELAXED);
+    if (a == 0xB5 || a == 0xB9) return sub_io[a] | 0x08;   /* CCRL: the counter-clear bit reads 1 */
     if (a < 0x10) {                                        /* PDR0-F; DDR at 0x400+ (1 = output) */
         uint8_t ddr = sub_io[0x400 + a];
         return (sub_io[a] & ddr) | (brd_port_pins(a) & ~ddr);
@@ -1068,6 +1069,12 @@ static void sub_periph_link(uint32_t a, uint8_t v)
 static void sub_wr8(uint32_t a, uint8_t v)
 {
     sub_ioh_note(a, v); sub_iow_note(a, v);
+    /* Up/down counter control CCRL0 (0xB5) / CCRL1 (0xB9): writing 0 to bit 3 clears that channel's count
+     * (UDCR0 0xB3 / UDCR1 0xB2). The companion clears both on its ~10 s meter-off path and zeroes its own
+     * baselines (0x3c04e/0x3c04f) with them; a count left standing there reads back as a fresh detent, which
+     * re-arms the meter timer and repeats every cycle. */
+    if (a == 0xB5 && !(v & 0x08)) __atomic_store_n(&sub_udc[0], 0, __ATOMIC_RELAXED);
+    if (a == 0xB9 && !(v & 0x08)) __atomic_store_n(&sub_udc[1], 0, __ATOMIC_RELAXED);
     if (a == 0xd1 || a == 0xc1) sub_periph_link(a, v);
     if (a == 1) lcd_select(v);
     if (a == 2 || a == 5 || a == 8) sub_shutter_sound(a, v);
