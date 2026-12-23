@@ -21,6 +21,7 @@
 #include "system/runstate.h"
 #include "system/memory.h"
 #include "hw/frn/k10d_companion.h"
+#include "hw/frn/k10d_usb.h"
 #include "hw/frn/frn_env.h"   /* last: caches every getenv */
 
 /* Direct host access to the board's plain-RAM regions (hw/frn/k10d.c sets these). The
@@ -2330,21 +2331,16 @@ static inline __attribute__((always_inline)) void frn_fire_tick(CPUFRNState *e)
 }
 
 
-/* Built-in autonomous (free-running) timers the firmware unmasks. On real
- * hardware the 32-bit free-run timer (vec43) and the base timers (vec48/49/50)
- * count on their own clock and raise their IRQ periodically once enabled; they
- * are NOT kicked by a task. So, exactly like the watch-counter (vec41), fire
- * each one periodically once the firmware unmasks its ICR (level != 0x1f). This
- * is the peripheral IMPLEMENTATION (always on), distinct from the FRN_FIRE_VECS
- * debug knob. Disable with FRN_NO_AUTOTIMER; retune with FRN_AUTOTIMER_PERIOD.
- * vec41 stays handled by frn_watch_tick. */
-/* vec56 = OSDC SUB display IRQ (armed by firmware but never raised = no HW source
- * in emu). Its ISR (0x1043ce50) reads OSDC status 0x5c002000/10/20/30 (bits 0xc =
- * frame ready, modeled in k10d.c) and dispatches OSDC events 0x2c-0x2f; event 0x2d
- * sets Task23's render eventflag 0x804a976c. vec53 (OSDC MAIN) is NOT armed in this
- * boot (autotimer skips masked ICRs); vec56 is the live display IRQ. */
-#define FRN_AUTOTIMER_N 5
-static const uint32_t frn_autotimer_vec[FRN_AUTOTIMER_N] = { 43, 48, 49, 50, 53 };   /* vec56 = timer bank, modeled (frn_tmr_*) */
+/*
+ * Legacy synthetic periodic IRQ firer for vectors not yet wired to their true
+ * hardware peripherals (originally mislabelled as free-run / base timers):
+ *   - vec 48 (0x1d, MB86S02 USB HDC): REMOVED here, now driven by k10d_usb_irq48().
+ *   - vec 43 (0x1b, PRIME 0x401c0000), vec 49 (0x1e, SDHCI 0x67000000),
+ *     vec 50 (0x1f, PRIME 0x4004/4005/4007), vec 53 (0x22, imaging_irq_mux50,
+ *     masked 0x1f at boot): remaining until their real hardware IRQ commits land.
+ */
+#define FRN_AUTOTIMER_N 4
+static const uint32_t frn_autotimer_vec[FRN_AUTOTIMER_N] = { 43, 49, 50, 53 };   /* vec56 = timer bank, modeled (frn_tmr_*) */
 static uint32_t frn_autotimer_div[FRN_AUTOTIMER_N];
 static uint8_t  frn_autotimer_pending[FRN_AUTOTIMER_N];
 static long frn_autotimer_period = 200000;
@@ -2378,6 +2374,7 @@ enum {
     DS_TMR = 1u << 5, DS_CPUCOM = 1u << 6, DS_SUBCPU = 1u << 7, DS_IMG = 1u << 8, DS_RC0 = 1u << 9,
     DS_RC1 = 1u << 10, DS_C34 = 1u << 11, DS_C36 = 1u << 12, DS_C37 = 1u << 13, DS_C38 = 1u << 14,
     DS_C41 = 1u << 15, DS_C42 = 1u << 16, DS_C44 = 1u << 17, DS_C47 = 1u << 18,
+    DS_USB = 1u << 19,
 };
 static int cpucom_attn = 0;      /* companion-CPU attention line (vector 31), latched until delivered */
 static int subcpu_rel_irq = 0;   /* companion capture sync line (vector 30), latched until delivered */
@@ -2386,8 +2383,8 @@ static void __attribute__((noinline)) frn_deliver_slow(CPUFRNState *e, uint32_t 
 {
     /* static: QEMU builds with -ftrivial-auto-var-init=zero, which zero-filled these locals on
      * every call. One vCPU thread uses them. */
-    static uint32_t lev[8 + FRN_FIRE_MAX + FRN_AUTOTIMER_N], vec[8 + FRN_FIRE_MAX + FRN_AUTOTIMER_N];
-    static int kind[8 + FRN_FIRE_MAX + FRN_AUTOTIMER_N];
+    static uint32_t lev[24 + FRN_FIRE_MAX + FRN_AUTOTIMER_N], vec[24 + FRN_FIRE_MAX + FRN_AUTOTIMER_N];
+    static int kind[24 + FRN_FIRE_MAX + FRN_AUTOTIMER_N];
     int n = 0;
     if (m & DS_TIMER) { lev[n] = e->pending_level; vec[n] = e->pending_vec; kind[n] = 0; n++; }
     if (m & DS_DICR)  { lev[n] = frn_icr(e, 0x46f) & 0x1F; vec[n] = DELAYED_VEC; kind[n] = 1; n++; }
@@ -2418,6 +2415,7 @@ static void __attribute__((noinline)) frn_deliver_slow(CPUFRNState *e, uint32_t 
     if (m & DS_C42)    { lev[n] = frn_icr(e, 0x45a) & 0x1F; vec[n] = 42; kind[n] = 8; n++; }
     if (m & DS_C44)    { lev[n] = frn_icr(e, 0x45c) & 0x1F; vec[n] = 44; kind[n] = 8; n++; }
     if (m & DS_C47)    { lev[n] = frn_icr(e, 0x45f) & 0x1F; vec[n] = 47; kind[n] = 8; n++; }
+    if (m & DS_USB)    { lev[n] = frn_icr(e, 0x460) & 0x1F; vec[n] = 48; kind[n] = 9; n++; }
     if (n == 0) return;
     /* insertion sort ascending by level (highest priority = lowest number first) */
     for (int i = 1; i < n; i++) {
@@ -2469,7 +2467,7 @@ static void __attribute__((noinline)) frn_deliver_slow(CPUFRNState *e, uint32_t 
         if (frn_tr_irq) {
             fprintf(frn_tr_out, "[irq] vec%-2u %-9s -> 0x%08x  ilm->%-2u  "
                     "from 0x%08x\n", vec[i],
-                    kind[i]==0?"timer":kind[i]==3?"tmrbank":kind[i]==1?"dicr":kind[i]==2?"watch-cnt":kind[i]==4?"cpucom":kind[i]==5?"imgproc":kind[i]==6?"rescon":kind[i]>=30?"autotmr":"fire",
+                    kind[i]==0?"timer":kind[i]==3?"tmrbank":kind[i]==1?"dicr":kind[i]==2?"watch-cnt":kind[i]==4?"cpucom":kind[i]==5?"imgproc":kind[i]==6?"rescon":kind[i]==9?"usb":kind[i]>=30?"autotmr":"fire",
                     handler, lev[i], rd32(e, e->regs[15]));
         }
         return;
@@ -2526,6 +2524,8 @@ static inline __attribute__((always_inline)) void frn_deliver_impl(CPUFRNState *
             if (k10d_cap_irq47()) m |= DS_C47;
         }
     }
+    /* MB86S02 USB 2.0 HDC (hw/frn/k10d_usb.c): opt-in (FRN_USB_SOCK), vector 48, ICR32 (0x460). */
+    if (unlikely(k10d_usb_active) && k10d_usb_irq48()) m |= DS_USB;
     if (unlikely(m)) frn_deliver_slow(e, m);
 }
 static inline __attribute__((always_inline)) void frn_deliver(CPUFRNState *e) { frn_deliver_impl(e, 0); }
@@ -2807,6 +2807,7 @@ static void frn_dev_tick(CPUFRNState *env)
         k10d_cap_tick();
     }
     k10d_cpucom_tick();                               /* timed companion-CPU messages */
+    if (unlikely(k10d_usb_active)) k10d_usb_tick();   /* opt-in MB86S02 USB socket poll */
 }
 /* FRN_JIT: frn_dev_tick with the capture model's no-op ticks skipped (k10d_cap_tick_lean) */
 static void frn_dev_tick_lean(CPUFRNState *env)
@@ -2817,6 +2818,7 @@ static void frn_dev_tick_lean(CPUFRNState *env)
         k10d_cap_tick_lean();
     }
     k10d_cpucom_tick();
+    if (unlikely(k10d_usb_active)) k10d_usb_tick();
 }
 
 /* FRN_ENDSTATE=path: at the FRN_MAXINSN stop, write both CPUs' registers and an FNV-1a hash of every

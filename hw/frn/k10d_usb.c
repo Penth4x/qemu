@@ -128,6 +128,8 @@ typedef struct {
 } K10dUsbState;
 
 static K10dUsbState g_usb;
+int k10d_usb_active = 0;
+static uint32_t usb_tick_div = 0;
 
 static void usb_cleanup_sock(void)
 {
@@ -462,8 +464,8 @@ static void k10d_usb_write(void *opaque, hwaddr off, uint64_t val, unsigned size
             g_usb.connected_sent = 1;
         }
         break;
-    case 0x08: /* INTS (W0C on bits 28..27) */
-        g_usb.ints = (g_usb.ints & ~0x18000000u) | (g_usb.ints & v & 0x18000000u);
+    case 0x08: /* INTS (W0C on bus IRQ status bits 31..24, matching 0x104ab4d4 & 0x104ab748) */
+        g_usb.ints = (g_usb.ints & ~0xff000000u) | (g_usb.ints & v & 0xff000000u);
         break;
     case 0x0c: /* EPINTEN */
         g_usb.epinten = v;
@@ -539,8 +541,12 @@ static void k10d_usb_write(void *opaque, hwaddr off, uint64_t val, unsigned size
             usb_deliver_next_ep2();
         }
         break;
-    case 0x118: /* EP3_CTRL (Int IN) */
+    case 0x118: /* EP3_CTRL (Int IN: bit0=enable, bit1=stall) */
         g_usb.ep_ctrl[3] = v;
+        if ((v & 0x02u) && g_usb.connected_sent) {
+            usb_send_msg(USB_MSG_STALL, 3, NULL, 0);
+            g_usb.ep_ctrl[3] &= ~0x02u;
+        }
         break;
     case 0x11c: /* EP3_STAT (Int IN) */
         g_usb.ep_stat[3] = (g_usb.ep_stat[3] & ~0x00010000u) | (g_usb.ep_stat[3] & v & 0x00010000u);
@@ -609,6 +615,44 @@ int k10d_usb_init(MemoryRegion *sysmem)
     MemoryRegion *mr = g_new(MemoryRegion, 1);
     memory_region_init_io(mr, NULL, &k10d_usb_ops, NULL, "k10d.usb-hdc", 0x1000);
     memory_region_add_subregion_overlap(sysmem, 0x68000000, mr, 1);
+    k10d_usb_active = 1;
+    usb_tick_div = 0;
     fprintf(stderr, "[usb] MB86S02 USB 2.0 HDC listening on %s (0x68000000)\n", path);
     return 1;
+}
+
+/*
+ * Periodic host-socket poll so interrupt-driven firmware (stock usb_hdc_ctrl_on_irq
+ * @ 0x104ab5b2 sleeping in wai_flg) receives BUS_RESET / SETUP / BULK_OUT packets
+ * and wakes via Vector 48 without polling 0x68000008.
+ */
+void k10d_usb_tick(void)
+{
+    if (!k10d_usb_active) {
+        return;
+    }
+    if ((++usb_tick_div & 0x0fffu) == 0u) {
+        usb_poll_socket();
+    }
+}
+
+/*
+ * Level-triggered MB86S02 external interrupt output -> FR30 Vector 48 (ICR32 @
+ * 0x460, irq_idx 0x1d). Stock polarity (usb_hdc_ctrl_enable_irqs @ 0x104ab4d4,
+ * usb_hdc_ctrl_apply_speed_and_unmask @ 0x104ab900):
+ *   - CONF bit 2 (0x00000004): global HDC INT pin enable (1 = enabled)
+ *   - MODE[31:24]: bus IRQ mask (1 = masked, 0 = unmasked; bit28=BUS_RESET, bit27=SETUP)
+ *   - EPINTEN[3:0]: EP0..3 IRQ mask (1 = masked, 0 = unmasked)
+ */
+int k10d_usb_irq48(void)
+{
+    if (!k10d_usb_active) {
+        return 0;
+    }
+    if ((g_usb.conf & 0x00000004u) == 0u) {
+        return 0;
+    }
+    uint32_t bus_pend = (g_usb.ints & 0xff000000u) & ~(g_usb.mode & 0xff000000u);
+    uint32_t ep_pend  = usb_compute_epints() & (~g_usb.epinten & 0x0fu);
+    return (bus_pend != 0u || ep_pend != 0u) ? 1 : 0;
 }
