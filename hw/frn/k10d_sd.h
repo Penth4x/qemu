@@ -21,6 +21,7 @@ extern uint32_t k10d_sd_dbg_regs[4];
 /* SDHCI Slot 1 (0x67000000) interrupt line -> FR30 Vector 49 (ICR33 @ 0x00000461,
  * TBR 0x10003f38 -> 0x104912f6 -> irq_dispatch_single(0x1e), bound by
  * sd_card_subsys_mgr_init_drivers @ 0x1044b6d8 to sdhc_ctrl_irq_handler @ 0x1044796c). */
+extern int k10d_sd_eject_active;
 void k10d_sd_tick(void);
 int  k10d_sd_irq49(void);
 

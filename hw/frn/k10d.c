@@ -32,6 +32,8 @@
 uint8_t *k10d_host_lowram, *k10d_host_rom, *k10d_host_sdram, *k10d_host_wram;
 uint8_t *k10d_host_blk5c;   /* 0x5c000000 RAM block (holds the reload-timer bank at +0x2000) */
 static uint8_t *k10d_host_sram6b; /* 0x6b000000 IRQ mux mask/status block (imaging_irq_mux50) */
+uint32_t k10d_dev_irq_bits = 0;   /* Event-driven level-IRQ summary (K10D_DEV_IRQ_*) */
+int k10d_sd_eject_active = 0;     /* 1 only when FRN_SD_EJECT_MS is set (gates k10d_sd_tick) */
 /* The low 8 MiB of the ROM window is the main flash chip (k10d_flash_mr): k10d_host_rom points at
  * its storage and is only used while the chip is in read-array mode (k10d_flash_array_mode);
  * k10d_host_rom_hi is the plain-RAM upper 8 MiB (0x10800000). */
@@ -359,8 +361,12 @@ static uint8_t frn_sd_present_bits(void)
 static uint16_t p67_norm_st = 0;
 static uint16_t p67_err_st  = 0;
 static int p67_last_present = -1;
-static int p67_eject_configured = -1;
 static uint32_t p67_tick_div = 0;
+
+static inline void frn_sd_update_irq_bit(void)
+{
+    k10d_dev_irq_set(K10D_DEV_IRQ_SD, k10d_sd_irq49());
+}
 
 static void frn_sd_check_cd(void)
 {
@@ -385,15 +391,13 @@ static void frn_sd_check_cd(void)
                 p67_norm_st |= 0x0040u; /* Card Insertion Interrupt */
             }
         }
+        frn_sd_update_irq_bit();
     }
 }
 
 void k10d_sd_tick(void)
 {
-    if (p67_eject_configured < 0) {
-        p67_eject_configured = getenv("FRN_SD_EJECT_MS") ? 1 : 0;
-    }
-    if (!p67_eject_configured) {
+    if (!k10d_sd_eject_active) {
         return;
     }
     if ((++p67_tick_div & 0x0fffu) == 0u) {
@@ -461,8 +465,9 @@ static uint64_t frn_p67_read(void *opaque, hwaddr off, unsigned size)
          * fails every command while it is set. Clear unless FRN_P67_READY or p67_err_st sets it. */
         static int ready = -1;
         if (ready < 0) ready = getenv("FRN_P67_READY") ? 0x8000 : 0;
-        /* bits 0-1 command/transfer complete (toggled per poll), bit 5 buffer read
-         * ready (sdhc_read_buffer waits for it before reading the data port). */
+        /* bits 0-1 command/transfer complete: sticky-latched in p67_norm_st until W1C
+         * (merged below) on top of the legacy poll toggle; bit 5 buffer read ready
+         * (sdhc_read_buffer waits for it before reading the data port). */
         uint16_t sync = (uint16_t)ready | 0x0020 | ((frame & 1) ? 0x0003 : 0x0000);
         if (k10d_sd_present())           /* image-backed card: real buffer-ready bits */
             sync = (uint16_t)ready | ((frame & 1) ? 0x0003 : 0x0000)
@@ -511,12 +516,14 @@ static void frn_p67_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         p67_norm_st &= ~(uint16_t)(val & 0x81ffu);
         frn_p67[0x30] = p67_norm_st >> 8;
         frn_p67[0x31] = p67_norm_st & 0xff;
+        frn_sd_update_irq_bit();
         return;
     }
     if (off == 0x32 && size == 2) {
         p67_err_st &= ~(uint16_t)(val & 0x01ffu);
         frn_p67[0x32] = p67_err_st >> 8;
         frn_p67[0x33] = p67_err_st & 0xff;
+        frn_sd_update_irq_bit();
         return;
     }
     for (unsigned i = 0; i < size; i++) {
@@ -524,7 +531,11 @@ static void frn_p67_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
     }
     if (off <= 0x2f && off + size > 0x2f) {
         uint8_t rst = frn_p67[0x2f];
-        if (rst & 0x01u) { p67_norm_st = 0; p67_err_st = 0; }
+        if (rst & 0x01u) {
+            p67_norm_st = 0;
+            p67_err_st = 0;
+            memset(&frn_p67[0x34], 0, 8); /* SDHCI RESET_ALL zeroes +0x34..+0x3b enables */
+        }
         if (rst & 0x02u) { p67_err_st &= ~0x000fu; }
         if (rst & 0x04u) { p67_err_st &= ~0x0070u; }
         frn_p67[0x2f] = 0; /* software reset self-clears immediately */
@@ -619,6 +630,7 @@ static void frn_p67_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
     frn_p67[0x24] = 0x01; frn_p67[0x25] = frn_sd_present_bits();
     frn_p67[0x26] = 0x0f; frn_p67[0x27] = 0x00;
     frn_p67[0x2d] |= 0x02; /* internal clock stable */
+    frn_sd_update_irq_bit();
 }
 static const MemoryRegionOps frn_p67_ops = {
     .read = frn_p67_read,
@@ -651,6 +663,11 @@ static uint64_t frn_rawhuff_read(void *opaque, hwaddr off, unsigned size)
 }
 static void frn_rawhuff_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
 {
+    if (size == 4 && off == 0x04) {
+        frn_rawhuff_write(opaque, 0x04, val >> 16, 2);
+        frn_rawhuff_write(opaque, 0x06, val & 0xffffu, 2);
+        return;
+    }
     if (size == 2 && off == 0x04) {
         uint16_t m = (uint16_t)(val & 0x8000u);
         frn_rawhuff_reg[0x04] = (uint8_t)(m >> 8);
@@ -717,6 +734,10 @@ static uint8_t frn_prime_irq_mem[0x200];
 static uint16_t frn_prime_irq_stat0, frn_prime_irq_stat1;
 static uint16_t frn_prime_irq_mask0, frn_prime_irq_mask1;
 static int frn_prime_irq43_seeded;
+static inline void frn_p43_update_irq_bit(void)
+{
+    k10d_dev_irq_set(K10D_DEV_IRQ_P43, k10d_prime_irq43());
+}
 static void frn_prime_irq43_seed(void)
 {
     if (frn_prime_irq43_seeded) {
@@ -729,6 +750,7 @@ static void frn_prime_irq43_seed(void)
         frn_prime_irq_stat0 = (uint16_t)((v >> 8) & 3u);
         frn_prime_irq_stat1 = (uint16_t)(v & 3u);
     }
+    frn_p43_update_irq_bit();
 }
 int k10d_prime_irq43(void)
 {
@@ -768,20 +790,36 @@ static uint64_t frn_prime_irq_read(void *opaque, hwaddr off, unsigned size)
 static void frn_prime_irq_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
 {
     if (size == 2) {
-        if (off == 0x104) { frn_prime_irq_stat0 &= (uint16_t)~(val & 3u); return; }
-        if (off == 0x124) { frn_prime_irq_stat1 &= (uint16_t)~(val & 3u); return; }
-        if (off == 0x106) { frn_prime_irq_mask0 = (uint16_t)(val & 3u); return; }
-        if (off == 0x126) { frn_prime_irq_mask1 = (uint16_t)(val & 3u); return; }
-        frn_prime_irq_mem[off] = (uint8_t)(val >> 8);
-        frn_prime_irq_mem[off + 1] = (uint8_t)val;
+        if (off == 0x104) {
+            frn_prime_irq_stat0 &= (uint16_t)~(val & 3u);
+        } else if (off == 0x124) {
+            frn_prime_irq_stat1 &= (uint16_t)~(val & 3u);
+        } else if (off == 0x106) {
+            frn_prime_irq_mask0 = (uint16_t)(val & 3u);
+        } else if (off == 0x126) {
+            frn_prime_irq_mask1 = (uint16_t)(val & 3u);
+        } else {
+            frn_prime_irq_mem[off] = (uint8_t)(val >> 8);
+            frn_prime_irq_mem[off + 1] = (uint8_t)val;
+            return;
+        }
+        frn_p43_update_irq_bit();
         return;
     }
     if (size == 1) {
-        if (off == 0x105) { frn_prime_irq_stat0 &= (uint16_t)~(val & 3u); return; }
-        if (off == 0x125) { frn_prime_irq_stat1 &= (uint16_t)~(val & 3u); return; }
-        if (off == 0x107) { frn_prime_irq_mask0 = (uint16_t)(val & 3u); return; }
-        if (off == 0x127) { frn_prime_irq_mask1 = (uint16_t)(val & 3u); return; }
-        frn_prime_irq_mem[off] = (uint8_t)val;
+        if (off == 0x105) {
+            frn_prime_irq_stat0 &= (uint16_t)~(val & 3u);
+        } else if (off == 0x125) {
+            frn_prime_irq_stat1 &= (uint16_t)~(val & 3u);
+        } else if (off == 0x107) {
+            frn_prime_irq_mask0 = (uint16_t)(val & 3u);
+        } else if (off == 0x127) {
+            frn_prime_irq_mask1 = (uint16_t)(val & 3u);
+        } else {
+            frn_prime_irq_mem[off] = (uint8_t)val;
+            return;
+        }
+        frn_p43_update_irq_bit();
     } else if (size == 4) {
         frn_prime_irq_mem[off] = (uint8_t)(val >> 24);
         frn_prime_irq_mem[off + 1] = (uint8_t)(val >> 16);
@@ -812,6 +850,10 @@ static uint16_t frn_p50_4004_mask, frn_p50_4004_stat;
 static uint16_t frn_p50_4005_mask, frn_p50_4005_stat;
 static uint16_t frn_p50_4007_ctl;
 static uint8_t  frn_p50_4007_en, frn_p50_4007_st;
+static inline void frn_p50_update_irq_bit(void)
+{
+    k10d_dev_irq_set(K10D_DEV_IRQ_P50, k10d_prime_irq50());
+}
 static void frn_prime_irq50_seed(void)
 {
     const char *s = getenv("FRN_PRIME_IRQ50");
@@ -829,6 +871,7 @@ static void frn_prime_irq50_seed(void)
         }
         s = (*e == ',') ? e + 1 : e;
     }
+    frn_p50_update_irq_bit();
 }
 static uint64_t frn_p50_4004_read(void *opaque, hwaddr off, unsigned size)
 {
@@ -861,6 +904,7 @@ static void frn_p50_4004_write(void *opaque, hwaddr off, uint64_t val, unsigned 
             frn_p50_4004_stat &= (uint16_t)~(b & 0xb802u);
         }
     }
+    frn_p50_update_irq_bit();
 }
 static const MemoryRegionOps frn_p50_4004_ops = {
     .read = frn_p50_4004_read,
@@ -901,6 +945,7 @@ static void frn_p50_4005_write(void *opaque, hwaddr off, uint64_t val, unsigned 
             frn_p50_4005_stat &= (uint16_t)~(b & 0x8800u);
         }
     }
+    frn_p50_update_irq_bit();
 }
 static const MemoryRegionOps frn_p50_4005_ops = {
     .read = frn_p50_4005_read,
@@ -956,6 +1001,7 @@ static void frn_p50_4007_write(void *opaque, hwaddr off, uint64_t val, unsigned 
             }
         }
     }
+    frn_p50_update_irq_bit();
 }
 static const MemoryRegionOps frn_p50_4007_ops = {
     .read = frn_p50_4007_read,
@@ -995,6 +1041,37 @@ int k10d_csio_irq53(void)
     }
     return 0;
 }
+
+/* Thin write-through overlays for CSIO ch1 (0x5c004020) and ch2 (0x5c004040)
+ * backed by k10d_host_blk5c so k10d_dev_irq_bits tracks all three CSIO channels. */
+static uint64_t frn_csio12_read(void *opaque, hwaddr off, unsigned size)
+{
+    uintptr_t ch = (uintptr_t)opaque;
+    hwaddr base = (ch == 1) ? 0x4020u : 0x4040u;
+    uint64_t v = 0;
+    for (unsigned i = 0; i < size; i++) {
+        v = (v << 8) | k10d_host_blk5c[base + off + i];
+    }
+    return v;
+}
+static void frn_csio12_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+{
+    uintptr_t ch = (uintptr_t)opaque;
+    hwaddr base = (ch == 1) ? 0x4020u : 0x4040u;
+    for (unsigned i = 0; i < size; i++) {
+        k10d_host_blk5c[base + off + size - 1 - i] = (uint8_t)(val >> (8 * i));
+    }
+    uint16_t ctrl = lduw_be_p(k10d_host_blk5c + base);
+    uint32_t bit = (ch == 1) ? K10D_DEV_IRQ_CSIO1 : K10D_DEV_IRQ_CSIO2;
+    k10d_dev_irq_set(bit, (ctrl & 0x1800u) == 0x1800u);
+}
+static const MemoryRegionOps frn_csio12_ops = {
+    .read = frn_csio12_read,
+    .write = frn_csio12_write,
+    .endianness = DEVICE_BIG_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 4,
+};
 
 /*
  * Boot-block recovery strap inputs, 0x50000106 / 0x50000107 (read by the boot block at
@@ -1165,6 +1242,11 @@ static void k10d_init(MachineState *machine)
     memory_region_add_subregion(sysmem, 0, lowram);
 
     /* 0x67000000 SD host controller (SDHCI layout): present state from frn_sd_present_bits. */
+    k10d_sd_eject_active = getenv("FRN_SD_EJECT_MS") ? 1 : 0;
+    if (getenv("FRN_CLOCK_SET")) {
+        fprintf(stderr, "[k10d] warning: FRN_CLOCK_SET is deprecated and ignored "
+                "(0x40090000 is the PRIME RAW PEF codec; use FRN_RTC_TIME for the Ricoh R2025S RTC)\n");
+    }
     frn_p67[0x24] = 0x01; frn_p67[0x25] = frn_sd_present_bits();
     frn_p67[0x26] = 0x0f; frn_p67[0x27] = 0x00;
     frn_p67[0x2d] |= 0x02;
@@ -1254,6 +1336,14 @@ static void k10d_init(MachineState *machine)
     memory_region_init_ram(blk5c, NULL, "k10d.blk5c", 0x00100000, &error_fatal);
     memory_region_add_subregion(sysmem, 0x5c000000, blk5c);
     k10d_host_blk5c = memory_region_get_ram_ptr(blk5c);
+    {
+        MemoryRegion *csio1 = g_new(MemoryRegion, 1);
+        memory_region_init_io(csio1, NULL, &frn_csio12_ops, (void *)(uintptr_t)1, "frn.csio1", 8);
+        memory_region_add_subregion_overlap(sysmem, 0x5c004020, csio1, 1);
+        MemoryRegion *csio2 = g_new(MemoryRegion, 1);
+        memory_region_init_io(csio2, NULL, &frn_csio12_ops, (void *)(uintptr_t)2, "frn.csio2", 8);
+        memory_region_add_subregion_overlap(sysmem, 0x5c004040, csio2, 1);
+    }
     k10d_rtc_init(sysmem);
     /* 0x5c002000-0x5c00203f is a bank of four reload timers (firmware timer class,
      * vtable 0x105a05a0), not OSDC status. Their behavior is modeled in

@@ -46,6 +46,7 @@
  */
 #include "qemu/osdep.h"
 #include "k10d_usb.h"
+#include "k10d_prime_irq.h"
 #include "hw/frn/frn_env.h"
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -131,6 +132,11 @@ static K10dUsbState g_usb;
 int k10d_usb_active = 0;
 static uint32_t usb_tick_div = 0;
 
+static inline void usb_update_irq_bit(void)
+{
+    k10d_dev_irq_set(K10D_DEV_IRQ_USB, k10d_usb_irq48());
+}
+
 static void usb_cleanup_sock(void)
 {
     if (g_usb.client_fd >= 0) {
@@ -197,6 +203,7 @@ static void usb_deliver_next_ep0(void)
         if (g_usb.log_on) {
             fprintf(stderr, "[usb] delivered BUS_RESET (INTS=0x%08x)\n", g_usb.ints);
         }
+        usb_update_irq_bit();
         return;
     }
     memcpy(g_usb.ep0_out_buf, p->data, p->len);
@@ -211,6 +218,7 @@ static void usb_deliver_next_ep0(void)
         fprintf(stderr, "[usb] delivered EP0 %s len=%u\n",
                 p->type == USB_MSG_SETUP ? "SETUP" : "OUT", p->len);
     }
+    usb_update_irq_bit();
 }
 
 static void usb_deliver_next_ep2(void)
@@ -228,6 +236,7 @@ static void usb_deliver_next_ep2(void)
     if (g_usb.log_on) {
         fprintf(stderr, "[usb] delivered EP2 BULK_OUT len=%u\n", p->len);
     }
+    usb_update_irq_bit();
 }
 
 static void usb_enqueue_host_pkt(uint8_t type, uint8_t ep, const uint8_t *data, uint16_t len)
@@ -567,6 +576,7 @@ static void k10d_usb_write(void *opaque, hwaddr off, uint64_t val, unsigned size
         break;
     }
     usb_poll_socket();
+    usb_update_irq_bit();
 }
 
 static const MemoryRegionOps k10d_usb_ops = {
@@ -617,6 +627,7 @@ int k10d_usb_init(MemoryRegion *sysmem)
     memory_region_add_subregion_overlap(sysmem, 0x68000000, mr, 1);
     k10d_usb_active = 1;
     usb_tick_div = 0;
+    usb_update_irq_bit();
     fprintf(stderr, "[usb] MB86S02 USB 2.0 HDC listening on %s (0x68000000)\n", path);
     return 1;
 }

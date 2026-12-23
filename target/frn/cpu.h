@@ -66,14 +66,6 @@ typedef struct CPUArchState {
     uint32_t tmr_reload;
     uint32_t tmr_div;
 
-    /* Watch-counter / RTC (vec41 / ICR25). Autonomous periodic IRQ source whose
-     * ISR (FUN_104fae06) drives the clock tick and the "Date Adjust" first-boot
-     * screen. Device regs live at 0x40090000 (read 0xffffffff via background
-     * MMIO, so the ISR's status/clock-set bit-15 checks pass); the only thing the
-     * firmware needs that fremu/our base lacked is the IRQ actually firing. */
-    uint32_t wc_div;
-    uint32_t wc_pending;
-
     /* instructions this CPU has executed (the K10D main board's own time base is frn_ic) */
     uint64_t icount;
 

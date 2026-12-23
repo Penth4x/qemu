@@ -1450,6 +1450,8 @@ static void frn_btm_csr_written(CPUFRNState *e, int ch, uint32_t v)
         frn_btm_run[ch] = 1;
     }
     cpu_stw_be_data(e, 0x56u + ch * 8, (v & ~0x5u) | (frn_btm_uf[ch] ? 0x4u : 0));   /* TRG reads 0 */
+    k10d_dev_irq_set(ch ? K10D_DEV_IRQ_BTM1 : K10D_DEV_IRQ_BTM0,
+                     (frn_btm_run[ch] || frn_btm_uf[ch]) && ((v & 0x8u) != 0));
 }
 static uint32_t frn_btm_read(CPUFRNState *e, int ch, uint32_t off, uint32_t stored)
 {
@@ -1991,6 +1993,7 @@ static void frn_gdma_start(CPUFRNState *e, int ch, uint32_t c1)
     cpu_stw_be_data(e, b + 4, c1 & 0x7fff);        /* start bit reads back clear once the transfer is over */
     cpu_stw_be_data(e, b + 2, (cpu_lduw_be_data(e, b + 2) & 0x0080) | 0x0100); frn_etr_hw(2, b + 2, 0x0100);
     if (c1 & 0x4000) frn_gdma_irq_en |= 1u << ch; else frn_gdma_irq_en &= ~(1u << ch);
+    k10d_dev_irq_set(K10D_DEV_IRQ_GDMA, frn_gdma_irq_en != 0);
 }
 static inline int frn_gdma_irq(CPUFRNState *e, int ch)
 {
@@ -1998,6 +2001,7 @@ static inline int frn_gdma_irq(CPUFRNState *e, int ch)
     uint32_t b = 0xd00u + ch * 0x20u;
     if ((cpu_lduw_be_data(e, b + 2) & 0x0100) && (cpu_lduw_be_data(e, b + 4) & 0x4000)) return 1;
     frn_gdma_irq_en &= ~(1u << ch);                /* acked or disabled: line drops */
+    k10d_dev_irq_set(K10D_DEV_IRQ_GDMA, frn_gdma_irq_en != 0);
     return 0;
 }
 static inline void wr16_raw(CPUFRNState *e, uint32_t a, uint32_t v)
@@ -2482,8 +2486,6 @@ static inline __attribute__((always_inline)) void frn_deliver_impl(CPUFRNState *
     if (e->dicr_pending)  m |= DS_DICR;
     for (int i = 0; i < frn_fire_n; i++) if (frn_fire_pending[i]) { m |= DS_FIRE; break; }
     if (frn_tmr_irq(e)) m |= DS_TMR;
-    if (frn_btm_irq(e, 0) || frn_btm_irq(e, 1)) m |= DS_BTM;
-    if (unlikely(frn_gdma_irq_en) && (frn_gdma_irq(e, 0) || frn_gdma_irq(e, 1) || frn_gdma_irq(e, 2))) m |= DS_GDMA;
     /* Companion-CPU attention line (k10d_companion.c, or the k10d_cpucom.c message model): vector 31,
      * level from ICR15. */
     if (!cpucom_attn) {
@@ -2524,14 +2526,19 @@ static inline __attribute__((always_inline)) void frn_deliver_impl(CPUFRNState *
             if (k10d_cap_irq47()) m |= DS_C47;
         }
     }
-    /* MB86S02 USB 2.0 HDC (hw/frn/k10d_usb.c): opt-in (FRN_USB_SOCK), vector 48, ICR32 (0x460). */
-    if (unlikely(k10d_usb_active) && k10d_usb_irq48()) m |= DS_USB;
-    /* SDHCI Slot 1 (0x67000000, hw/frn/k10d.c): level-triggered vector 49, ICR33 (0x461). */
-    if (k10d_sd_irq49()) m |= DS_SD;
-    /* PRIME ASIC vec 43 (0x401c0000), vec 50 (0x4004/4005/4007), CSIO mux vec 53 (0x5c004000). */
-    if (k10d_prime_irq43()) m |= DS_P43;
-    if (k10d_prime_irq50()) m |= DS_P50;
-    if (k10d_csio_irq53())  m |= DS_CSIO;
+    /* Unified event-driven level-IRQ summary (USB vec48, SDHCI vec49, PRIME vec43/50,
+     * CSIO vec53, base timers vec25/26, DMA ch0-2 vec58-60): single global load on the
+     * hot path; zero out-of-line calls and zero per-channel checks when idle. */
+    uint32_t db = k10d_dev_irq_bits;
+    if (unlikely(db)) {
+        if (db & K10D_DEV_IRQ_USB)  m |= DS_USB;
+        if (db & K10D_DEV_IRQ_SD)   m |= DS_SD;
+        if (db & K10D_DEV_IRQ_P43)  m |= DS_P43;
+        if (db & K10D_DEV_IRQ_P50)  m |= DS_P50;
+        if ((db & K10D_DEV_IRQ_CSIO_ANY) && k10d_csio_irq53()) m |= DS_CSIO;
+        if ((db & K10D_DEV_IRQ_BTM_ANY) && (frn_btm_irq(e, 0) || frn_btm_irq(e, 1))) m |= DS_BTM;
+        if ((db & K10D_DEV_IRQ_GDMA) && (frn_gdma_irq(e, 0) || frn_gdma_irq(e, 1) || frn_gdma_irq(e, 2))) m |= DS_GDMA;
+    }
     if (unlikely(m)) frn_deliver_slow(e, m);
 }
 static inline __attribute__((always_inline)) void frn_deliver(CPUFRNState *e) { frn_deliver_impl(e, 0); }
@@ -2814,7 +2821,7 @@ static void frn_dev_tick(CPUFRNState *env)
     }
     k10d_cpucom_tick();                               /* timed companion-CPU messages */
     if (unlikely(k10d_usb_active)) k10d_usb_tick();   /* opt-in MB86S02 USB socket poll */
-    k10d_sd_tick();                                   /* SDHCI card-eject transition poll */
+    if (unlikely(k10d_sd_eject_active)) k10d_sd_tick(); /* opt-in SDHCI card-eject poll */
 }
 /* FRN_JIT: frn_dev_tick with the capture model's no-op ticks skipped (k10d_cap_tick_lean) */
 static void frn_dev_tick_lean(CPUFRNState *env)
@@ -2826,7 +2833,7 @@ static void frn_dev_tick_lean(CPUFRNState *env)
     }
     k10d_cpucom_tick();
     if (unlikely(k10d_usb_active)) k10d_usb_tick();
-    k10d_sd_tick();
+    if (unlikely(k10d_sd_eject_active)) k10d_sd_tick();
 }
 
 /* FRN_ENDSTATE=path: at the FRN_MAXINSN stop, write both CPUs' registers and an FNV-1a hash of every

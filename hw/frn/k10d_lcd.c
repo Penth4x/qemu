@@ -43,6 +43,7 @@
 #include "system/memory.h"
 #include "hw/frn/frn_env.h"
 #include "hw/frn/k10d_lcd.h"
+#include "hw/frn/k10d_prime_irq.h"
 
 typedef struct K10DLcdState {
     /* 0x40040004 timing output control/status */
@@ -217,6 +218,7 @@ static void k10d_csio0_write(void *opaque, hwaddr off, uint64_t val, unsigned si
         /* spi_port_driver_reset_regs @ 0x1044047e writes 0x0204: reset SPI framing */
         if (nv == 0x0204u) {
             g_lcd.spi_phase = 0;
+            k10d_dev_irq_set(K10D_DEV_IRQ_CSIO0, 0);
             return;
         }
         /* spi_start_xfer @ 0x10440570 clears bit 9 (0x0200) and sets bit 8 (0x0100) */
@@ -225,6 +227,7 @@ static void k10d_csio0_write(void *opaque, hwaddr off, uint64_t val, unsigned si
             /* Transfer completes: set RX/xfer-done bit 11 (0x0800), clear start bit 8 */
             g_lcd.csio_ctrl = (uint16_t)((g_lcd.csio_ctrl & ~0x0100u) | 0x0800u);
         }
+        k10d_dev_irq_set(K10D_DEV_IRQ_CSIO0, (g_lcd.csio_ctrl & 0x1800u) == 0x1800u);
         return;
     }
     if (size == 1) {
