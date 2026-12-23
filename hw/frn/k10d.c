@@ -20,6 +20,7 @@
 #include "cpu.h"
 #include "k10d_display.h"
 #include "k10d_rtc.h"
+#include "k10d_lcd.h"
 #include "k10d_sd.h"
 #include "k10d_sound.h"
 #include "hw/block/flash.h"
@@ -861,6 +862,7 @@ static void k10d_init(MachineState *machine)
      * keyport overlay). 0x40060000+ then falls to frn_bg_read (all-ones idle + keypulse). */
     memory_region_init_ram(osdc, NULL, "k10d.osdc", 0x00060000, &error_fatal);
     memory_region_add_subregion_overlap(sysmem, 0x40000000, osdc, 0);
+    k10d_lcd_init(sysmem);
 
     /* Key/GPIO port device at 0x40060000: persists the key driver's RMW accumulator
      * (frn_bg drops writes, which breaks key detection) + honors FRN_KEYPULSE. OSDC

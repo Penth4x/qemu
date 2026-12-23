@@ -34,6 +34,7 @@
 #include "system/address-spaces.h"
 #include "system/memory.h"
 #include "k10d_display.h"
+#include "k10d_lcd.h"
 #include "hw/frn/frn_env.h"   /* last: caches every getenv */
 
 void k10d_cpucom_post_key_record(const uint8_t *payload9);   /* target/frn/k10d_cpucom.c */
@@ -48,6 +49,20 @@ void k10d_companion_dial(int dial, int detents);              /* hw/frn/k10d_com
 
 static QemuConsole *con;
 static uint8_t frame_a[FRAME], frame_b[FRAME], alpha_b[(W / 2) * H];
+
+static uint8_t rd8(hwaddr a)
+{
+    uint8_t b = 0;
+    address_space_read(&address_space_memory, a, MEMTXATTRS_UNSPECIFIED, &b, 1);
+    return b;
+}
+
+static uint16_t rd16(hwaddr a)
+{
+    uint8_t b[2] = { 0, 0 };
+    address_space_read(&address_space_memory, a, MEMTXATTRS_UNSPECIFIED, b, 2);
+    return ((uint16_t)b[0] << 8) | b[1];
+}
 
 static uint32_t rd32(hwaddr a)
 {
@@ -66,11 +81,47 @@ static inline uint32_t yuv2rgb(int y, int u, int v)
     return (r << 16) | (g << 8) | b;
 }
 
+static void k10d_blank(uint8_t *dst, int stride)
+{
+    for (int y = 0; y < H; y++) {
+        memset(dst + (size_t)y * stride, 0, W * 4);
+    }
+}
+
 /* compose the visible screen (layer A, layer B blended by its alpha plane) into rows of 0x00RRGGBB */
 static void k10d_compose(uint8_t *dst, int stride)
 {
-    uint32_t base_a = rd32(0x40040308) & 0x3ffffff0, base_b = rd32(0x40040328) & 0x3ffffff0;
-    { static int _d=0; if(getenv("FRN_LCD_DBG") && (_d++ & 0x3f)==0) fprintf(stderr,"[lcd] 308=%08x(base_a=%08x) 328=%08x(base_b=%08x) 334=%08x\n",rd32(0x40040308),base_a,rd32(0x40040328),base_b,rd32(0x40040334)); }
+    /* Respect OSDC timing generator enable (0x40040004 bit 14, lcd_timing_enable/disable_output) */
+    uint16_t timing = rd16(0x40040004);
+    if ((timing & 0x4000u) == 0) {
+        k10d_blank(dst, stride);
+        return;
+    }
+
+    /* Output mode latch (0x400403d0, osd_layer_write_output_latch @ 0x10445722):
+     * 0x4000 = rear LCD only, 0x8000 = TV-out, 0xc000 = alt/dual.
+     * In rear-LCD mode, require TFT panel SPI reg 0x11 active, reset pin HIGH
+     * (svc 0x2a = 0x50000103 bit 2), and LCD/TV backlight mux active-low (svc 0x30 = 0x50000104 bit 0 == 0). */
+    uint16_t latch = rd16(0x400403d0);
+    int bright_delta = 0;
+    if ((latch & 0xc000u) == 0x4000u) {
+        uint8_t port3 = rd8(0x50000103);
+        uint8_t port4 = rd8(0x50000104);
+        if (!k10d_lcd_panel_is_on() || !(port3 & 0x04u) || (port4 & 0x01u)) {
+            k10d_blank(dst, stride);
+            return;
+        }
+        bright_delta = k10d_lcd_brightness_offset() * 6;
+    }
+
+    /* Per-layer enable bits: 0x40040300 bit 14 (Layer A), 0x40040320 bit 14 (Layer B) */
+    uint32_t base_a = (rd16(0x40040300) & 0x4000u) ? (rd32(0x40040308) & 0x3ffffff0u) : 0;
+    uint32_t base_b = (rd16(0x40040320) & 0x4000u) ? (rd32(0x40040328) & 0x3ffffff0u) : 0;
+    { static int _d=0; if(getenv("FRN_LCD_DBG") && (_d++ & 0x3f)==0) fprintf(stderr,"[lcd] t04=%04x latch=%04x 300=%04x 320=%04x 308=%08x(base_a=%08x) 328=%08x(base_b=%08x) 334=%08x panel=%d br=%d\n",timing,latch,rd16(0x40040300),rd16(0x40040320),rd32(0x40040308),base_a,rd32(0x40040328),base_b,rd32(0x40040334),k10d_lcd_panel_is_on(),k10d_lcd_brightness_offset()); }
+    if (!base_a && !base_b) {
+        k10d_blank(dst, stride);
+        return;
+    }
     if (base_a) address_space_read(&address_space_memory, 0x80000000u | base_a, MEMTXATTRS_UNSPECIFIED, frame_a, FRAME);
     if (base_b) address_space_read(&address_space_memory, 0x80000000u | base_b, MEMTXATTRS_UNSPECIFIED, frame_b, FRAME);
     uint32_t base_al = rd32(0x40040334) & 0x3ffffff0;
@@ -92,6 +143,15 @@ static void k10d_compose(uint8_t *dst, int stride)
                     int ca = (pa >> sh) & 0xff, cbv = (pb >> sh) & 0xff;
                     px |= (uint32_t)((ca * (15 - al) + cbv * al) / 15) << sh;
                 }
+            }
+            if (bright_delta != 0) {
+                int r = (int)((px >> 16) & 0xff) + bright_delta;
+                int g = (int)((px >> 8) & 0xff) + bright_delta;
+                int b = (int)(px & 0xff) + bright_delta;
+                r = r < 0 ? 0 : r > 255 ? 255 : r;
+                g = g < 0 ? 0 : g > 255 ? 255 : g;
+                b = b < 0 ? 0 : b > 255 ? 255 : b;
+                px = ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
             }
             row[x] = px;
         }
