@@ -35,10 +35,22 @@ static uint32_t blklen = 512;
  * the same card with 512-byte block addressing. Zero behavior change when unset (default =
  * SDSC, byte-addressed, OCR 0x80ff8000).
  */
+/* 0 = off (SDSC), 1 = SDHC (HCS=0 ACMD41 busy), 2 = strict SDXC (HCS=0 ACMD41 -> CMD_TIMEOUT). */
 static int frn_sd_sdhc(void)
 {
     static int on = -1;
-    if (on < 0) { const char *e = getenv("FRN_SD_SDHC"); on = (e && e[0] && e[0] != '0') ? 1 : 0; }
+    if (on < 0) {
+        const char *e = getenv("FRN_SD_SDHC");
+        on = (!e || !e[0] || e[0] == '0') ? 0 : (strcmp(e, "timeout") == 0 ? 2 : 1);
+    }
+    return on;
+}
+/* FRN_SD_DEAD=1: a physically dead/broken card is present (bit16=1) but drops EVERY command
+ * (CMD_TIMEOUT on each) -- proves the boot block never hangs regardless of card status. */
+static int frn_sd_dead(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("FRN_SD_DEAD"); on = (e && e[0] && e[0] != '0') ? 1 : 0; }
     return on;
 }
 static int sd_cmd8_seen = 0;       /* host sent CMD8 (SEND_IF_COND) -> supports high capacity */
@@ -187,6 +199,11 @@ int k10d_sd_command(uint16_t cmd, uint32_t arg, uint8_t *resp, uint32_t blksize)
     }
     int idx = cmd >> 8, app = app_cmd;
     app_cmd = 0;
+    /* [torture] a dead card drops every RESPONSE-expecting command -> CMD_TIMEOUT (k10d.c sets
+     * err-status). Command-reg bits[1:0] (cmd & 3) are the SDHCI response type (SDHCI 2.2.6):
+     * 00b = no response (CMD0/CMD4/CMD15) -- silicon never waits for or times out those, and
+     * faking a timeout on CMD0 crashes stock's cmd-error handler before its xfer object exists. */
+    if (frn_sd_dead() && (cmd & 0x03u) != 0) return -1;
     const uint32_t R1 = 0x00000900;     /* transfer state, ready for data */
     if (blksize >= 1 && blksize <= 512) blklen = blksize;
     switch (idx) {
@@ -203,8 +220,10 @@ int k10d_sd_command(uint16_t cmd, uint32_t arg, uint8_t *resp, uint32_t blksize)
                  if (((arg >> 30) & 1u) && sd_cmd8_seen) {
                      sd_block_addressed = 1;
                      put_r1(resp, 0xc0ff8000);
+                 } else if (frn_sd_sdhc() == 2) {
+                     return -1;                            /* strict SDXC: HCS=0 ACMD41 -> CMD_TIMEOUT */
                  } else {
-                     put_r1(resp, 0x00ff8000);             /* busy: host sees not-ready -> times out */
+                     put_r1(resp, 0x00ff8000);             /* SDHC busy: host sees not-ready -> times out */
                  }
              } else {
                  put_r1(resp, 0x80ff8000);                 /* SDSC: powered up (byte-addressed) */

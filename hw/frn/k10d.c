@@ -129,7 +129,7 @@ static int frn_bg_ram_on(void)
 static int frn_strict_silicon(void)
 {
     static int on = -1;
-    if (on < 0) on = getenv("FRN_STRICT_SILICON") ? 1 : 0;
+    if (on < 0) { const char *e = getenv("FRN_STRICT_SILICON"); on = (e && e[0] && e[0] != '0') ? 1 : 0; }
     return on;
 }
 static uint64_t frn_bg_stored(hwaddr addr, unsigned size, uint64_t dflt, int *any)
@@ -593,7 +593,14 @@ static void frn_p67_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
                   if (sv >= 0x10000000u && sv < 0x11000000u) fprintf(stderr, " 0x%08x", sv);
               }
               fprintf(stderr, "\n"); } }
-        if (k10d_sd_command(cmd, sd_arg, &frn_p67[0x10], sd_bs)) {
+        int sd_r = k10d_sd_command(cmd, sd_arg, &frn_p67[0x10], sd_bs);
+        if (sd_r < 0) {
+            /* [torture] CMD_TIMEOUT (dead card / strict-SDXC HCS=0 ACMD41): raise the error
+             * status + error-interrupt summary, with NO CMD_COMPLETE, so the firmware's bounded
+             * error-exit path (sdhc_error_interrupt_pending) fires instead of waiting forever. */
+            p67_err_st |= 0x0001;        /* Command Timeout Error */
+            frn_sd_update_irq_bit();
+        } else if (sd_r) {
             /* image-backed card (k10d_sd.c) answered */
         } else
         if (cmd == 0x0802) {                 /* ping: echo the 0x08 data (0xaa marker) */
@@ -614,14 +621,16 @@ static void frn_p67_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
          * for a write). Run any port DMA that was armed before this command, so it transfers
          * THIS command's data rather than the previous command's stale position (see
          * frn_dma_d60_start). */
-        { int ri = cmd >> 8;
+        if (sd_r >= 0) { int ri = cmd >> 8;   /* [torture] no DMA flush on a CMD_TIMEOUT */
           if (current_cpu) {
               CPUFRNState *de = &FRN_CPU(current_cpu)->env;
               if (ri == 17 || ri == 18) frn_dma_d60_flush_read(de);
               if (ri == 24 || ri == 25) frn_dma_d60_flush_write(de);
           } }
-        /* Latch real SDHCI command/transfer completion (and optional FRN_SD_ERR fault injection) */
-        {
+        /* Latch real SDHCI command/transfer completion (and optional FRN_SD_ERR fault injection).
+         * [torture] skipped entirely on a CMD_TIMEOUT (sd_r < 0): no CMD_COMPLETE bit0, only the
+         * err-status + ERR_INT set above, matching real SDHCI. */
+        if (sd_r >= 0) {
             uint16_t norm_en = ((uint16_t)frn_p67[0x34] << 8) | frn_p67[0x35];
             uint16_t err_en  = ((uint16_t)frn_p67[0x36] << 8) | frn_p67[0x37];
             uint16_t done_bits = 0x0001u | ((cmd & 0x20u) ? 0x0002u : 0u);
