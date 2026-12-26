@@ -494,7 +494,14 @@ static uint64_t frn_p67_read(void *opaque, hwaddr off, unsigned size)
                  | (k10d_sd_read_ready() ? 0x0020 : 0) | (k10d_sd_write_ready() ? 0x0010 : 0);
         /* Merge real latched W1C status bits (Card Insert/Remove bits 6-7, CMD/XFER) and error summary */
         sync |= (p67_norm_st & 0x01ffu);
-        if (p67_err_st & 0x01ffu) sync |= 0x8000u;
+        if (p67_err_st & 0x01ffu) {
+            /* A latched error must NOT be masked by the synthetic CMD/XFER-complete frame
+             * toggle: on a real CMD_TIMEOUT, CMD_COMPLETE (bit0) is NEVER set, so stock
+             * sdhc_wait_int_status loops and returns 0 (it never enters the cmd-error path).
+             * Drop the fake 0x0003 toggle; expose only the real latched bits + error summary.
+             * Zero behavior change when p67_err_st == 0. (Caught by FRN_SD_DEAD vs stock 1.31.) */
+            sync = (p67_norm_st & 0x01ffu) | 0x8000u;
+        }
         /* FRN_P67_371A_DG (diagnostic): raise the error interrupt during CMD55, so the
          * card does not answer APP_CMD and sd_card_init_worker takes the MMC init table. */
         if (frn_p67_371a_dg) sync |= 0x8000;
