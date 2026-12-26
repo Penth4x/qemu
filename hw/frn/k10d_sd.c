@@ -26,6 +26,24 @@ static int app_cmd;
 static uint32_t rca = 0x1234;
 static uint32_t blklen = 512;
 
+/*
+ * FRN_SD_SDHC=1: the backing card is a high-capacity (SDHC/SDXC) card. It REFUSES a HCS=0
+ * ACMD41 (stays busy, bit31=0 -> the host's power-up poll times out) and accepts CMD8 +
+ * HCS=1 ACMD41 as a block-addressed (CCS=1, bit30=1) card. Models exactly why the K10D boot
+ * block (ACMD41 0x00FF8000, HCS=0, no CMD8) CANNOT trigger raw-SD recovery from an SDHC card
+ * -- it times out and boots normally -- while main FW / custom FW (CMD8 + HCS=1) CAN mount
+ * the same card with 512-byte block addressing. Zero behavior change when unset (default =
+ * SDSC, byte-addressed, OCR 0x80ff8000).
+ */
+static int frn_sd_sdhc(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("FRN_SD_SDHC"); on = (e && e[0] && e[0] != '0') ? 1 : 0; }
+    return on;
+}
+static int sd_cmd8_seen = 0;       /* host sent CMD8 (SEND_IF_COND) -> supports high capacity */
+static int sd_block_addressed = 0; /* a HCS=1 ACMD41 powered up the SDHC card (CCS=1) */
+
 static uint8_t buf[512];
 static uint32_t buf_len, buf_pos;
 static int rd_active, rd_multi, wr_active, wr_multi;
@@ -158,9 +176,23 @@ int k10d_sd_command(uint16_t cmd, uint32_t arg, uint8_t *resp, uint32_t blksize)
     if (blksize >= 1 && blksize <= 512) blklen = blksize;
     switch (idx) {
     case 0:  rd_active = wr_active = 0; put_r1(resp, 0); break;
-    case 8:  put_r1(resp, arg & 0xfff); break;
+    case 8:  sd_cmd8_seen = 1; put_r1(resp, arg & 0xfff); break;  /* CMD8 -> high-capacity-capable host */
     case 55: app_cmd = 1; put_r1(resp, R1 | 0x20); break;
-    case 41: put_r1(resp, 0x80ff8000); break;              /* ACMD41 OCR: powered up */
+    case 41:                                               /* ACMD41 OCR */
+             if (frn_sd_sdhc()) {
+                 /* [#4] high-capacity card: HCS=0 (arg bit30) -> stay busy (bit31=0) so the
+                  * host's power-up poll times out (raw-SD recovery cannot use the card);
+                  * CMD8 + HCS=1 -> powered up, CCS=1 (bit30) high-capacity, block-addressed. */
+                 if (((arg >> 30) & 1u) && sd_cmd8_seen) {
+                     sd_block_addressed = 1;
+                     put_r1(resp, 0xc0ff8000);
+                 } else {
+                     put_r1(resp, 0x00ff8000);             /* busy: host sees not-ready -> times out */
+                 }
+             } else {
+                 put_r1(resp, 0x80ff8000);                 /* SDSC: powered up (byte-addressed) */
+             }
+             break;
     case 1:  put_r1(resp, 0x80ff8000); break;
     case 2: case 10: { uint8_t r[16]; make_cid(r); put_r2(resp, r); break; }
     case 9:  { uint8_t r[16]; make_csd(r); put_r2(resp, r); break; }
@@ -183,7 +215,8 @@ int k10d_sd_command(uint16_t cmd, uint32_t arg, uint8_t *resp, uint32_t blksize)
              put_r1(resp, R1); break;
     case 16: if (arg >= 1 && arg <= 512) blklen = arg; put_r1(resp, R1); break;
     case 17: case 18:
-             xfer_addr = arg; rd_multi = idx == 18; rd_active = 1; wr_active = 0;
+             xfer_addr = sd_block_addressed ? ((uint64_t)arg << 9) : arg;  /* [#4] block vs byte addr */
+             rd_multi = idx == 18; rd_active = 1; wr_active = 0;
              /* The card serves exactly the command's block count (SDHCI +0x06,
               * k10d_sd_dbg_regs[2]) then stops: it does NOT keep streaming to satisfy
               * an oversized DMA. A fresh CMD17/18 is required to read more. count 0
@@ -197,7 +230,8 @@ int k10d_sd_command(uint16_t cmd, uint32_t arg, uint8_t *resp, uint32_t blksize)
                  put_r1(resp, R1 | 0x04000000u); /* R1 WP_VIOLATION (bit 26) */
                  break;
              }
-             xfer_addr = arg; wr_multi = idx == 25; wr_active = 1; rd_active = 0;
+             xfer_addr = sd_block_addressed ? ((uint64_t)arg << 9) : arg;  /* [#4] block vs byte addr */
+             wr_multi = idx == 25; wr_active = 1; rd_active = 0;
              write_cmd_fresh = 1;
              buf_len = blklen; buf_pos = 0; put_r1(resp, R1); break;
     case 12: rd_active = wr_active = 0; put_r1(resp, R1); break;
