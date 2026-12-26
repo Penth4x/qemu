@@ -112,6 +112,33 @@ static int frn_bg_ram_on(void)
     if (on < 0) { const char *s = getenv("FRN_BG_RAM"); on = !(s && s[0] == '0'); }
     return on;
 }
+
+/*
+ * FRN_STRICT_SILICON=1: opt-in, models real-FR60Lite ordering requirements that QEMU's
+ * forgiving default masks. ZERO behavior change when unset (every branch below is gated on
+ * frn_strict_silicon()). Each strict check exists to turn a KNOWN-buggy firmware RED while
+ * leaving stock 1.32 and the fixed firmware GREEN -- a check that does not go RED on the old
+ * firmware is too weak and does not validate the fix.
+ *
+ * [R1] SDHCI card-detect (0x67000024 bit16 inserted / bit17 state-stable) only becomes valid
+ * once the SDHCI clock is ungated (0x6b000004 bit25==0) AND the clock-control register
+ * (0x6700002c, internal-clock-enable) has been written. Stock bring-up (0x100f0b7a) does
+ * ungate -> SW_RESET_ALL(0x6700002f) -> write 0x6700002c BEFORE 0x100f0cd2 reads +0x24.
+ * Rev 4's speculative fast-path read +0x24 after only the bare ungate -> silicon reads
+ * not-present -> recovery never triggers. SW_RESET_ALL or a re-gate clears the init.
+ */
+static int frn_strict_silicon(void)
+{
+    static int on = -1;
+    if (on < 0) on = getenv("FRN_STRICT_SILICON") ? 1 : 0;
+    return on;
+}
+static int strict_sdhci_clk_ungated   = 1;  /* 0x6b000004 bit25==0 (power-on: assume running) */
+static int strict_sdhci_clkctrl_inited = 0; /* 0x6700002c written since last reset/re-gate */
+static int frn_strict_sdhci_ready(void)
+{
+    return strict_sdhci_clk_ungated && strict_sdhci_clkctrl_inited;
+}
 static uint64_t frn_bg_stored(hwaddr addr, unsigned size, uint64_t dflt, int *any)
 {
     uint64_t v = 0; *any = 0;
@@ -250,6 +277,13 @@ static void frn_bg_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
         }
     }
     frn_log_unmapped("WR", (uint32_t)addr, (uint32_t)val, size);  /* first write per address */
+    /* [R1 strict] track the SDHCI clock-gate (0x6b000004 bit25): 0 = ungated. A re-gate
+     * invalidates the clock-control init (silicon would have to re-run bring-up). The
+     * firmware always writes this register as an aligned 32-bit (ld; and/or; st). */
+    if (frn_strict_silicon() && addr == 0x6b000004 && size == 4) {
+        strict_sdhci_clk_ungated = !((val >> 25) & 1u);
+        if (!strict_sdhci_clk_ungated) strict_sdhci_clkctrl_inited = 0;
+    }
     if (frn_bg_ram_on()) {
         if (!frn_bg_store) frn_bg_store = g_hash_table_new(g_direct_hash, g_direct_equal);
         for (unsigned i = 0; i < size; i++)
@@ -455,7 +489,20 @@ static uint64_t frn_p67_read(void *opaque, hwaddr off, unsigned size)
     }
     if (off <= 0x25 && off + size > 0x25) {
         frn_sd_check_cd();
-        frn_p67[0x25] = frn_sd_present_bits();
+        uint8_t pb = frn_sd_present_bits();
+        /* [R1 strict] card-detect (bit16 inserted / bit17 stable) is invalid until the SDHCI
+         * clock is ungated AND the clock-control reg (0x6700002c) is inited. A read of +0x24
+         * before that -> silicon reads NOT-present. Clear bits 0-1 of the present byte and log
+         * the violation once. Reproduces R1: Rev 4 reads +0x24 after only the bare ungate -> RED. */
+        if (frn_strict_silicon() && (pb & 0x01u) && !frn_strict_sdhci_ready()) {
+            static int warned = 0;
+            if (!warned++) fprintf(stderr,
+                "[STRICT R1] 0x67000024 card-detect read before SDHCI clock init "
+                "(ungated=%d clkctrl=%d) pc~0x%08x -> silicon reads NOT-PRESENT\n",
+                strict_sdhci_clk_ungated, strict_sdhci_clkctrl_inited, frn_cur_pc());
+            pb &= (uint8_t)~0x03u;
+        }
+        frn_p67[0x25] = pb;
     }
     if (off <= 0x31 && off + size > 0x30) {
         frn_sd_check_cd();
@@ -535,10 +582,20 @@ static void frn_p67_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
             p67_norm_st = 0;
             p67_err_st = 0;
             memset(&frn_p67[0x34], 0, 8); /* SDHCI RESET_ALL zeroes +0x34..+0x3b enables */
+            /* [R1 strict] SW_RESET_ALL invalidates the clock-control init: silicon must
+             * re-write 0x6700002c before card-detect is valid again. */
+            strict_sdhci_clkctrl_inited = 0;
         }
         if (rst & 0x02u) { p67_err_st &= ~0x000fu; }
         if (rst & 0x04u) { p67_err_st &= ~0x0070u; }
         frn_p67[0x2f] = 0; /* software reset self-clears immediately */
+    }
+    /* [R1 strict] a write to SDHCI Clock Control (0x6700002c) marks the clock-control init
+     * done -- stock bring-up (0x100f0b7a) writes it before reading +0x24; Rev 4's fast-path
+     * never does. The firmware writes 0x2c only to init the clock, so the write alone is the
+     * signal (endianness-agnostic). Placed after the 0x2f reset so a combined write ends set. */
+    if (frn_strict_silicon() && off <= 0x2c && off + size > 0x2c) {
+        strict_sdhci_clkctrl_inited = 1;
     }
     /* SD command response. Writing the command register (+0x0E) issues the command whose
      * argument is at +0x08; the response lands in +0x10..+0x1C (sdhc_latch_response copies
