@@ -1001,6 +1001,17 @@ static void frn_p50_4007_write(void *opaque, hwaddr off, uint64_t val, unsigned 
         } else if (off == 2) {
             frn_p50_4007_ctl = (uint16_t)val;
             if (val & 0x0080u) {
+                /* [B1 strict] a START while bit7 is still latched from a prior completion that
+                 * was never W1C-acked -> on silicon the poll of +0x0c bit7 sees the STALE done
+                 * immediately (exits before THIS op completes). QEMU masks it by completing in
+                 * 0 ns. Rev 5's 0x100f031c leaves bit7 latched; Rev 6 W1C-acks before handoff. */
+                if (frn_strict_silicon() && frn_p50_4007_st) {
+                    static int b1 = 0;
+                    if (!b1++) fprintf(stderr,
+                        "[STRICT B1] 0x4007000e start while 0x4007000c bit7 still latched "
+                        "(prior completion not W1C-acked) pc~0x%08x -> poll sees STALE done\n",
+                        frn_cur_pc());
+                }
                 frn_p50_4007_st = 1; /* start bit 7 completes & latches +0x0c bit 7 */
             }
         }
@@ -1017,6 +1028,13 @@ static void frn_p50_4007_write(void *opaque, hwaddr off, uint64_t val, unsigned 
         } else if (off == 3) {
             frn_p50_4007_ctl = (uint16_t)((frn_p50_4007_ctl & 0xff00u) | (val & 0xffu));
             if (val & 0x80u) {
+                if (frn_strict_silicon() && frn_p50_4007_st) {
+                    static int b1b = 0;
+                    if (!b1b++) fprintf(stderr,
+                        "[STRICT B1] 0x4007000e start while 0x4007000c bit7 still latched "
+                        "(prior completion not W1C-acked) pc~0x%08x -> poll sees STALE done\n",
+                        frn_cur_pc());
+                }
                 frn_p50_4007_st = 1;
             }
         }
