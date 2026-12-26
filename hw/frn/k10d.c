@@ -1521,6 +1521,20 @@ static void k10d_init(MachineState *machine)
     if (getenv("FRN_FLASH_SAVE")) atexit(k10d_flash_save);
     k10d_host_sdram = memory_region_get_ram_ptr(sdram);
     k10d_host_wram = memory_region_get_ram_ptr(wram);
+    /* [Wave 4] FRN_SDRAM_POISON=<pat>: cold-boot poison. Real SDRAM is RANDOM at power-on, so
+     * firmware MUST zero its own .bss and must not rely on QEMU's zero-fill. Filling the 256 MiB
+     * SDRAM with a non-zero pattern catches any uninitialized .bss/global/stack read (e.g. an
+     * early-boot hook or stripped-stub log reading ___custom_bss before k10d_libc_shim zeroes it).
+     * =1 -> 0xA5A5A5A5; =<hex> -> that 32-bit pattern. Opt-in; default off = zero-filled as before. */
+    { const char *pe = getenv("FRN_SDRAM_POISON");
+      if (pe && pe[0] && pe[0] != '0') {
+          uint32_t pat = (uint32_t)strtoul(pe, NULL, 0);
+          if (pat == 0 || pat == 1) pat = 0xA5A5A5A5u;
+          uint32_t *sp = (uint32_t *)k10d_host_sdram;
+          for (size_t i = 0; i < (size_t)K10D_SDRAM_SIZE / 4; i++) sp[i] = pat;
+          fprintf(stderr, "[poison] SDRAM 0x%08x..+0x%x filled 0x%08x (FRN_SDRAM_POISON)\n",
+                  (unsigned)K10D_SDRAM_BASE, (unsigned)K10D_SDRAM_SIZE, pat);
+      } }
 
     /* FRN_ENTRY=hex: start elsewhere, e.g. 0x100F0000 = the boot block (reset path). */
     cpu->env.pc = getenv("FRN_ENTRY") ? (uint32_t)strtoul(getenv("FRN_ENTRY"), NULL, 16)

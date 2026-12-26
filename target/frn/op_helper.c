@@ -274,7 +274,11 @@ static inline void frn_rbw_check(CPUFRNState *e, uint32_t a, unsigned sz, uint32
     for (unsigned i = 0; i < sz; i++) { uint32_t x = a + i; if (x >= frn_rbw_lo && x < frn_rbw_hi) {
         uint32_t oo = x - frn_rbw_lo; frn_rbw_bm[oo >> 3] |= 1u << (oo & 7); } }
     static int n;
-    if (n++ < 4000)
+    static long cap = -1;   /* FRN_RBW_MAX: raise the dedup-log cap (default 4000). A flood of
+                             * benign reads (e.g. Lua realloc->memcpy over struct padding) can
+                             * otherwise burn the cap and MASK a real uninit read later in boot. */
+    if (cap < 0) { const char *c = getenv("FRN_RBW_MAX"); cap = c ? atol(c) : 4000; }
+    if (n++ < cap)
         fprintf(frn_tr_out ? frn_tr_out : stderr,
                 "[rbw] read-before-write 0x%08x (sz%u) = 0x%08x  pc~0x%08x\n", a, sz, v, e->pc);
 }
