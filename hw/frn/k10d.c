@@ -1124,6 +1124,14 @@ static uint8_t frn_port_mem[0x10];
 static int frn_port_log(void) { static int on = -1; if (on < 0) on = getenv("FRN_LOG_PORTS") ? 1 : 0; return on; }
 static uint64_t frn_strap_read(void *opaque, hwaddr off, unsigned size)
 {
+    /* [K12 strict] the 0x50000100-0F GPIO port bank is 8-bit-only on silicon (stock 1.31 does
+     * zero 16/32-bit accesses). A wider access reads/writes adjacent ports' bytes -> wrong. */
+    if (frn_strict_silicon() && size != 1) {
+        static int k12r = 0;
+        if (!k12r++) fprintf(stderr,
+            "[STRICT K12] 0x%08x read as %u-bit; 0x50000100-0F is 8-bit-only GPIO pc~0x%08x\n",
+            (unsigned)(0x50000100 + off), size * 8, frn_cur_pc());
+    }
     /* FRN_STRAP_BITS="3" / "6" / "36" / "" : assert only the listed recovery/factory straps
      * (3 = 0x106 bit 3 HIGH, 6 = 0x107 bit 6 LOW); FRN_RECOVERY_STRAPS=1 is "36".
      * Default (unset): bit 6 reads HIGH (unstrapped real hardware, external pull-up, so normal
@@ -1164,6 +1172,12 @@ static unsigned k10d_led_ons;
 unsigned k10d_sd_led_ons(void) { return k10d_led_ons; }
 static void frn_strap_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
 {
+    if (frn_strict_silicon() && size != 1) {   /* [K12] 0x50000100-0F is 8-bit-only GPIO */
+        static int k12w = 0;
+        if (!k12w++) fprintf(stderr,
+            "[STRICT K12] 0x%08x write as %u-bit; 0x50000100-0F is 8-bit-only GPIO pc~0x%08x\n",
+            (unsigned)(0x50000100 + off), size * 8, frn_cur_pc());
+    }
     uint8_t led_was = frn_port_mem[0xe] & 1;
     uint8_t vcc_was = frn_port_mem[0xe] & 0x04;   /* [B2] 0x5000010e bit2 = SD VCC (active-high) */
     for (unsigned i = 0; i < size; i++)

@@ -744,7 +744,22 @@ static void k10d_usb_write(void *opaque, hwaddr off, uint64_t val, unsigned size
     case 0x114: /* EP2_STAT (Bulk OUT, ROM idx1: W0C set_mask=0x00ff6000, OUT rel=0x08) */
         g_usb.ep_stat[2] = (g_usb.ep_stat[2] & ~0x00094000u) | (g_usb.ep_stat[2] & v & 0x00094000u);
         if (v & 0x08u) {
-            g_usb.ep_stat[2] &= ~0x00010008u;
+            /* [U2 strict] bit16 (0x10000) is a W0C status bit (handled by the line above:
+             * cleared only when written 0). Clearing it here as a side-effect of bit3 (OUT
+             * release) is the forgiveness: it masks firmware that releases OUT without W0C-ing
+             * bit16 (writes bit16=1 -> stays set on silicon -> EP2 Bulk-OUT wedges). Under
+             * FRN_STRICT_SILICON, clear ONLY bit3 and leave bit16 stuck if unacked. */
+            static int u2_strict = -1;
+            if (u2_strict < 0) u2_strict = getenv("FRN_STRICT_SILICON") ? 1 : 0;
+            if (u2_strict && (g_usb.ep_stat[2] & 0x00010000u) && (v & 0x00010000u)) {
+                static int u2 = 0;
+                if (!u2++) fprintf(stderr,
+                    "[STRICT U2] EP2_STAT bit3 release would clear bit16 the firmware left set "
+                    "(W0C bit16 not acked) -> EP2 Bulk-OUT wedges on silicon\n");
+                g_usb.ep_stat[2] &= ~0x00000008u;   /* clear only bit3; bit16 stays stuck */
+            } else {
+                g_usb.ep_stat[2] &= ~0x00010008u;   /* default (forgiving): clears bit16 too */
+            }
             g_usb.ep2_out_busy = 0;
             g_usb.ep2_out_len = 0;
             g_usb.ep2_out_pos = 0;
