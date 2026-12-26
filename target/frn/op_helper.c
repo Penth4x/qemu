@@ -1422,6 +1422,10 @@ static long frn_btm_div(uint32_t csr)
 {
     uint32_t sel = (csr >> 9) & 7;
     if (sel == 0) return 1;
+    if (sel == 4) return 16;   /* 33 MHz / 16 = 1.000 ms/tick. Stock boot-block reload timer
+                                * 0x100f1c5e (TMCSR sel=4) -- recovery-only, never on the stock
+                                * 1.31 normal-boot path. Fujitsu FR60Lite divider is 1<<sel;
+                                * without this, 0x100f1c5e(20) ran 16x fast (1.25 ms vs 20 ms). */
     if (sel == 5) return 32;
     static int warned; if (!warned) { warned = 1; fprintf(stderr, "[btm] TMCSR count-clock select %u not used by stock; counting at 33 MHz\n", sel); }
     return 1;

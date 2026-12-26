@@ -1165,8 +1165,29 @@ unsigned k10d_sd_led_ons(void) { return k10d_led_ons; }
 static void frn_strap_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
 {
     uint8_t led_was = frn_port_mem[0xe] & 1;
+    uint8_t vcc_was = frn_port_mem[0xe] & 0x04;   /* [B2] 0x5000010e bit2 = SD VCC (active-high) */
     for (unsigned i = 0; i < size; i++)
         frn_port_mem[(off + i) & 0xf] = (val >> (8 * (size - 1 - i))) & 0xff;
+    /* [B2 strict] SD VCC must stay off >= 15 ms (stock sdhc_ctrl_set_power(0) delay) before it is
+     * re-enabled, so the card discharges -- otherwise a brownout glitch. Rev 5 cleanup drops VCC
+     * then hw_boot_init re-raises pdr_e=4 ~<1 ms later; Rev 6 inserts 0x100f1c5e(20) = 20 ms. */
+    uint8_t vcc = frn_port_mem[0xe] & 0x04;
+    if (frn_strict_silicon() && vcc != vcc_was) {
+        static int64_t vcc_off_ns = -1;
+        if (!vcc) {                               /* 1->0: VCC turned off, start the discharge clock */
+            vcc_off_ns = frn_clock_ns();
+        } else if (vcc_off_ns >= 0) {             /* 0->1: VCC re-enabled */
+            int64_t dt = frn_clock_ns() - vcc_off_ns;
+            if (dt < 15000000LL) {
+                static int b2 = 0;
+                if (!b2++) fprintf(stderr,
+                    "[STRICT B2] 0x5000010e SD VCC re-enabled %lld ns (< 15 ms) after disable "
+                    "pc~0x%08x -> brownout glitch (needs >= 15 ms discharge)\n",
+                    (long long)dt, frn_cur_pc());
+            }
+            vcc_off_ns = -1;
+        }
+    }
     uint8_t led = frn_port_mem[0xe] & 1;
     if (led != led_was) {
         if (led) k10d_led_ons++;
