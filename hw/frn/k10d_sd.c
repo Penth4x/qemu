@@ -114,6 +114,21 @@ static void setbits(uint8_t reg[16], int hi, int lo, uint32_t v)
 static void make_csd(uint8_t csd[16])
 {
     memset(csd, 0, 16);
+    if (frn_sd_sdhc()) {
+        /* [#4] CSD v2 (SDHC/SDXC): fixed 512 B blocks, capacity via C_SIZE[69:48] =
+         * (card bytes / 512 KiB) - 1. Reports real >2 GiB capacity accurately. */
+        setbits(csd, 127, 126, 1);          /* CSD_STRUCTURE = 1 (v2) */
+        setbits(csd, 119, 112, 0x0e);       /* TAAC */
+        setbits(csd, 103, 96, 0x32);        /* TRAN_SPEED 25 MHz */
+        setbits(csd, 95, 84, 0x5b5);        /* CCC */
+        setbits(csd, 83, 80, 9);            /* READ_BL_LEN = 9 (512 B) */
+        setbits(csd, 69, 48, (uint32_t)((img_size >> 19) - 1));  /* C_SIZE (512 KiB units) */
+        setbits(csd, 46, 46, 1);            /* ERASE_BLK_EN */
+        setbits(csd, 45, 39, 0x7f);         /* SECTOR_SIZE */
+        setbits(csd, 25, 22, 9);            /* WRITE_BL_LEN = 9 */
+        setbits(csd, 0, 0, 1);
+        return;
+    }
     /* capacity = (C_SIZE + 1) * 2^(C_SIZE_MULT + 2) * 2^READ_BL_LEN, C_SIZE <= 4095 */
     int bl = 9, mult = 7;
     uint64_t units = img_size >> (bl + mult + 2);
@@ -175,7 +190,9 @@ int k10d_sd_command(uint16_t cmd, uint32_t arg, uint8_t *resp, uint32_t blksize)
     const uint32_t R1 = 0x00000900;     /* transfer state, ready for data */
     if (blksize >= 1 && blksize <= 512) blklen = blksize;
     switch (idx) {
-    case 0:  rd_active = wr_active = 0; put_r1(resp, 0); break;
+    case 0:  rd_active = wr_active = 0;
+             sd_cmd8_seen = 0; sd_block_addressed = 0;  /* GO_IDLE_STATE resets re-init state */
+             put_r1(resp, 0); break;
     case 8:  sd_cmd8_seen = 1; put_r1(resp, arg & 0xfff); break;  /* CMD8 -> high-capacity-capable host */
     case 55: app_cmd = 1; put_r1(resp, R1 | 0x20); break;
     case 41:                                               /* ACMD41 OCR */
