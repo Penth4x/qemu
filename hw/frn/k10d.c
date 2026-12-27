@@ -30,11 +30,14 @@
 #include "hw/core/qdev-properties.h"
 #include "hw/frn/frn_env.h"   /* last: caches every getenv */
 uint8_t *k10d_host_lowram, *k10d_host_rom, *k10d_host_sdram, *k10d_host_wram;
-/* FRN_SDRAM_SIZE: real backed SDRAM size (power-of-2, <= 256 MiB). Default 256 MiB. On the real
- * K10D the SDRAM controller is configured for 128 MiB (0x40070014 = 0x07FFFFFF), so addresses
- * >= 128 MiB ALIAS back into the low 128 MiB -- a framebuffer/pool placed above 128 MiB collides
- * with live low memory (the d360 green-fb1 silicon bug). Set FRN_SDRAM_SIZE=0x08000000 to model
- * 128 MiB + aliasing and reproduce that class RED; default keeps the forgiving flat 256 MiB. */
+/* FRN_SDRAM_SIZE: real backed SDRAM size (power-of-2, <= 256 MiB). Default 256 MiB = the real K10D.
+ * CORRECTION (d361, live !peek over USB): the K10D has the FULL 256 MiB (0x80000000..0x8FFFFFFF),
+ * PROVEN -- 0x84080000/0x88080000/0x8C080000 read distinct from 0x80080000 (zero aliasing at 64/128/
+ * 192 MiB), and Layer A@250.5MiB + Layer B@251.1MiB are both live distinct backed RAM. 0x40070014 =
+ * 0x07FFFFFF is a HALFWORD count (x2 = 256 MiB), not a 128 MiB cap as first read. The d361 green-blink
+ * bug was NOT an SDRAM alias -- it was the OSD Layer-B alpha-bit0 blink attribute (see k10d_display.c).
+ * This FRN_SDRAM_SIZE<256 aliasing model is therefore a generic what-if (a smaller hypothetical SDRAM),
+ * NOT the real K10D; the default 256 MiB is the measured hardware. Kept for modelling other configs. */
 uint32_t k10d_sdram_size = 0x10000000u;
 uint8_t *k10d_host_blk5c;   /* 0x5c000000 RAM block (holds the reload-timer bank at +0x2000) */
 static uint8_t *k10d_host_sram6b; /* 0x6b000000 IRQ mux mask/status block (imaging_irq_mux50) */
