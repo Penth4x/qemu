@@ -1304,7 +1304,11 @@ static void cap_400a_exec(void)
     uint32_t sh  = b_rd16(bank_400a, 0x0006u) & 0x0ff8u;
     uint32_t ds  = b_rd16(bank_400a, 0x0012u) & 0x1ff0u;
     int fwd = (ms == 0x0800u), inv = (ms == 0x0400u);
-    if ((!fwd && !inv) || !sw || !sh || !ss || !ds) return;   /* filter modes 0x8000/0x0100/0x0200 handled later */
+    /* Filter modes (silicon s47): FDCT -> LUT_C (modes 0x8000/0x0200) -> LUT_A (0x8000/0x0100) -> IDCT.
+     * CRITICAL: LUT_C runs BEFORE LUT_A (C-after-A mis-fits by ~10 LSB). LUT_C 64x10b signed @ +0x200,
+     * LUT_A 64x10b Q8 gain @ +0x100 (LUT_B @ +0x180 not yet modelled). */
+    int filt = (ms == 0x8000u || ms == 0x0100u || ms == 0x0200u);
+    if ((!fwd && !inv && !filt) || !sw || !sh || !ss || !ds) return;
     unsigned nbx = sw / 8, nby = sh / 8;
     for (unsigned by = 0; by < nby; by++)
         for (unsigned bx = 0; bx < nbx; bx++) {
@@ -1321,7 +1325,7 @@ static void cap_400a_exec(void)
                     if (!r) return;
                     for (int x = 0; x < 8; x++) { int c = b[y * 8 + x] & 0xfff; r[x * 2] = (uint8_t)(c >> 8); r[x * 2 + 1] = (uint8_t)(c & 0xff); }   /* 12-bit signed in low 12 bits, BE */
                 }
-            } else {
+            } else if (inv) {
                 for (int y = 0; y < 8; y++) {
                     const uint8_t *r = cap_sdram_ptr(src + (by * 8 + y) * ss + bx * 16, 16);
                     if (!r) return;
@@ -1333,9 +1337,39 @@ static void cap_400a_exec(void)
                     if (!r) return;
                     for (int x = 0; x < 8; x++) { int p = b[y * 8 + x] + 128; r[x] = (uint8_t)(p < 0 ? 0 : p > 255 ? 255 : p); }
                 }
+            } else {   /* filt: FDCT(px-128) -> LUT_C -> LUT_A -> IDCT */
+                int use_c = (ms == 0x8000u || ms == 0x0200u);
+                int use_a = (ms == 0x8000u || ms == 0x0100u);
+                for (int y = 0; y < 8; y++) {
+                    const uint8_t *r = cap_sdram_ptr(src + (by * 8 + y) * ss + bx * 8, 8);
+                    if (!r) return;
+                    for (int x = 0; x < 8; x++) a[y * 8 + x] = (int)r[x] - 128;
+                }
+                int f[64];
+                cap_dct_fwd8(a, f);
+                for (int i = 0; i < 64; i++) {
+                    int F = f[i];
+                    if (use_c) {   /* LUT_C: F_c = (F<0) ? min(0, F+C) : (F+C) */
+                        int C = b_rd16(bank_400a, 0x0200u + (uint32_t)i * 2u) & 0x3ff;
+                        if (C & 0x200) C -= 0x400;                 /* 10-bit signed */
+                        F = (F < 0) ? (F + C < 0 ? F + C : 0) : (F + C);
+                    }
+                    if (use_a) {   /* LUT_A: F_a = trunc(F_c * A / 256), Q8 gain */
+                        int A = b_rd16(bank_400a, 0x0100u + (uint32_t)i * 2u) & 0x3ff;
+                        F = (F * A) / 256;                          /* C division truncates toward zero */
+                    }
+                    f[i] = F;
+                }
+                cap_dct_inv8(f, b);
+                for (int y = 0; y < 8; y++) {
+                    uint8_t *r = cap_sdram_ptr(dst + (by * 8 + y) * ds + bx * 8, 8);
+                    if (!r) return;
+                    for (int x = 0; x < 8; x++) { int p = b[y * 8 + x] + 128; r[x] = (uint8_t)(p < 0 ? 0 : p > 255 ? 255 : p); }
+                }
             }
         }
-    if (cap_log) fprintf(stderr, "[cap] 0x400a %s %ux%u blocks mode=0x%04x\n", fwd ? "FDCT" : "IDCT", nbx, nby, mode);
+    if (cap_log) fprintf(stderr, "[cap] 0x400a %s %ux%u blocks mode=0x%04x\n",
+                         fwd ? "FDCT" : inv ? "IDCT" : "FILTER", nbx, nby, mode);
 }
 void k10d_cap_tick(void)
 {
