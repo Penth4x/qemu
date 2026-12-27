@@ -1174,6 +1174,102 @@ int k10d_cap_write32(uint32_t a, uint32_t v, uint32_t pc, FILE *log)
     return 1;
 }
 
+/* ---- 0x400A0000 8x8 2D-DCT / IDCT engine (silicon Slice #20, DCTPROBE verified) ----
+ * mode 0x400a0020 select bits (bank 0x3000 + flag 0x4000 stripped): 0x0800 = forward 8x8
+ * 2D-DCT-II of (px-128) -> 12-bit signed, written 16-bit BE; 0x0400 = inverse IDCT of 16-bit
+ * BE coeffs -> u8 (+128, clamp). src 0x400a0008 / dst 0x400a0018, strides 0x0002 / 0x0012,
+ * dims 0x0004 / 0x0006. Orthonormal DCT (a(0)=sqrt(1/8), a(k)=sqrt(2/8)=0.5). */
+static double dct_cos[8][8];   /* dct_cos[x][u] = cos((2x+1) u pi / 16) */
+static int    dct_cos_init;
+#define DCT_A0 0.35355339059327373   /* sqrt(1/8) */
+#define DCT_A1 0.5                   /* sqrt(2/8) */
+static void cap_dct_init(void)
+{
+    if (dct_cos_init) return;
+    for (int x = 0; x < 8; x++)
+        for (int u = 0; u < 8; u++)
+            dct_cos[x][u] = cos((2.0 * x + 1.0) * u * M_PI / 16.0);
+    dct_cos_init = 1;
+}
+static void cap_dct_fwd8(const int f[64], int F[64])
+{
+    double G[64];
+    for (int y = 0; y < 8; y++)
+        for (int u = 0; u < 8; u++) {
+            double s = 0;
+            for (int x = 0; x < 8; x++) s += f[y * 8 + x] * dct_cos[x][u];
+            G[y * 8 + u] = s * (u == 0 ? DCT_A0 : DCT_A1);
+        }
+    for (int u = 0; u < 8; u++)
+        for (int v = 0; v < 8; v++) {
+            double s = 0;
+            for (int y = 0; y < 8; y++) s += G[y * 8 + u] * dct_cos[y][v];
+            long q = lrint(s * (v == 0 ? DCT_A0 : DCT_A1));
+            if (q < -2048) q = -2048; else if (q > 2047) q = 2047;
+            F[v * 8 + u] = (int)q;
+        }
+}
+static void cap_dct_inv8(const int F[64], int f[64])
+{
+    double H[64];
+    for (int v = 0; v < 8; v++)
+        for (int x = 0; x < 8; x++) {
+            double s = 0;
+            for (int u = 0; u < 8; u++) s += (u == 0 ? DCT_A0 : DCT_A1) * F[v * 8 + u] * dct_cos[x][u];
+            H[v * 8 + x] = s;
+        }
+    for (int x = 0; x < 8; x++)
+        for (int y = 0; y < 8; y++) {
+            double s = 0;
+            for (int v = 0; v < 8; v++) s += (v == 0 ? DCT_A0 : DCT_A1) * H[v * 8 + x] * dct_cos[y][v];
+            f[y * 8 + x] = (int)lrint(s);
+        }
+}
+static void cap_400a_exec(void)
+{
+    cap_dct_init();
+    uint16_t mode = b_rd16(bank_400a, 0x0020u);
+    unsigned ms = mode & ~0x7000u;   /* strip bank (0x3000) + flag bit14 (0x4000) */
+    uint32_t src = b_rd32(bank_400a, 0x0008u) & 0x3ffffff0u;
+    uint32_t dst = b_rd32(bank_400a, 0x0018u) & 0x3ffffff0u;
+    uint32_t ss  = b_rd16(bank_400a, 0x0002u) & 0x1ff0u;
+    uint32_t sw  = b_rd16(bank_400a, 0x0004u) & 0x1ff8u;
+    uint32_t sh  = b_rd16(bank_400a, 0x0006u) & 0x0ff8u;
+    uint32_t ds  = b_rd16(bank_400a, 0x0012u) & 0x1ff0u;
+    int fwd = (ms == 0x0800u), inv = (ms == 0x0400u);
+    if ((!fwd && !inv) || !sw || !sh || !ss || !ds) return;   /* filter modes 0x8000/0x0100/0x0200 handled later */
+    unsigned nbx = sw / 8, nby = sh / 8;
+    for (unsigned by = 0; by < nby; by++)
+        for (unsigned bx = 0; bx < nbx; bx++) {
+            int a[64], b[64];
+            if (fwd) {
+                for (int y = 0; y < 8; y++) {
+                    const uint8_t *r = cap_sdram_ptr(src + (by * 8 + y) * ss + bx * 8, 8);
+                    if (!r) return;
+                    for (int x = 0; x < 8; x++) a[y * 8 + x] = (int)r[x] - 128;
+                }
+                cap_dct_fwd8(a, b);
+                for (int y = 0; y < 8; y++) {
+                    uint8_t *r = cap_sdram_ptr(dst + (by * 8 + y) * ds + bx * 16, 16);
+                    if (!r) return;
+                    for (int x = 0; x < 8; x++) { int c = b[y * 8 + x] & 0xfff; r[x * 2] = (uint8_t)(c >> 8); r[x * 2 + 1] = (uint8_t)(c & 0xff); }   /* 12-bit signed in low 12 bits, BE */
+                }
+            } else {
+                for (int y = 0; y < 8; y++) {
+                    const uint8_t *r = cap_sdram_ptr(src + (by * 8 + y) * ss + bx * 16, 16);
+                    if (!r) return;
+                    for (int x = 0; x < 8; x++) { int v = ((r[x * 2] << 8) | r[x * 2 + 1]) & 0xfff; a[y * 8 + x] = (v >= 0x800) ? v - 0x1000 : v; }   /* 12-bit signed coeff */
+                }
+                cap_dct_inv8(a, b);
+                for (int y = 0; y < 8; y++) {
+                    uint8_t *r = cap_sdram_ptr(dst + (by * 8 + y) * ds + bx * 8, 8);
+                    if (!r) return;
+                    for (int x = 0; x < 8; x++) { int p = b[y * 8 + x] + 128; r[x] = (uint8_t)(p < 0 ? 0 : p > 255 ? 255 : p); }
+                }
+            }
+        }
+    if (cap_log) fprintf(stderr, "[cap] 0x400a %s %ux%u blocks mode=0x%04x\n", fwd ? "FDCT" : "IDCT", nbx, nby, mode);
+}
 void k10d_cap_tick(void)
 {
     if (!k10d_cap_enabled()) return;
@@ -1204,6 +1300,7 @@ void k10d_cap_tick(void)
     }
     if (flt_cd > 0 && --flt_cd == 0) {
         flt_cd = -1;
+        cap_400a_exec();
         b_wr16(bank_400a, 0x0000u, (uint16_t)(b_rd16(bank_400a, 0x0000u) & ~0x4000u));
         b_wr16(bank_400a, 0x0032u, (uint16_t)(b_rd16(bank_400a, 0x0032u) | 0x8000u));
     }
