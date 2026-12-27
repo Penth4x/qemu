@@ -390,6 +390,17 @@ static void cap_b2y_exec(void)
         }
     }
 
+    /* 4-strip full-width readout (silicon Slice #49): the B2Y develop runs through a 1024px internal
+     * line buffer. Without the strip config (0x4012810c = 0x3340 = 4 strips x 1024, plus 0x40128212 /
+     * 0x40128214), real silicon develops ONLY x=0..1023 and leaves x=1024..out_w-1 untouched in SDRAM
+     * (the Slice #48 partial-width bug). Model that faithfully + log. */
+    uint32_t dev_w = out_w;
+    if (b_rd16(bank_4012, 0x810cu) == 0 && dev_w > 1024u) {
+        dev_w = 1024u;
+        static int sl = 0;
+        if (!sl++) fprintf(stderr, "[STRICT B2Y-STRIP] 0x4012810c unset -> B2Y develops only x=0..1023 "
+            "of %u (x>=1024 left untouched); stock writes 0x3340 (4 strips x 1024px).\n", out_w);
+    }
     uint8_t *dstY  = cap_sdram_ptr(out_y,  out_w * out_h);
     uint8_t *dstCb = cap_sdram_ptr(out_cb, c_str * out_h);
     uint8_t *dstCr = cap_sdram_ptr(out_cr, c_str * out_h);
@@ -406,7 +417,7 @@ static void cap_b2y_exec(void)
             int ypar = (int)((y + y0_par) & 1u);
             int cb_acc = 0, cr_acc = 0;
 
-            for (uint32_t x = 0; x < out_w; x++) {
+            for (uint32_t x = 0; x < dev_w; x++) {
                 int xpar = (int)((x + x0_par) & 1u);
                 int R, G, B;
                 uint32_t c = x + 1u;
@@ -934,6 +945,11 @@ int k10d_cap_read16(uint32_t a, uint32_t *v)
     if (!b || off + 1 >= CAP_BANK_SIZE) return 0;
     if (!wr[off] && !wr[off + 1] && !cap_is_status_reg(a)) return 0;
     *v = b_rd16(b, off);
+    /* B2Y register readback bit-widths measured live on silicon (Slice #49): only the implemented
+     * bits read back (e.g. write 0xFFFF to 0x40100400 reads 0x0300). */
+    if (a == 0x40100400u) *v &= 0x0300u;                           /* CCM enable/ctrl: bits 8-9 */
+    else if (a >= 0x40100402u && a <= 0x40100412u) *v &= 0x0fffu;  /* 9 CCM coeffs: 12-bit */
+    else if (a >= 0x40100b02u && a <= 0x40100b12u) *v &= 0x01ffu;  /* 9 chroma coeffs: 9-bit */
     return 1;
 }
 
