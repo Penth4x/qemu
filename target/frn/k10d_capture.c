@@ -820,10 +820,7 @@ static int cap_jpg_decode(void)
      * emulator do something the hardware cannot. [STRICT JPEG-DECODE] additionally logs the mismatch
      * as a diagnostic so the cause is obvious in test output. */
     {
-        static int cs = -1;
-        if (cs < 0) { const char *e = getenv("FRN_STRICT_SILICON"); const char *f = getenv("FRN_FORGIVING");
-            cs = (f && f[0] && f[0] != '0') ? 0 : (e ? (e[0] && e[0] != '0') : 1); }
-        if (cs && (dma_w != ow || dma_h != oh)) {
+        if (dma_w != ow || dma_h != oh) {   /* UNCONDITIONAL (d361): diagnostic for the 1:1-decode mismatch */
             static int jd = 0;
             if (!jd++) fprintf(stderr,
                 "[STRICT JPEG-DECODE] 0x40030f04/f06 = %ux%u but JPEG SOF = %ux%u; real M-4 is a 1:1 HW "

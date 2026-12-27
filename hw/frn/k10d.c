@@ -145,15 +145,11 @@ static int frn_bg_ram_on(void)
  */
 static int frn_strict_silicon(void)
 {
-    static int on = -1;
-    if (on < 0) {
-        const char *e = getenv("FRN_STRICT_SILICON");
-        const char *f = getenv("FRN_FORGIVING");
-        if (f && f[0] && f[0] != '0') on = 0;                 /* explicit opt-out */
-        else if (e) on = (e[0] && e[0] != '0') ? 1 : 0;        /* explicit value (0 disables) honoured */
-        else on = 1;                                           /* DEFAULT: strict, silicon-faithful */
-    }
-    return on;
+    /* UNCONDITIONAL (d361): these are PROVEN silicon behaviours (B1 one-shot, K12 8-bit GPIO, B2 VCC
+     * discharge) -- there is no reason to let the emulator permit what the hardware does not, so the
+     * former FRN_FORGIVING/FRN_STRICT_SILICON opt-out is retired. The one genuinely-costly check (CH0
+     * timer /16) keeps its own FRN_CH0_TIMING opt-in; everything here is cheap and always on. */
+    return 1;
 }
 static uint64_t frn_bg_stored(hwaddr addr, unsigned size, uint64_t dflt, int *any)
 {
