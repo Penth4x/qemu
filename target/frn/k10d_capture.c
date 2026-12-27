@@ -375,6 +375,8 @@ static void cap_b2y_exec(void)
     int ycbcr_en = (b_rd16(bank_4010, 0x0b00u) & 0x8000u) != 0;
     int gamma_en = (b_rd16(bank_4010, 0x0a00u) & 0x0800u) != 0;
     int cbcr_xor = (b_rd16(bank_4010, 0x0c00u) & 0x0800u) != 0;
+    /* 0x40128108 bits[2:0]: < 4 shifts the 12-bit RAW left by 2 (+2 EV); 4..7 (stock = 7) is unity. */
+    int ev_shl2 = (b_rd16(bank_4012, 0x8108u) & 0x7u) < 4u;
 
     /* Unpack (out_w + 2) x (out_h + 2) 12-bit Bayer window with WB applied */
     uint32_t bw = out_w + 2u;
@@ -398,6 +400,7 @@ static void cap_b2y_exec(void)
             uint16_t v = (sx & 1u) == 0
                 ? (uint16_t)(((uint16_t)srow[o] << 4) | (srow[o + 1] >> 4))
                 : (uint16_t)(((uint16_t)(srow[o + 1] & 0x0fu) << 8) | srow[o + 2]);
+            if (ev_shl2) { uint32_t vv = (uint32_t)v << 2; v = (uint16_t)(vv > 4095u ? 4095u : vv); }  /* +2 EV */
             int site = (int)(((sy & 1u) << 1) | (sx & 1u));
             int gv = (v * gain[site]) >> 8;
             drow[rx] = (uint16_t)(gv > 4095 ? 4095 : gv);
