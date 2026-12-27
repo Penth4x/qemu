@@ -228,7 +228,7 @@ static void rc_perform(int u)
                 if (!out_on[k]) continue;
                 int acc = 0;
                 for (int j = 0; j < 4; j++) acc += m[k][j] * in_v[j];   /* matrix M*x FIRST */
-                acc >>= 8;
+                acc = (acc + 128) >> 8;   /* Q8 with round-half-up (silicon: +128 before >>8, D_KAN2 0-LSB match) */
                 int mc = acc < 0 ? 0 : acc > 255 ? 255 : acc;   /* clamp to LUT index 0..255 */
                 st8(outp[k] + y * so + x, rc_lut[u][k * 0x100 + mc]);   /* then per-output LUT_k(M*x): silicon B_ORD=62 */
             }
