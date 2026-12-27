@@ -811,11 +811,14 @@ static int cap_jpg_decode(void)
     jpeg_start_decompress(&d);
 
     uint32_t ow = d.output_width, oh = d.output_height;
-    /* [STRICT JPEG-DECODE] Real Milbeaut M-4 0x40030000 is a 1:1 HARDWARE decoder -- it decodes at
-     * the JPEG SOF size (ow x oh), NOT the programmed 0x40030f04/0f06 (dma_w x dma_h). qemu-frn
-     * silently SOFTWARE-RESIZES SOF -> programmed below, which forgave the d361 playback bug where
-     * k10d_prime_decode_jpeg programmed 640x480 for a 3872x2592 JPEG (LOAD false 5311962 3872 2592).
-     * Under strict, flag the size mismatch so that class reproduces RED. (Opt out: FRN_FORGIVING=1.) */
+    /* Real Milbeaut M-4 0x40030000 is a 1:1 HARDWARE decoder -- it decodes at the JPEG SOF size
+     * (ow x oh), NOT the programmed 0x40030f04/0f06 (dma_w x dma_h). qemu-frn used to silently
+     * SOFTWARE-RESIZE SOF -> programmed, which forgave the d361 playback bug where k10d_prime_decode
+     * _jpeg programmed 640x480 for a 3872x2592 JPEG (LOAD false 5311962 3872 2592). The scan loop
+     * below now decodes 1:1 UNCONDITIONALLY (programmed < SOF -> crop, as on silicon), so a wrong
+     * programmed size produces the same garbage the hardware does -- there is no reason to let the
+     * emulator do something the hardware cannot. [STRICT JPEG-DECODE] additionally logs the mismatch
+     * as a diagnostic so the cause is obvious in test output. */
     {
         static int cs = -1;
         if (cs < 0) { const char *e = getenv("FRN_STRICT_SILICON"); const char *f = getenv("FRN_FORGIVING");
@@ -833,15 +836,15 @@ static int cap_jpg_decode(void)
     while (d.output_scanline < oh) {
         uint32_t sy = d.output_scanline;
         jpeg_read_scanlines(&d, row, 1);
-        uint32_t dy = (oh == dma_h) ? sy : (uint32_t)(((uint64_t)sy * dma_h) / oh);
-        if (dy >= dma_h) continue;
+        uint32_t dy = sy;              /* 1:1 like the real HW decoder (no software resize) */
+        if (dy >= dma_h) continue;     /* programmed height < SOF -> top crop, as on silicon */
         uint8_t *ry  = pY + (size_t)dy * ystr;
         uint32_t cy  = out420 ? (dy >> 1) : dy;
         int write_c  = (!out420) || ((dy & 1u) == 0);
         uint8_t *rcb = pCb + (size_t)cy * cstr;
         uint8_t *rcr = pCr + (size_t)cy * cstr;
         for (uint32_t dx = 0; dx < dma_w; dx++) {
-            uint32_t sx = (ow == dma_w) ? dx : (uint32_t)(((uint64_t)dx * ow) / dma_w);
+            uint32_t sx = dx;              /* 1:1 like the real HW decoder; programmed width < SOF -> left crop */
             if (sx >= ow) sx = ow - 1u;
             ry[dx] = row[0][3 * sx];
             if (write_c && ((sub == 0 && !out420) || (dx & 1u) == 0)) {
