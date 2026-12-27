@@ -976,10 +976,13 @@ static inline void sub_iow_note(uint32_t a, uint8_t v)
 static uint8_t lcd_ram[16];
 static int lcd_sel, lcd_addr = -1;
 uint8_t k10d_lcd_ram(int i) { return (i >= 0 && i < 16) ? lcd_ram[i] : 0; }
-static void lcd_select(uint8_t p1)
+static void lcd_select(uint8_t p9)
 {
-    int sel = (p1 >> 6) & 1;
-    if (sel && !lcd_sel) lcd_addr = -1;                    /* a new transaction: an address comes first */
+    /* The UART0 Top-LCD/VF chip-select is Port 9 bit 5, ACTIVE-LOW (adc_flash_sr_ops_7.c:918-1035:
+     * IO8(0x9) &= ~0x20 before each addr/data, |= 0x20 after). Gating on P9.5 (not the coincidentally-
+     * idle-high Port 1 bit 6) keeps lens/EEPROM/flash UART0 transfers from polluting lcd_ram. */
+    int sel = (p9 & 0x20u) == 0;
+    if (sel && !lcd_sel) lcd_addr = -1;                    /* P9.5 falling edge: a new transaction, address first */
     lcd_sel = sel;
 }
 static uint8_t lcd_xfer(void *opaque, uint8_t tx)
@@ -1076,7 +1079,7 @@ static void sub_wr8(uint32_t a, uint8_t v)
     if (a == 0xB5 && !(v & 0x08)) __atomic_store_n(&sub_udc[0], 0, __ATOMIC_RELAXED);
     if (a == 0xB9 && !(v & 0x08)) __atomic_store_n(&sub_udc[1], 0, __ATOMIC_RELAXED);
     if (a == 0xd1 || a == 0xc1) sub_periph_link(a, v);
-    if (a == 1) lcd_select(v);
+    if (a == 9) lcd_select(v);   /* UART0 Top-LCD/VF chip-select = Port 9 bit 5 (active-low) */
     if (a == 2 || a == 5 || a == 8) sub_shutter_sound(a, v);
     for (int i = 0; i < SUB_NTMR; i++) {
         SubTimer *t = &sub_tmr[i];
