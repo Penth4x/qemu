@@ -32,13 +32,21 @@
  * (0x80000000, 256 MiB) and work RAM (0x6a000000, 1 MiB) use this; all device models and
  * debug hooks still run before the load. */
 extern uint8_t *k10d_host_lowram, *k10d_host_rom, *k10d_host_rom_hi, *k10d_host_sdram, *k10d_host_wram;
+extern uint32_t k10d_sdram_size;   /* real backed SDRAM size; CPU accesses above it alias (FRN_SDRAM_SIZE) */
 extern uint8_t *k10d_host_blk5c;
 /* 1 while the K10D main CPU executes, 0 for a CPU without the main-board model (the companion):
  * main-board hooks, traces and debug knobs act only for the main CPU. One vCPU thread at a time. */
 static int frn_main_active = 1;
 static inline const uint8_t *frn_host(uint32_t a, unsigned n)
 {
-    if (a - 0x80000000u <= 0x10000000u - n) return k10d_host_sdram ? k10d_host_sdram + (a - 0x80000000u) : NULL;
+    if (a - 0x80000000u <= 0x10000000u - n) {
+        if (!k10d_host_sdram) return NULL;
+        uint32_t off = a - 0x80000000u;
+        /* SDRAM-controller aliasing: wrap CPU accesses above the real size into [0, size). Straddling
+         * the wrap boundary falls to the slow path (rare). Default 256 MiB size = identity (no wrap). */
+        if (off >= k10d_sdram_size) { off &= (k10d_sdram_size - 1u); if (off + n > k10d_sdram_size) return NULL; }
+        return k10d_host_sdram + off;
+    }
     /* ROM window: the low 8 MiB may be an emulated flash chip (FRN_PFLASH) -- while it is in a
      * command / status / CFI mode its reads must go through the device, not the backing store */
     if (a - 0x10000000u <= 0x00800000u - n)
@@ -2919,7 +2927,7 @@ static void frn_endstate_dump(void)
     frn_endstate_cpu(f, "main", frn_main_env_p);
     frn_endstate_cpu(f, "comp", k10d_companion_env);
     fprintf(f, "lowram=%016llx\n", (unsigned long long)frn_fnv(k10d_host_lowram, 0x01000000));
-    fprintf(f, "sdram=%016llx\n",  (unsigned long long)frn_fnv(k10d_host_sdram, 0x10000000));
+    fprintf(f, "sdram=%016llx\n",  (unsigned long long)frn_fnv(k10d_host_sdram, k10d_sdram_size));
     fprintf(f, "wram=%016llx\n",   (unsigned long long)frn_fnv(k10d_host_wram, 0x00100000));
     fprintf(f, "rom=%016llx\n",    (unsigned long long)frn_fnv(k10d_host_rom, 0x00800000));
     fprintf(f, "rom_hi=%016llx\n", (unsigned long long)frn_fnv(k10d_host_rom_hi, 0x00800000));

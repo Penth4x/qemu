@@ -30,6 +30,12 @@
 #include "hw/core/qdev-properties.h"
 #include "hw/frn/frn_env.h"   /* last: caches every getenv */
 uint8_t *k10d_host_lowram, *k10d_host_rom, *k10d_host_sdram, *k10d_host_wram;
+/* FRN_SDRAM_SIZE: real backed SDRAM size (power-of-2, <= 256 MiB). Default 256 MiB. On the real
+ * K10D the SDRAM controller is configured for 128 MiB (0x40070014 = 0x07FFFFFF), so addresses
+ * >= 128 MiB ALIAS back into the low 128 MiB -- a framebuffer/pool placed above 128 MiB collides
+ * with live low memory (the d360 green-fb1 silicon bug). Set FRN_SDRAM_SIZE=0x08000000 to model
+ * 128 MiB + aliasing and reproduce that class RED; default keeps the forgiving flat 256 MiB. */
+uint32_t k10d_sdram_size = 0x10000000u;
 uint8_t *k10d_host_blk5c;   /* 0x5c000000 RAM block (holds the reload-timer bank at +0x2000) */
 static uint8_t *k10d_host_sram6b; /* 0x6b000000 IRQ mux mask/status block (imaging_irq_mux50) */
 uint32_t k10d_dev_irq_bits = 0;   /* Event-driven level-IRQ summary (K10D_DEV_IRQ_*) */
@@ -1406,9 +1412,23 @@ static void k10d_init(MachineState *machine)
         memory_region_add_subregion(sysmem, K10D_ROM_BASE + K10D_ROM_SIZE / 2, rom);
     }
 
-    memory_region_init_ram(sdram, NULL, "k10d.sdram", K10D_SDRAM_SIZE,
-                           &error_fatal);
+    { const char *ss = getenv("FRN_SDRAM_SIZE");
+      if (ss) { uint32_t v = (uint32_t)strtoul(ss, NULL, 0);
+          if (v >= 0x00100000u && v <= K10D_SDRAM_SIZE && (v & (v - 1)) == 0) k10d_sdram_size = v;
+          else fprintf(stderr, "[sdram] FRN_SDRAM_SIZE=0x%x invalid (need power-of-2 <= 0x%x); keeping 0x%x\n",
+                       v, (unsigned)K10D_SDRAM_SIZE, k10d_sdram_size); } }
+    memory_region_init_ram(sdram, NULL, "k10d.sdram", k10d_sdram_size, &error_fatal);
     memory_region_add_subregion(sysmem, K10D_SDRAM_BASE, sdram);
+    /* Model the SDRAM-controller address aliasing: the 256 MiB CPU window above the real size wraps
+     * back into [base, base+size) (one alias per wrap copy). On default 256 MiB this loop is a no-op. */
+    for (uint32_t off = k10d_sdram_size; off < K10D_SDRAM_SIZE; off += k10d_sdram_size) {
+        MemoryRegion *al = g_new(MemoryRegion, 1);
+        memory_region_init_alias(al, NULL, "k10d.sdram.alias", sdram, 0, k10d_sdram_size);
+        memory_region_add_subregion(sysmem, K10D_SDRAM_BASE + off, al);
+        if (k10d_sdram_size != K10D_SDRAM_SIZE)
+            fprintf(stderr, "[sdram] %u MiB backed; 0x%08x aliases to 0x%08x (FRN_SDRAM_SIZE)\n",
+                    k10d_sdram_size >> 20, (unsigned)(K10D_SDRAM_BASE + off), (unsigned)K10D_SDRAM_BASE);
+    }
 
     memory_region_init_ram(wram, NULL, "k10d.wram", K10D_WRAM_SIZE,
                            &error_fatal);
@@ -1534,9 +1554,9 @@ static void k10d_init(MachineState *machine)
           uint32_t pat = (uint32_t)strtoul(pe, NULL, 0);
           if (pat == 0 || pat == 1) pat = 0xA5A5A5A5u;
           uint32_t *sp = (uint32_t *)k10d_host_sdram;
-          for (size_t i = 0; i < (size_t)K10D_SDRAM_SIZE / 4; i++) sp[i] = pat;
+          for (size_t i = 0; i < (size_t)k10d_sdram_size / 4; i++) sp[i] = pat;
           fprintf(stderr, "[poison] SDRAM 0x%08x..+0x%x filled 0x%08x (FRN_SDRAM_POISON)\n",
-                  (unsigned)K10D_SDRAM_BASE, (unsigned)K10D_SDRAM_SIZE, pat);
+                  (unsigned)K10D_SDRAM_BASE, (unsigned)k10d_sdram_size, pat);
       } }
 
     /* FRN_ENTRY=hex: start elsewhere, e.g. 0x100F0000 = the boot block (reset path). */
