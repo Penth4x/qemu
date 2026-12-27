@@ -363,27 +363,48 @@ static void cap_b2y_exec(void)
         memcpy(yc, bt601, sizeof(yc));
     }
 
-    /* Unpack (out_w + 2) x (out_h + 2) 12-bit Bayer window with WB applied */
+    /* Input pixel format (silicon Slice #48/#49): 0x40100002 = 0x0300 -> 12-bit packed big-endian
+     * (3 bytes = 2 px, the correct mode); 0x0000 -> 16-bit UNPACKED. When the firmware selects 16-bit
+     * unpacked but the DMA'd data is still 12-bit packed (the Slice #48 Warhol bug), the hardware reads
+     * 2 bytes per pixel against a 1.5x-too-short stride, producing vertical 242/11 stripes + a diagonal
+     * stride-wrap. Model both faithfully. */
+    int unpacked16 = (b_rd16(bank_4010, 0x0002u) == 0);
+    const uint8_t *inbase = unpacked16
+        ? cap_sdram_ptr(in_addr, (size_t)(y_start + out_h + 2u) * in_str + 16u) : NULL;
+    if (unpacked16) {
+        static int wl = 0;
+        if (!wl++) fprintf(stderr, "[STRICT B2Y-UNPACK16] 0x40100002=0 (16-bit unpacked) reading 12-bit "
+            "packed data -> Warhol stripes + 1.5x stride wrap; stock writes 0x0300 (12-bit packed).\n");
+    }
+
+    /* Unpack (out_w + 2) x (out_h + 2) Bayer window with WB applied */
     uint32_t bw = out_w + 2u;
     uint32_t bh = out_h + 2u;
     uint16_t *bayer = g_malloc((size_t)bw * bh * sizeof(uint16_t));
+    uint32_t sx0 = (x_start > 0) ? (x_start - 1u) : 0u;
     for (uint32_t ry = 0; ry < bh; ry++) {
         uint32_t sy = (y_start + ry > 0) ? (y_start + ry - 1u) : 0u;
-        const uint8_t *srow = cap_sdram_ptr(in_addr + sy * in_str, in_str);
+        const uint8_t *srow = unpacked16 ? NULL : cap_sdram_ptr(in_addr + sy * in_str, in_str);
         uint16_t *drow = bayer + (size_t)ry * bw;
-        if (!srow) {
+        if (!srow && !unpacked16) {
             memset(drow, 0, bw * sizeof(uint16_t));
             continue;
         }
-        uint32_t sx0 = (x_start > 0) ? (x_start - 1u) : 0u;
-        /* Unpack aligned pairs covering [sx0 .. sx0 + bw) */
         for (uint32_t rx = 0; rx < bw; rx++) {
             uint32_t sx = sx0 + rx;
-            if (sx >= in_w) sx = in_w - 1u;
-            uint32_t o = (sx >> 1) * 3u;
-            uint16_t v = (sx & 1u) == 0
-                ? (uint16_t)(((uint16_t)srow[o] << 4) | (srow[o + 1] >> 4))
-                : (uint16_t)(((uint16_t)(srow[o + 1] & 0x0fu) << 8) | srow[o + 2]);
+            uint16_t v;
+            if (unpacked16) {
+                /* 16-bit big-endian read against 12-bit-packed bytes; sx*2 overruns the 1.5x-short
+                 * stride and wraps into later rows -> the diagonal stepped-pyramid artifact. */
+                size_t ba = (size_t)sy * in_str + (size_t)sx * 2u;
+                v = inbase ? (uint16_t)((((uint16_t)inbase[ba]) << 8) | inbase[ba + 1]) & 0x0fffu : 0u;
+            } else {
+                uint32_t cx = (sx >= in_w) ? in_w - 1u : sx;
+                uint32_t o = (cx >> 1) * 3u;
+                v = (cx & 1u) == 0
+                    ? (uint16_t)(((uint16_t)srow[o] << 4) | (srow[o + 1] >> 4))
+                    : (uint16_t)(((uint16_t)(srow[o + 1] & 0x0fu) << 8) | srow[o + 2]);
+            }
             int site = (int)(((sy & 1u) << 1) | (sx & 1u));
             int gv = (v * gain[site]) >> 8;
             drow[rx] = (uint16_t)(gv > 4095 ? 4095 : gv);
