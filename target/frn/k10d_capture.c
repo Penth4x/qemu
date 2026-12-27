@@ -1013,6 +1013,12 @@ int k10d_cap_write8(uint32_t a, uint32_t v, uint32_t pc, FILE *log)
      *      (prime_jpeg_dma_10452b14 @ 0x10452b14)
      * Without these enables on real silicon the codec DMA cannot move data.
      */
+    if (a == 0x40030001u && (v & 0x80u)) {
+        /* prime_jpeg_teardown soft reset (bit7): real silicon CLEARS the encoded byte-count
+         * registers 0x4003000b..0x4003000d to 0. A Layer-A encode that reads the count AFTER
+         * teardown must see 0 (qemu used to return the stale count). Confirmed live Slice #48. */
+        bank_4003[0x000bu] = 0; bank_4003[0x000cu] = 0; bank_4003[0x000du] = 0;
+    }
     if (a == 0x40030001u && (v & 1u)) {
         uint16_t jif = b_rd16(bank_4003, 0x0400u);
         uint16_t dma0 = b_rd16(bank_4003, 0x0f00u);
