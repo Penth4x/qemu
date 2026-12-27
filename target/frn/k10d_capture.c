@@ -811,6 +811,24 @@ static int cap_jpg_decode(void)
     jpeg_start_decompress(&d);
 
     uint32_t ow = d.output_width, oh = d.output_height;
+    /* [STRICT JPEG-DECODE] Real Milbeaut M-4 0x40030000 is a 1:1 HARDWARE decoder -- it decodes at
+     * the JPEG SOF size (ow x oh), NOT the programmed 0x40030f04/0f06 (dma_w x dma_h). qemu-frn
+     * silently SOFTWARE-RESIZES SOF -> programmed below, which forgave the d361 playback bug where
+     * k10d_prime_decode_jpeg programmed 640x480 for a 3872x2592 JPEG (LOAD false 5311962 3872 2592).
+     * Under strict, flag the size mismatch so that class reproduces RED. (Opt out: FRN_FORGIVING=1.) */
+    {
+        static int cs = -1;
+        if (cs < 0) { const char *e = getenv("FRN_STRICT_SILICON"); const char *f = getenv("FRN_FORGIVING");
+            cs = (f && f[0] && f[0] != '0') ? 0 : (e ? (e[0] && e[0] != '0') : 1); }
+        if (cs && (dma_w != ow || dma_h != oh)) {
+            static int jd = 0;
+            if (!jd++) fprintf(stderr,
+                "[STRICT JPEG-DECODE] 0x40030f04/f06 = %ux%u but JPEG SOF = %ux%u; real M-4 is a 1:1 HW "
+                "decoder (decodes at SOF size), so the programmed size must match or the decode is "
+                "garbage/fails -- program f04/f06 = SOF w/h (and downsample separately)\n",
+                dma_w, dma_h, ow, oh);
+        }
+    }
     JSAMPARRAY row = d.mem->alloc_sarray((j_common_ptr)&d, JPOOL_IMAGE, ow * 3u, 1);
     while (d.output_scanline < oh) {
         uint32_t sy = d.output_scanline;
