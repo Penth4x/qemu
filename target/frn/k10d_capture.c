@@ -315,14 +315,21 @@ static void cap_b2y_exec(void)
      * program the CCD front-end digital gain, the CCD DMA ring/guard bases, and the B2Y CCM-enable;
      * qemu-frn used to produce a valid image despite Slice #19 leaving them 0. Model each faithfully
      * (no permitting what the hardware cannot) + log, so Slice #19 goes RED and Slice #20 GREEN. */
-    uint16_t fe_gain = b_rd16(bank_4000, 0x40d4u);   /* 0x400040d4 CCD front-end ch0 digital gain (0x100 = 1.0x) */
-    if (fe_gain == 0) {
-        static int gl = 0;
-        if (!gl++) fprintf(stderr, "[STRICT CCD-GAIN] 0x400040d4..da / 400080d4..da = 0 -> every CCD "
-            "pixel scaled by 0 (black); stock writes 0x0100 (unity).\n");
+    /* CCD front-end gain (0x400040d4) and DMA base (0x4000c268) belong to the live CCD-readout stage,
+     * NOT B2Y -- an offline RAW .PEF re-develop runs B2Y without ever touching them (reset-default 0).
+     * So gate these on the register having been WRITTEN this capture (a live Task 7 shutter press
+     * programs them): Slice #19 writes 0x0000 -> RED, Slice #20 writes 0x0100 -> GREEN, offline develop
+     * never writes them -> clean (no black-hole). */
+    if (wr_4000[0x40d4u]) {
+        uint16_t fe_gain = b_rd16(bank_4000, 0x40d4u);   /* 0x400040d4 CCD FE ch0 digital gain (0x100 = 1.0x) */
+        if (fe_gain == 0) {
+            static int gl = 0;
+            if (!gl++) fprintf(stderr, "[STRICT CCD-GAIN] 0x400040d4..da / 400080d4..da = 0 -> every CCD "
+                "pixel scaled by 0 (black); stock writes 0x0100 (unity).\n");
+        }
+        for (int i = 0; i < 4; i++) gain[i] = gain[i] * fe_gain / 256;   /* front-end gain: 0 -> black, like silicon */
     }
-    for (int i = 0; i < 4; i++) gain[i] = gain[i] * fe_gain / 256;   /* front-end gain: 0 -> black, like silicon */
-    if (b_rd32(bank_4000, 0xc268u) == 0) {
+    if (wr_4000[0xc268u] && b_rd32(bank_4000, 0xc268u) == 0) {
         static int bl = 0;
         if (!bl++) fprintf(stderr, "[STRICT CCD-DMA-BASE] 0x4000c268.. CCD DMA ring/guard base = 0 -> "
             "sensor readout DMAs to 0x00000000 (corruption); stock writes g_ccd_buf_raw.\n");
