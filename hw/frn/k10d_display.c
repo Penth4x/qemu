@@ -199,6 +199,7 @@ static void k10d_compose(uint8_t *dst, int stride)
  * Drawn only on the live console -- captured frames (FRN_FRAMES, the scenario hashes) stay 640x480. */
 #define PANEL_H 72
 uint8_t k10d_lcd_ram(int i);
+uint8_t k10d_af_leds(void);
 #define SEG(b, bit) ((b) << 3 | (bit))
 /* segments a b c d e f g as byte<<3|bit, digits left to right */
 static const uint8_t k10d_shutter_segs[3][7] = {
@@ -301,6 +302,20 @@ static void k10d_draw_panel(uint8_t *dst, int stride)
     for (int b = 0; b < 3; b++) {
         static const uint8_t bar[3] = { SEG(7, 2), SEG(7, 0), SEG(3, 0) };
         k10d_fill(dst, stride, 282 + b * 7, 10, 5, 8, k10d_lcd_bit(bar[b]) ? LCD_ON : LCD_BG);
+    }
+
+    /* 11-point SAFOX VIII AF-point red LEDs (companion ASIC reg 9 / 0x3c00a, pulsed on AF lock):
+     * the classic Pentax diamond -- 3 top, 5 middle, 3 bottom. brd_asic[9] & 0xFD selects the active
+     * point against the 0xFC5E0 matrix (4 rows 0x10/20/40/80 x 3 cols 0x01/04/08). Slot layout is
+     * exact; the value->slot wiring is a sensible placeholder pending the companion AF-point map. */
+    {
+        uint8_t af = k10d_af_leds() & 0xfdu;
+        static const uint8_t afv[11] = { 0x11, 0x14, 0x18,   0x21, 0x24, 0x28, 0x81, 0x84,   0x41, 0x44, 0x48 };
+        static const int8_t  afx[11] = {   1,    2,    3,      0,    1,    2,    3,    4,       1,    2,    3 };
+        static const int8_t  afy[11] = {   0,    0,    0,      1,    1,    1,    1,    1,       2,    2,    2 };
+        for (int i = 0; i < 11; i++)
+            k10d_fill(dst, stride, 322 + afx[i] * 13, 10 + afy[i] * 16, 8, 8,
+                      (af == (afv[i] & 0xfdu)) ? 0xff2020 : 0x3a1010);
     }
 
     /* the raw display memory, for any bits still unmapped */

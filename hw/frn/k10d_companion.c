@@ -976,6 +976,9 @@ static inline void sub_iow_note(uint32_t a, uint8_t v)
 static uint8_t lcd_ram[16];
 static int lcd_sel, lcd_addr = -1;
 uint8_t k10d_lcd_ram(int i) { return (i >= 0 && i < 16) ? lcd_ram[i] : 0; }
+/* ASIC reg 9 = the 11-point SAFOX VIII AF-LED matrix selector (companion 0x3c00a -> nibble bus);
+ * the display lights the point whose 0xFC5E0 value matches (bit 1 / 0x02 is a separate status bit). */
+uint8_t k10d_af_leds(void) { return brd_asic[9]; }
 static void lcd_select(uint8_t p9)
 {
     /* The UART0 Top-LCD/VF chip-select is Port 9 bit 5, ACTIVE-LOW (adc_flash_sr_ops_7.c:918-1035:
