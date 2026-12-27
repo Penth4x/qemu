@@ -40,6 +40,23 @@ static int log_on;
 uint16_t k10d_img_stat;    /* exported for k10d_img_irq_fast (k10d_imgproc.h) */
 #define img_stat k10d_img_stat
 static long latency = 20000;
+/* Strict-silicon default ON (FRN_FORGIVING=1 / FRN_STRICT_SILICON=0 opts out). Used by the
+ * RESCON start gate below: real silicon arms the resize/scale op only when BOTH run bits are
+ * set -- +0x1000 bit14 (0x4000) AND +0x0000 bit3 (0x0008) -- plus a non-zero V/H step. Slice #17
+ * set 0x4000 + 0x8000 (bit15) but NOT bit3 and wrote 0 step, so the op never started (hung) on
+ * silicon; qemu-frn forgave by starting on +0x1000 bit14 alone. */
+static int rc_strict(void)
+{
+    static int s = -1;
+    if (s < 0) {
+        const char *e = getenv("FRN_STRICT_SILICON");
+        const char *f = getenv("FRN_FORGIVING");
+        if (f && f[0] && f[0] != '0') s = 0;
+        else if (e) s = (e[0] && e[0] != '0') ? 1 : 0;
+        else s = 1;
+    }
+    return s;
+}
 /* Three operation engines: start = bit 14 of their control register; completion bit in
  * the shared status register (0x104fe398 / 0x104fe72c / 0x104fe976 enable these bits for
  * event 0x80000002 before starting; 0x104fe330 maps them to events 0x400001/2/3). */
@@ -278,7 +295,19 @@ int k10d_img_write16(uint32_t a, uint32_t v, FILE *log, uint32_t (*ram16)(uint32
         if (off == 0x1ffe) { k10d_rc_st_hi[u] &= ~(uint16_t)v; return 1; }
         if (off == 0x000e) { k10d_rc_st_lo[u] &= ~(uint16_t)v; return 1; }
         rc_regs[u][i] = (uint16_t)v; rc_written[u][i] = 1;
-        if (off == 0x1000 && (v & 0x4000)) k10d_rc_countdown[u] = latency;
+        /* RESCON start gate. Forgiving: start on +0x1000 bit14 alone (legacy). Strict (default):
+         * mirror real silicon -- arm only when BOTH run bits are set, +0x1000 bit14 (0x4000) AND
+         * +0x0000 bit3 (0x0008). Stock arms +0x1000 FIRST then +0x0000 bit3 SECOND (ALL modes:
+         * font/resize/3x3, per prime_rescon_sched_arm_ch), so re-check on either write. Slice #17
+         * set 0x4000 + 0x8000 (bit15, NOT bit3) -> never arms -> hangs RED like silicon; every stock
+         * mode + Slice #18 set both -> GREEN. (The additional non-zero V/H-step requirement is held
+         * until confirmed the font mode also sets +0x000a/c -- bit3 alone already reproduces #17.) */
+        if (off == 0x1000 || off == 0x0000) {
+            int armed = rc_strict()
+                ? ((rc_get(u, 0x1000) & 0x4000) && (rc_get(u, 0x0000) & 0x0008))
+                : (off == 0x1000 && (v & 0x4000));
+            if (armed) k10d_rc_countdown[u] = latency;
+        }
         if (log_on) fprintf(out, "[rc%d] +%04x <- %04x\n", u, off, v & 0xffff);
         return 0;
     }
