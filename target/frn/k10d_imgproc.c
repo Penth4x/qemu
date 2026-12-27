@@ -229,6 +229,11 @@ static void rc_perform(int u)
                 int acc = 0;
                 for (int j = 0; j < 4; j++) acc += m[k][j] * in_v[j];   /* matrix M*x FIRST */
                 acc = (acc + 128) >> 8;   /* Q8 with round-half-up (silicon: +128 before >>8, D_KAN2 0-LSB match) */
+                /* Real Milbeaut M-4 RESCON has an 18-bit signed matrix accumulator: the >>8 result wraps
+                 * 10-bit signed [-512..+511] BEFORE the [0..255] clamp (silicon s47). So an un-regularized
+                 * matrix row that sums past +511 WRAPS negative and clamps to 0 -- the FORTIA50 cyan-gray
+                 * solarization (s=+557 -> -467 -> 0), while s in [256..511] clamps cleanly to 255. */
+                acc = ((acc + 512) & 1023) - 512;
                 int mc = acc < 0 ? 0 : acc > 255 ? 255 : acc;   /* clamp to LUT index 0..255 */
                 st8(outp[k] + y * so + x, rc_lut[u][k * 0x100 + mc]);   /* then per-output LUT_k(M*x): silicon B_ORD=62 */
             }
