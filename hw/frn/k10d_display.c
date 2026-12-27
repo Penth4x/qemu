@@ -254,15 +254,56 @@ static void k10d_draw_panel(uint8_t *dst, int stride)
 {
     k10d_fill(dst, stride, 0, 0, W, PANEL_H, 0x101010);
     k10d_fill(dst, stride, 8, 4, 300, 64, LCD_BG);                       /* the top LCD glass */
-    /* left column: shutter speed (leading digit unmapped: drawn unlit), then F + aperture */
-    k10d_draw_digit(dst, stride, 20, 9, 11, 22, 2, NULL);
-    for (int d = 0; d < 3; d++) k10d_draw_digit(dst, stride, 35 + d * 15, 9, 11, 22, 2, k10d_shutter_segs[d]);
+    /* Shutter speed: 3 digits, plus a dedicated trailing '0' segment (0x76.3) for 1000-4000, a decimal
+     * '.' (0x76.1) and a seconds '"' (0x73.4). (Companion ROM: no leading digit -- settings_ops_3.c.) */
+    for (int d = 0; d < 3; d++) k10d_draw_digit(dst, stride, 20 + d * 15, 9, 11, 22, 2, k10d_shutter_segs[d]);
+    if (k10d_lcd_bit(SEG(6, 3))) k10d_fill(dst, stride, 65, 9, 9, 22, LCD_ON);        /* trailing 0 (1000-4000) */
+    if (k10d_lcd_bit(SEG(6, 1))) k10d_fill(dst, stride, 62, 28, 3, 3, LCD_ON);        /* decimal point */
+    if (k10d_lcd_bit(SEG(3, 4))) k10d_fill(dst, stride, 76, 9, 3, 6, LCD_ON);         /* seconds mark */
     k10d_draw_text(dst, stride, 22, 44, "F", k10d_lcd_bit(K10D_F_ICON) ? LCD_ON : LCD_OFF);
     for (int d = 0; d < 2; d++) k10d_draw_digit(dst, stride, 35 + d * 15, 38, 11, 22, 2, k10d_aperture_segs[d]);
-    /* right: RAW, then the 4-digit counter */
+
+    /* EV-compensation bar: scale ticks (bits 0-2) + bar blocks (bits 3-5) of 0x71/75/79/7D, with
+     * '-' arrow (0x75.7 + 0x77.3) and '+' arrow (0x79.7 + 0x7B.3). (Companion tables 0xFAB72.) */
+    static const int evb[4] = { 1, 5, 9, 13 };
+    for (int g = 0; g < 4; g++) {
+        uint8_t v = k10d_lcd_ram(evb[g]);
+        for (int b = 0; b < 3; b++)      /* scale ticks */
+            k10d_fill(dst, stride, 95 + (g * 3 + b) * 6, 56, 3, 3, (v >> b & 1) ? LCD_ON : LCD_OFF);
+        for (int b = 3; b < 6; b++)      /* bar blocks */
+            k10d_fill(dst, stride, 95 + (g * 3 + (b - 3)) * 6, 50, 4, 5, (v >> b & 1) ? LCD_ON : LCD_OFF);
+    }
+    if (k10d_lcd_bit(SEG(5, 7)) || k10d_lcd_bit(SEG(7, 3))) k10d_fill(dst, stride, 88, 52, 5, 3, LCD_ON);   /* '-' */
+    if (k10d_lcd_bit(SEG(9, 7)) || k10d_lcd_bit(SEG(11, 3))) k10d_fill(dst, stride, 170, 52, 5, 3, LCD_ON); /* '+' */
+
+    /* right: RAW/RAW+ then the 4-digit counter (shared with ISO), with the ISO label (0x7B.0) */
     k10d_draw_text(dst, stride, 200, 12, "RAW", (k10d_lcd_bit(SEG(8, 4)) || k10d_lcd_bit(SEG(8, 7))) ? LCD_ON : LCD_OFF);
+    if (k10d_lcd_bit(SEG(0xb, 0))) k10d_fill(dst, stride, 185, 40, 10, 6, LCD_ON);     /* ISO label block */
     for (int d = 0; d < 4; d++) k10d_draw_digit(dst, stride, 200 + d * 24, 32, 16, 28, 3, k10d_counter_segs[d]);
-    /* the raw display memory, for the bits not mapped yet */
+
+    /* Status / Top-LCD / Viewfinder icon row (Companion ROM byte->segment map, settings_ops_3/4/5.c).
+     * Each entry: {byte, bit, label-char} drawn as a lit/unlit labelled block. */
+    static const uint8_t icons[] = {
+        SEG(0xd, 7),   /* AE-Lock '*'            */
+        SEG(3, 1),     /* Top flash ready        */
+        SEG(15, 2),    /* VF flash ready         */
+        SEG(15, 3),    /* VF AF-confirm hexagon  */
+        SEG(0xb, 2),   /* VF Shake Reduction     */
+        SEG(0xb, 5),   /* drive: Continuous      */
+        SEG(15, 5),    /* drive: Self-Timer      */
+        SEG(0xb, 1),   /* flash bolt             */
+        SEG(3, 3),     /* MF/AF/card warning     */
+    };
+    for (unsigned i = 0; i < sizeof(icons) / sizeof(icons[0]); i++)
+        k10d_fill(dst, stride, 100 + (int)i * 20, 62, 16, 8, k10d_lcd_bit(icons[i]) ? LCD_ON : LCD_OFF);
+    /* Battery (0x3c003.b4): outline 0x7F.0, bars 0x77.2 / 0x77.0 / 0x73.0 (3 = full). */
+    k10d_fill(dst, stride, 280, 8, 24, 12, k10d_lcd_bit(SEG(15, 0)) ? LCD_ON : LCD_OFF);
+    for (int b = 0; b < 3; b++) {
+        static const uint8_t bar[3] = { SEG(7, 2), SEG(7, 0), SEG(3, 0) };
+        k10d_fill(dst, stride, 282 + b * 7, 10, 5, 8, k10d_lcd_bit(bar[b]) ? LCD_ON : LCD_BG);
+    }
+
+    /* the raw display memory, for any bits still unmapped */
     for (int r = 0; r < 16; r++) {
         uint8_t v = k10d_lcd_ram(r);
         for (int b = 0; b < 8; b++)
