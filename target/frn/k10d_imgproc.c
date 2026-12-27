@@ -104,7 +104,8 @@ int k10d_img_write8(uint32_t a, uint32_t v)
  *   in_k  = +0x100c + 8k (32-bit address), out_k = +0x1008 + 8k
  *   rows  = +0x0006, bytes per row = +0x0008, out/in strides = +0x1030 / +0x1032
  *   control +0x1000 bit 0x10: interleave instead (out_0[4x + k] = in_k[x])
- *   out_k[x] = clamp((sum_j M[k][j] * LUT_j[in_j[x]]) >> 8), M = 4x4 at +0x0038 (0x100 = 1.0)
+ *   out_k[x] = LUT_k[ clamp((sum_j M[k][j] * in_j[x]) >> 8) ]  -- matrix FIRST then per-output LUT
+ *   (silicon Slice #20 B_ORD=62 = LUT(M*x) order; M = 4x4 signed 10-bit Q8 at +0x0038, 0x100 = 1.0)
  * Derived from the firmware's font expansion (0x1040bada, glyph atlas for the UI text):
  * 2-bit packed font in all four inputs, LUT_k extracting one bit position (0x10599c94..),
  * identity matrix; the CPU then combines the four planes into glyph pixels. Other uses of
@@ -117,8 +118,11 @@ static void rc_perform(int u)
     if (!si) si = w;
     if (!so) so = w;
     if (!rows || !w || rows > 0x1000 || w > 0x2000) return;
-    int16_t m[4][4];
-    for (int k = 0; k < 4; k++) for (int j = 0; j < 4; j++) m[k][j] = (int16_t)rc_get(u, 0x38 + (k * 4 + j) * 2);
+    int16_t m[4][4];   /* 4x4 weights: signed 10-bit Q8 (0x100 = 1.0), confirmed on silicon A_SIGN=150/250 */
+    for (int k = 0; k < 4; k++) for (int j = 0; j < 4; j++) {
+        unsigned mv = rc_get(u, 0x38 + (k * 4 + j) * 2) & 0x3ff;   /* low 10 bits */
+        m[k][j] = (mv & 0x200) ? (int16_t)((int)mv - 0x400) : (int16_t)mv;   /* sign-extend bit 9 */
+    }
     uint32_t in[4], outp[4];
     int in_on[4], out_on[4];
     for (int k = 0; k < 4; k++) {
@@ -218,14 +222,15 @@ static void rc_perform(int u)
     }
     for (uint32_t y = 0; y < rows; y++)
         for (uint32_t x = 0; x < w; x++) {
-            int l[4];
-            for (int j = 0; j < 4; j++) l[j] = rc_lut[u][j * 0x100 + (in_on[j] ? ld8(in[j] + y * si + x) : 0)];   /* table j at +0x400 + j*0x100 (uploader 0x10505252, bases 0x10458120..) */
+            int in_v[4];
+            for (int j = 0; j < 4; j++) in_v[j] = in_on[j] ? ld8(in[j] + y * si + x) : 0;   /* raw inputs */
             for (int k = 0; k < 4; k++) {
                 if (!out_on[k]) continue;
                 int acc = 0;
-                for (int j = 0; j < 4; j++) acc += m[k][j] * l[j];
+                for (int j = 0; j < 4; j++) acc += m[k][j] * in_v[j];   /* matrix M*x FIRST */
                 acc >>= 8;
-                st8(outp[k] + y * so + x, (uint8_t)(acc < 0 ? 0 : acc > 255 ? 255 : acc));
+                int mc = acc < 0 ? 0 : acc > 255 ? 255 : acc;   /* clamp to LUT index 0..255 */
+                st8(outp[k] + y * so + x, rc_lut[u][k * 0x100 + mc]);   /* then per-output LUT_k(M*x): silicon B_ORD=62 */
             }
         }
     if (log_on && out) fprintf(out, "[rc%d] converted %ux%u bytes x 4 planes\n", u, w, rows);
