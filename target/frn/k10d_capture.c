@@ -1195,10 +1195,17 @@ void k10d_cap_tick(void)
 #ifdef CONFIG_VNC_JPEG
             rc = cap_jpg_encode();
 #endif
-            if (rc > 0) {
-                b_wr16(bank_4003, 0x0ff6u, (uint16_t)(b_rd16(bank_4003, 0x0ff6u) | 0x4000u));
+            if (rc >= 0) {
+                /* Real Milbeaut M-4: a valid encode (even an oversized one) sets ff6 = 0xC081
+                 * (bit15 done + bit14 + bit7 + bit0) AND st402 = 0x8080 (bit15 + bit7), verified on
+                 * silicon (5.31 MB 10MP FFD8..FFD9 -> ff6=C081 st402=8080). ff6 bit14 is NOT an
+                 * overflow flag -- it is set on every valid encode; overflow is detected by the
+                 * firmware comparing the byte count 0x4003000b/c/d against 0x40030f24*512. */
+                b_wr16(bank_4003, 0x0ff6u, (uint16_t)(b_rd16(bank_4003, 0x0ff6u) | 0xc081u));
+                b_wr16(bank_4003, 0x0402u, (uint16_t)(en402 | 0x8080u));
+            } else {
+                b_wr16(bank_4003, 0x0402u, (uint16_t)(en402 | 0x0080u));   /* rejected: operation-done (bit7) only */
             }
-            b_wr16(bank_4003, 0x0402u, (uint16_t)(en402 | 0x0080u));
         }
     }
     if (raw_cd > 0 && --raw_cd == 0) {
