@@ -352,10 +352,13 @@ static void cap_b2y_exec(void)
         memcpy(cc, id, sizeof(cc));
     }
 
-    /* 3x3 RGB->YCbCr Matrix (0x40100500..0x40100510, 9-bit signed / 256) */
+    /* 3x3 RGB->YCbCr Matrix: real silicon (Slice #52/#53, bit-for-bit) uses 0x40100B02..0x40100B12,
+     * 9-bit signed (bit 8, 0x0100 = 1.0), gated by 0x40100B00 bit15 -- NOT 12-bit (the CCM at
+     * 0x40100402 IS 12-bit). 0x40100500 is a separate 9-bit matrix the B00-gated path ignores.
+     * e.g. Cb_R is stored 0x01D5 = -43 at 9-bit (would read +469 at 12-bit -> flat magenta). */
     int yc[9], yc_nz = 0;
     for (int k = 0; k < 9; k++) {
-        yc[k] = sxt(b_rd16(bank_4010, 0x0500u + (uint32_t)k * 2u), 9);
+        yc[k] = sxt(b_rd16(bank_4010, 0x0b02u + (uint32_t)k * 2u), 9);
         if (yc[k]) yc_nz = 1;
     }
     if (!yc_nz) {
@@ -385,10 +388,11 @@ static void cap_b2y_exec(void)
             memset(drow, 0, bw * sizeof(uint16_t));
             continue;
         }
-        uint32_t sx0 = (x_start > 0) ? (x_start - 1u) : 0u;
-        /* Unpack aligned pairs covering [sx0 .. sx0 + bw) */
+        /* Window source column, mirroring the sy clamp above. BUG (fixed): sx0+rx was off by +1
+         * when x_start==0 (every DNG develop, in_w==out_w), shifting the Bayer phase one column ->
+         * R<->Gr and B<->Gb swapped -> the WB R/B boost landed on the wrong sites -> green/magenta cast. */
         for (uint32_t rx = 0; rx < bw; rx++) {
-            uint32_t sx = sx0 + rx;
+            uint32_t sx = (x_start + rx > 0) ? (x_start + rx - 1u) : 0u;
             if (sx >= in_w) sx = in_w - 1u;
             uint32_t o = (sx >> 1) * 3u;
             uint16_t v = (sx & 1u) == 0
