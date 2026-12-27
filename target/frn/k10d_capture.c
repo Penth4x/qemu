@@ -1157,6 +1157,19 @@ int k10d_cap_write16(uint32_t a, uint32_t v, uint32_t pc, FILE *log)
     }
     /* 0x400d0000 (Deinterlace/Shading/RAW reorder, vec 42): 0x400d0002 = xx01 while 0x400d0004 & 0x8000 */
     if (a == 0x400d0002u && (val & 0x0003u) == 0x0001u && (b_rd16(bank_400d, 0x0004u) & 0x8000u)) {
+        /* [STRICT DEINT-RACE] 0x400D deinterlace launched while the 4-channel CCD readout DMA
+         * (ccd_cd[0..3], vec 36) is still in flight -> the deinterlace races the live Field-1 DMA,
+         * producing the 64-row transposed staircase between the previous and current frame. On real
+         * silicon this is the Slice #48 bug: triggering on event 0xD00006 (Field-1 DMA ~31% done)
+         * instead of waiting for 0xD00005 (all 8 Field-0+Field-1 DMA transfers complete). */
+        int inflight = -1;
+        for (int i = 0; i < 4; i++) if (ccd_cd[i] > 0) { inflight = i; break; }
+        if (inflight >= 0) {
+            static int dr = 0;
+            if (!dr++) fprintf(log ? log : stderr, "[STRICT DEINT-RACE] 0x400D deinterlace started "
+                "while CCD DMA ch%d still active (ccd_cd=%d) -> Field-1 64-row staircase; must wait for "
+                "0xD00005 (all 4 channels done). pc=0x%08x\n", inflight, ccd_cd[inflight], pc);
+        }
         deint_cd = 15000;
     }
     /*
