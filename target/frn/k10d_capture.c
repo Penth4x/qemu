@@ -377,6 +377,9 @@ static void cap_b2y_exec(void)
     int cbcr_xor = (b_rd16(bank_4010, 0x0c00u) & 0x0800u) != 0;
     /* 0x40128108 bits[2:0]: < 4 shifts the 12-bit RAW left by 2 (+2 EV); 4..7 (stock = 7) is unity. */
     int ev_shl2 = (b_rd16(bank_4012, 0x8108u) & 0x7u) < 4u;
+    /* 0x40100A00 bit15: luma-indexed ratio-preserving RGB gain (0x4010B000[Y_lin]/128, 0x80 = unity)
+     * applied to linear RGB BEFORE gamma -- a 0 ms hardware filmic tone-mapper (silicon s47 live). */
+    int b000_en = (b_rd16(bank_4010, 0x0a00u) & 0x8000u) != 0;
     /* Gamma (0x40100A00 bit11) uses the uploaded 4096-byte LUT at 0x4010C000 when written -- matches
      * both Stock sRGB and Film Lab custom tone curves bit-for-bit; else the computed sRGB fallback. */
     const uint8_t *gamma_lut = wr_4010[0xc000u] ? &bank_4010[0xc000u] : srgb_lut;
@@ -473,6 +476,17 @@ static void cap_b2y_exec(void)
                 rr = rr < 0 ? 0 : rr > 4095 ? 4095 : rr;
                 gg = gg < 0 ? 0 : gg > 4095 ? 4095 : gg;
                 bb = bb < 0 ? 0 : bb > 4095 ? 4095 : bb;
+                if (b000_en) {
+                    /* 0x4010B000 luma-indexed gain: g = B000[Y_lin]/128, RGB *= g (clamp 4095), before gamma.
+                     * Y_lin axis uses BT.601 luma here; the exact coefficients are pending Keel's 1536/2048
+                     * threshold fit (unity LUT = no-op, so this is verified against the teddy regardless). */
+                    int ylin = (77 * rr + 150 * gg + 29 * bb) >> 8;
+                    if (ylin < 0) ylin = 0; else if (ylin > 4095) ylin = 4095;
+                    int g = bank_4010[0xb000u + ylin];
+                    rr = (rr * g) >> 7; if (rr > 4095) rr = 4095;
+                    gg = (gg * g) >> 7; if (gg > 4095) gg = 4095;
+                    bb = (bb * g) >> 7; if (bb > 4095) bb = 4095;
+                }
                 /* sRGB gamma 12 -> 8 bit (0x40100A00 bit11), else linear */
                 int sr = gamma_en ? gamma_lut[rr] : (rr >> 4);
                 int sg = gamma_en ? gamma_lut[gg] : (gg >> 4);
@@ -1307,7 +1321,7 @@ static void cap_400a_exec(void)
     /* Filter modes (silicon s47): FDCT -> LUT_C (modes 0x8000/0x0200) -> LUT_A (0x8000/0x0100) -> IDCT.
      * CRITICAL: LUT_C runs BEFORE LUT_A (C-after-A mis-fits by ~10 LSB). LUT_C 64x10b signed @ +0x200,
      * LUT_A 64x10b Q8 gain @ +0x100 (LUT_B @ +0x180 not yet modelled). */
-    int filt = (ms == 0x8000u || ms == 0x0100u || ms == 0x0200u);
+    int filt = (ms == 0x8000u || ms == 0x0000u || ms == 0x0100u || ms == 0x0200u);   /* Mode 2 (0x0000) == Mode 3 (0x8000), silicon-confirmed */
     if ((!fwd && !inv && !filt) || !sw || !sh || !ss || !ds) return;
     unsigned nbx = sw / 8, nby = sh / 8;
     for (unsigned by = 0; by < nby; by++)
@@ -1338,8 +1352,8 @@ static void cap_400a_exec(void)
                     for (int x = 0; x < 8; x++) { int p = b[y * 8 + x] + 128; r[x] = (uint8_t)(p < 0 ? 0 : p > 255 ? 255 : p); }
                 }
             } else {   /* filt: FDCT(px-128) -> LUT_C -> LUT_A -> IDCT */
-                int use_c = (ms == 0x8000u || ms == 0x0200u);
-                int use_a = (ms == 0x8000u || ms == 0x0100u);
+                int use_c = (ms == 0x8000u || ms == 0x0000u || ms == 0x0200u);   /* Mode 2 == Mode 3 full */
+                int use_a = (ms == 0x8000u || ms == 0x0000u || ms == 0x0100u);
                 for (int y = 0; y < 8; y++) {
                     const uint8_t *r = cap_sdram_ptr(src + (by * 8 + y) * ss + bx * 8, 8);
                     if (!r) return;
