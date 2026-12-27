@@ -304,8 +304,13 @@ int k10d_img_write16(uint32_t a, uint32_t v, FILE *log, uint32_t (*ram16)(uint32
          * until confirmed the font mode also sets +0x000a/c -- bit3 alone already reproduces #17.) */
         if (off == 0x1000 || off == 0x0000) {
             int armed = rc_strict()
-                ? ((rc_get(u, 0x1000) & 0x4000) && (rc_get(u, 0x0000) & 0x0008)
-                   && (rc_get(u, 0x0000) & 0x8000))   /* +0x0000 bit15 = core enable (prime_isp_sub28b4_set_run) */
+                ? ((rc_get(u, 0x1000) & 0x4000) && (rc_get(u, 0x0000) & 0x0008))
+                   /* REVERTED d361: a bit15 (core-enable) requirement was a MISDIAGNOSIS -- stock
+                    * font_expand_plane arms with +0x0000=0x000f (bit3, bit15 CLEAR) and completes on
+                    * silicon; stock's boot does set_run(0) (+0x0000<-0x00ef) and NEVER set_run(1), so
+                    * bit15 is never set. Requiring it DEADLOCKED stock font rendering. The real arm
+                    * condition is bit14 + bit3 only. (Slice #19's silicon ok=0 was plane_sel +0x1004
+                    * =0x3210 vs stock 0x0123 and +0x1034/36=16 vs 0, NOT bit15.) */
                 : (off == 0x1000 && (v & 0x4000));
             if (armed) k10d_rc_countdown[u] = latency;
         }
