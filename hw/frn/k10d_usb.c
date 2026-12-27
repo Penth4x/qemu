@@ -749,8 +749,14 @@ static void k10d_usb_write(void *opaque, hwaddr off, uint64_t val, unsigned size
              * release) is the forgiveness: it masks firmware that releases OUT without W0C-ing
              * bit16 (writes bit16=1 -> stays set on silicon -> EP2 Bulk-OUT wedges). Under
              * FRN_STRICT_SILICON, clear ONLY bit3 and leave bit16 stuck if unacked. */
-            static int u2_strict = -1;
-            if (u2_strict < 0) { const char *es = getenv("FRN_STRICT_SILICON"); u2_strict = (es && es[0] && es[0] != '0') ? 1 : 0; }
+            static int u2_strict = -1;   /* strict default ON; FRN_FORGIVING=1 / FRN_STRICT_SILICON=0 opts out */
+            if (u2_strict < 0) {
+                const char *es = getenv("FRN_STRICT_SILICON");
+                const char *ef = getenv("FRN_FORGIVING");
+                if (ef && ef[0] && ef[0] != '0') u2_strict = 0;
+                else if (es) u2_strict = (es[0] && es[0] != '0') ? 1 : 0;
+                else u2_strict = 1;
+            }
             if (u2_strict && (g_usb.ep_stat[2] & 0x00010000u) && (v & 0x00010000u)) {
                 static int u2 = 0;
                 if (!u2++) fprintf(stderr,

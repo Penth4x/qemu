@@ -95,10 +95,16 @@ static void k10d_blank(uint8_t *dst, int stride)
  * blinks at ~1Hz (the d361 green/blue "static"). Under FRN_STRICT_SILICON we honour the real format:
  * opacity = nib>>1, and bit0 blanks Layer B on alternating compose phases (reproduces the blink RED) +
  * logs [STRICT OSD-BLINK]. Default (non-strict) keeps the legacy 4-bit blend unchanged. */
-static int osd_strict(void)
+static int osd_strict(void)   /* strict-silicon default ON; FRN_FORGIVING=1 / FRN_STRICT_SILICON=0 opts out */
 {
     static int s = -1;
-    if (s < 0) { const char *e = getenv("FRN_STRICT_SILICON"); s = (e && e[0] && e[0] != '0') ? 1 : 0; }
+    if (s < 0) {
+        const char *e = getenv("FRN_STRICT_SILICON");
+        const char *f = getenv("FRN_FORGIVING");
+        if (f && f[0] && f[0] != '0') s = 0;
+        else if (e) s = (e[0] && e[0] != '0') ? 1 : 0;
+        else s = 1;
+    }
     return s;
 }
 static unsigned g_osd_compose_n;

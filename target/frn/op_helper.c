@@ -2324,11 +2324,12 @@ static void __attribute__((noinline)) frn_timer_tick_slow(CPUFRNState *e)
      * same FR60Lite count-clock prescaler as CH1: divider = 1<<sel (TMCSR sel bits 9-11; sel=4 -> /16
      * = 33 MHz/16 = 1.000 ms/tick). Without it 0x100f0a1e(20) ran ~16x fast (1.26 ms vs 20 ms). CH1
      * (frn_btm) applies this unconditionally because it is recovery-path-only; CH0 is on the HOT
-     * normal-boot path (stock polls it heavily at 0x100080e0), so the accurate /16 is gated under
-     * FRN_STRICT_SILICON -- default emulation stays fast, strict mode gets silicon-accurate CH0
-     * timing (for FRN_BOOT_MENU / the 80ms-loop checks). */
+     * normal-boot path (stock polls it heavily at 0x100080e0), so the accurate /16 is a FIDELITY
+     * knob on its OWN opt-in flag FRN_CH0_TIMING=1 -- it is NOT part of strict-by-default (which is
+     * only the cheap bug-detectors), because /16 makes every normal boot ~16x slower. Enable it for
+     * FRN_BOOT_MENU / the 80ms-loop timing checks; default (even under strict) keeps CH0 fast. */
     static int ch0_acc = -1;
-    if (ch0_acc < 0) { const char *se = getenv("FRN_STRICT_SILICON"); ch0_acc = (se && se[0] && se[0] != '0') ? 1 : 0; }
+    if (ch0_acc < 0) { const char *se = getenv("FRN_CH0_TIMING"); ch0_acc = (se && se[0] && se[0] != '0') ? 1 : 0; }
     long presc = ch0_acc ? frn_btm_div(csr) : 1;
     if (++e->tmr_div < presc) return;
     e->tmr_div = 0;

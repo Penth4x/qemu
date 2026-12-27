@@ -123,22 +123,36 @@ static int frn_bg_ram_on(void)
 }
 
 /*
- * FRN_STRICT_SILICON=1: opt-in, models real-FR60Lite ordering requirements that QEMU's
- * forgiving default masks. ZERO behavior change when unset (every branch is gated on
- * frn_strict_silicon()). HARD RULE for every strict check: it MUST pass unmodified stock 1.32
- * with 0 violations BOTH no-card AND card-inserted, AND turn a known-buggy firmware RED --
- * a check that stock trips is wrong, and a check with no RED firmware is unvalidated.
+ * Strict-silicon mode models real-FR60Lite ordering/behaviour that QEMU's forgiving emulation
+ * would otherwise mask -- the bug-detectors (B1 one-shot, K12 8-bit GPIO, B2 VCC discharge, U2
+ * EP wedge, OSD-blink, uninit reads) that each turned a real silicon bug RED on the K10D.
  *
- * (A reverted R1 "SDHCI card-detect before clock init" gate lived here. Running stock 1.32
- * WITH a card inserted under strict mode FALSIFIED it: stock reads 0x67000024 bit16/17 after
- * only SW_RESET_ALL, before writing 0x6700002c -- per SDHCI Spec 2.2.9 card-detect is driven
- * by the physical pin and is clock/init-independent. R1 was a misdiagnosis; the strict test
- * itself caught it. Also: 0x6b000004 bit25 is an ImagingIrqMux SD IRQ mask, not a clock gate.)
+ * DEFAULT: ON (silicon-faithful). Every forgiveness that reached real hardware this campaign
+ * (CH1 timer, B1, USB EP0 poll, OSD alpha-blink) passed because the emulator was forgiving by
+ * default; strict-by-default means routine testing catches this class before a physical flash.
+ * Opt OUT with FRN_FORGIVING=1 (or FRN_STRICT_SILICON=0) for fast/loose dev iteration.
+ * NOTE: the CH0 timer-accuracy prescaler is NOT part of this -- it is on its own FRN_CH0_TIMING
+ * flag (default off) because it slows the hot normal-boot path ~16x; it is fidelity, not a detector.
+ *
+ * HARD RULE for every strict detector (why default-on is safe): it MUST pass unmodified stock 1.3x
+ * with 0 violations BOTH no-card AND card-inserted, AND turn a known-buggy firmware RED -- a check
+ * that stock trips is wrong, a check with no RED firmware is unvalidated.
+ *
+ * (A reverted R1 "SDHCI card-detect before clock init" gate lived here. Running stock WITH a card
+ * under strict FALSIFIED it: card-detect is physical-pin-driven, clock-independent per SDHCI 2.2.9.
+ * R1 was a misdiagnosis the strict test itself caught. 0x6b000004 bit25 is an ImagingIrqMux SD IRQ
+ * mask, not a clock gate.)
  */
 static int frn_strict_silicon(void)
 {
     static int on = -1;
-    if (on < 0) { const char *e = getenv("FRN_STRICT_SILICON"); on = (e && e[0] && e[0] != '0') ? 1 : 0; }
+    if (on < 0) {
+        const char *e = getenv("FRN_STRICT_SILICON");
+        const char *f = getenv("FRN_FORGIVING");
+        if (f && f[0] && f[0] != '0') on = 0;                 /* explicit opt-out */
+        else if (e) on = (e[0] && e[0] != '0') ? 1 : 0;        /* explicit value (0 disables) honoured */
+        else on = 1;                                           /* DEFAULT: strict, silicon-faithful */
+    }
     return on;
 }
 static uint64_t frn_bg_stored(hwaddr addr, unsigned size, uint64_t dflt, int *any)
