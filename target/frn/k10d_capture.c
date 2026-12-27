@@ -311,13 +311,36 @@ static void cap_b2y_exec(void)
     int wb_gb = b_rd16(bank_4010, 0x0146u) ?: 0x100;
     int gain[4] = { wb_r, wb_gr, wb_gb, wb_b };
 
+    /* Capture-path silicon faithfulness (d361, Slice #19 trashed the 10MP shot). The firmware MUST
+     * program the CCD front-end digital gain, the CCD DMA ring/guard bases, and the B2Y CCM-enable;
+     * qemu-frn used to produce a valid image despite Slice #19 leaving them 0. Model each faithfully
+     * (no permitting what the hardware cannot) + log, so Slice #19 goes RED and Slice #20 GREEN. */
+    uint16_t fe_gain = b_rd16(bank_4000, 0x40d4u);   /* 0x400040d4 CCD front-end ch0 digital gain (0x100 = 1.0x) */
+    if (fe_gain == 0) {
+        static int gl = 0;
+        if (!gl++) fprintf(stderr, "[STRICT CCD-GAIN] 0x400040d4..da / 400080d4..da = 0 -> every CCD "
+            "pixel scaled by 0 (black); stock writes 0x0100 (unity).\n");
+    }
+    for (int i = 0; i < 4; i++) gain[i] = gain[i] * fe_gain / 256;   /* front-end gain: 0 -> black, like silicon */
+    if (b_rd32(bank_4000, 0xc268u) == 0) {
+        static int bl = 0;
+        if (!bl++) fprintf(stderr, "[STRICT CCD-DMA-BASE] 0x4000c268.. CCD DMA ring/guard base = 0 -> "
+            "sensor readout DMAs to 0x00000000 (corruption); stock writes g_ccd_buf_raw.\n");
+    }
+    int ccm_on = (b_rd16(bank_4010, 0x400u) & 0x0100u) != 0;   /* 0x40100400 bit8 = CCM enable */
+    if (!ccm_on) {
+        static int ml = 0;
+        if (!ml++) fprintf(stderr, "[STRICT B2Y-CCM] 0x40100400 bit8 (CCM enable) = 0 -> color matrix "
+            "not applied (raw/wrong color); stock writes 0x0100.\n");
+    }
+
     /* 3x3 Color Correction Matrix (0x40100402..0x40100412, 12-bit signed / 256) */
     int cc[9], cc_nz = 0;
     for (int k = 0; k < 9; k++) {
         cc[k] = sxt(b_rd16(bank_4010, 0x0402u + (uint32_t)k * 2u), 12);
         if (cc[k]) cc_nz = 1;
     }
-    if (!cc_nz) {
+    if (!cc_nz || !ccm_on) {   /* CCM disabled (bit8 = 0) -> identity (raw, no color matrix) like silicon */
         static const int id[9] = { 256, 0, 0, 0, 256, 0, 0, 0, 256 };
         memcpy(cc, id, sizeof(cc));
     }
