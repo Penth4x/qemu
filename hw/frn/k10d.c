@@ -885,7 +885,28 @@ static const MemoryRegionOps frn_prime_irq_ops = {
 static uint16_t frn_p50_4004_mask, frn_p50_4004_stat;
 static uint16_t frn_p50_4005_mask, frn_p50_4005_stat;
 static uint16_t frn_p50_4007_ctl;
-static uint8_t  frn_p50_4007_en, frn_p50_4007_st;
+static uint8_t  frn_p50_4007_en, frn_p50_4007_st, frn_p50_4007_fired;
+/* 0x4007000e bit7 START. Real Milbeaut M-4 silicon: a ONE-SHOT cold SDRAM init. The first START
+ * latches +0x0c bit7 (fired). If bit7 is then W1C-cleared and START is written AGAIN, the one-shot
+ * does NOT re-fire -- bit7 stays clear and a poll of +0x0c bit7 spins forever. Stock (0x100f0848)
+ * deliberately LEAVES bit7 latched so its second init at 0x10439594 exits at once; Rev 7/8's B1
+ * "fix" W1C-acked bit7 before handoff, re-armed the one-shot, and HUNG on physical silicon (proved
+ * d360: "3 flashes and boots" only after Rev 9/10 dropped the W1C-ack). Under FRN_STRICT_SILICON we
+ * model the one-shot so Rev 7/8 reproduces the hang RED and stock/Rev 9/10 pass GREEN. */
+static void frn_p50_4007_start(void)
+{
+    if (frn_strict_silicon() && frn_p50_4007_fired && !frn_p50_4007_st) {
+        static int b1r = 0;
+        if (!b1r++) fprintf(stderr,
+            "[STRICT B1-REARM] 0x4007000e START after +0x0c bit7 was W1C-cleared; the cold-init "
+            "one-shot does NOT re-latch -> +0x0c bit7 poll hangs forever (pc~0x%08x). Real silicon "
+            "requires bit7 stay latched across handoff to 0x10439594.\n", frn_cur_pc());
+        /* do NOT re-latch bit7 -> reproduce the physical hang */
+    } else {
+        frn_p50_4007_st = 1;   /* first fire, still-latched, or non-strict: bit7 set */
+    }
+    frn_p50_4007_fired = 1;
+}
 static inline void frn_p50_update_irq_bit(void)
 {
     k10d_dev_irq_set(K10D_DEV_IRQ_P50, k10d_prime_irq50());
@@ -1017,18 +1038,7 @@ static void frn_p50_4007_write(void *opaque, hwaddr off, uint64_t val, unsigned 
         } else if (off == 2) {
             frn_p50_4007_ctl = (uint16_t)val;
             if (val & 0x0080u) {
-                /* [B1 strict] a START while bit7 is still latched from a prior completion that
-                 * was never W1C-acked -> on silicon the poll of +0x0c bit7 sees the STALE done
-                 * immediately (exits before THIS op completes). QEMU masks it by completing in
-                 * 0 ns. Rev 5's 0x100f031c leaves bit7 latched; Rev 6 W1C-acks before handoff. */
-                if (frn_strict_silicon() && frn_p50_4007_st) {
-                    static int b1 = 0;
-                    if (!b1++) fprintf(stderr,
-                        "[STRICT B1] 0x4007000e start while 0x4007000c bit7 still latched "
-                        "(prior completion not W1C-acked) pc~0x%08x -> poll sees STALE done\n",
-                        frn_cur_pc());
-                }
-                frn_p50_4007_st = 1; /* start bit 7 completes & latches +0x0c bit 7 */
+                frn_p50_4007_start();   /* one-shot cold-init latch (see frn_p50_4007_start) */
             }
         }
     } else if (size == 4 && off == 0) {
@@ -1044,14 +1054,7 @@ static void frn_p50_4007_write(void *opaque, hwaddr off, uint64_t val, unsigned 
         } else if (off == 3) {
             frn_p50_4007_ctl = (uint16_t)((frn_p50_4007_ctl & 0xff00u) | (val & 0xffu));
             if (val & 0x80u) {
-                if (frn_strict_silicon() && frn_p50_4007_st) {
-                    static int b1b = 0;
-                    if (!b1b++) fprintf(stderr,
-                        "[STRICT B1] 0x4007000e start while 0x4007000c bit7 still latched "
-                        "(prior completion not W1C-acked) pc~0x%08x -> poll sees STALE done\n",
-                        frn_cur_pc());
-                }
-                frn_p50_4007_st = 1;
+                frn_p50_4007_start();   /* one-shot cold-init latch (see frn_p50_4007_start) */
             }
         }
     }

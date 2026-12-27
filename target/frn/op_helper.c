@@ -2311,10 +2311,19 @@ static void frn_timer_reg_written(CPUFRNState *e)
 static void __attribute__((noinline)) frn_timer_tick_slow(CPUFRNState *e)
 {
     if (!e->tmr_running) return;
-    e->tmr_div++;
-    if (e->tmr_div < 1) return;        /* TIMER_STEPS_PER_TICK = 1 */
-    e->tmr_div = 0;
     uint32_t csr = (frn_icr(e, 0x4E) << 8) | frn_icr(e, 0x4F);
+    /* Reload-timer CH0 (0x48 TMRLR / 0x4e TMCSR, used by boot-block delay 0x100f0a1e) honours the
+     * same FR60Lite count-clock prescaler as CH1: divider = 1<<sel (TMCSR sel bits 9-11; sel=4 -> /16
+     * = 33 MHz/16 = 1.000 ms/tick). Without it 0x100f0a1e(20) ran ~16x fast (1.26 ms vs 20 ms). CH1
+     * (frn_btm) applies this unconditionally because it is recovery-path-only; CH0 is on the HOT
+     * normal-boot path (stock polls it heavily at 0x100080e0), so the accurate /16 is gated under
+     * FRN_STRICT_SILICON -- default emulation stays fast, strict mode gets silicon-accurate CH0
+     * timing (for FRN_BOOT_MENU / the 80ms-loop checks). */
+    static int ch0_acc = -1;
+    if (ch0_acc < 0) { const char *se = getenv("FRN_STRICT_SILICON"); ch0_acc = (se && se[0] && se[0] != '0') ? 1 : 0; }
+    long presc = ch0_acc ? frn_btm_div(csr) : 1;
+    if (++e->tmr_div < presc) return;
+    e->tmr_div = 0;
     int inte = (csr >> 3) & 1, reld = (csr >> 4) & 1;
     if (e->tmr_count == 0) {
         cpu_stb_data(e, 0x4F, frn_icr(e, 0x4F) | 0x04);   /* UF, raw */
