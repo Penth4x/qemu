@@ -306,16 +306,17 @@ static void k10d_draw_panel(uint8_t *dst, int stride)
 
     /* 11-point SAFOX VIII AF-point red LEDs (companion ASIC reg 9 / 0x3c00a, pulsed on AF lock):
      * the classic Pentax diamond -- 3 top, 5 middle, 3 bottom. brd_asic[9] & 0xFD selects the active
-     * point against the 0xFC5E0 matrix (4 rows 0x10/20/40/80 x 3 cols 0x01/04/08). Slot layout is
-     * exact; the value->slot wiring is a sensible placeholder pending the companion AF-point map. */
+     * point against the 0xFC5E0 matrix. ROM-proven 3/5/3 wiring (D-pad nav tables 0xFA138/164/190/1BC):
+     * row nibble 0x10=top, 0x20=mid-inner, 0x80=mid-wings, 0x40=bottom; col 0x04=L, 0x08=center, 0x01=R.
+     * 0xFD = All/Auto (all points lit). */
     {
         uint8_t af = k10d_af_leds() & 0xfdu;
-        static const uint8_t afv[11] = { 0x11, 0x14, 0x18,   0x21, 0x24, 0x28, 0x81, 0x84,   0x41, 0x44, 0x48 };
-        static const int8_t  afx[11] = {   1,    2,    3,      0,    1,    2,    3,    4,       1,    2,    3 };
-        static const int8_t  afy[11] = {   0,    0,    0,      1,    1,    1,    1,    1,       2,    2,    2 };
+        static const uint8_t afv[11] = { 0x14, 0x18, 0x11,   0x84, 0x24, 0x28, 0x21, 0x81,   0x44, 0x48, 0x41 };
+        static const int8_t  afx[11] = {    1,    2,    3,      0,    1,    2,    3,    4,       1,    2,    3 };
+        static const int8_t  afy[11] = {    0,    0,    0,      1,    1,    1,    1,    1,       2,    2,    2 };
         for (int i = 0; i < 11; i++)
             k10d_fill(dst, stride, 322 + afx[i] * 13, 10 + afy[i] * 16, 8, 8,
-                      (af == (afv[i] & 0xfdu)) ? 0xff2020 : 0x3a1010);
+                      (af == 0xfdu || af == (afv[i] & 0xfdu)) ? 0xff2020 : 0x3a1010);
     }
 
     /* the raw display memory, for any bits still unmapped */
