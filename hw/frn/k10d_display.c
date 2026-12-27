@@ -88,6 +88,22 @@ static void k10d_blank(uint8_t *dst, int stride)
     }
 }
 
+/* [STRICT OSD-BLINK] Milbeaut M-4 Layer B 4-bit alpha nibble is NOT a plain 0..15 opacity: bits[3:1]
+ * are a 3-bit opacity (0..7) and BIT 0 is a HARDWARE BLINK attribute (period 0x4004033A fields; stock
+ * osd_blitter emits even nibbles 0xE/0xC/0x6/0x0 for solid, odd 0xF/0xD/0x7 to blink). qemu-frn used the
+ * full nibble as a 0..15 blend and IGNORED bit0, so an odd-alpha layer rendered steady while real silicon
+ * blinks at ~1Hz (the d361 green/blue "static"). Under FRN_STRICT_SILICON we honour the real format:
+ * opacity = nib>>1, and bit0 blanks Layer B on alternating compose phases (reproduces the blink RED) +
+ * logs [STRICT OSD-BLINK]. Default (non-strict) keeps the legacy 4-bit blend unchanged. */
+static int osd_strict(void)
+{
+    static int s = -1;
+    if (s < 0) { const char *e = getenv("FRN_STRICT_SILICON"); s = (e && e[0] && e[0] != '0') ? 1 : 0; }
+    return s;
+}
+static unsigned g_osd_compose_n;
+static int g_osd_blink_logged;
+
 /* compose the visible screen (layer A, layer B blended by its alpha plane) into rows of 0x00RRGGBB */
 static void k10d_compose(uint8_t *dst, int stride)
 {
@@ -128,20 +144,31 @@ static void k10d_compose(uint8_t *dst, int stride)
     if (base_b && base_al)
         address_space_read(&address_space_memory, 0x80000000u | base_al, MEMTXATTRS_UNSPECIFIED, alpha_b, sizeof alpha_b);
     else memset(alpha_b, base_b ? 0xff : 0, sizeof alpha_b);
+    g_osd_compose_n++;   /* per-frame phase for the [STRICT OSD-BLINK] alpha-bit0 blink model */
     for (int y = 0; y < H; y++) {
         uint32_t *row = (uint32_t *)(dst + y * stride);
         for (int x = 0; x < W; x++) {
             int c = (y / 2) * (W / 2) + x / 2;
             uint32_t pa = base_a ? yuv2rgb(frame_a[y * W + x], frame_a[CB_OFF + c], frame_a[CR_OFF + c]) : 0;
             uint8_t ab = alpha_b[y * (W / 2) + x / 2];
-            int al = (x & 1) ? (ab & 0x0f) : (ab >> 4);           /* 4-bit alpha, two pixels per byte */
+            int anib = (x & 1) ? (ab & 0x0f) : (ab >> 4);         /* 4-bit alpha, two pixels per byte */
+            int num = anib, den = 15;                             /* legacy 4-bit opacity (non-strict) */
+            if (osd_strict()) {
+                num = anib >> 1; den = 7;                         /* bits[3:1] = real 3-bit opacity */
+                if ((anib & 1) && base_al) {                      /* bit0 = hardware blink attribute (real alpha plane only) */
+                    if (!g_osd_blink_logged++) fprintf(stderr,
+                        "[STRICT OSD-BLINK] Layer B alpha nibble 0x%x has bit0 set = hardware blink "
+                        "attribute (stock uses even nibbles 0xE/0xC/0x6/0x0); blinks at ~1Hz on silicon\n", anib);
+                    if (g_osd_compose_n & 1) num = 0;             /* blank Layer B on alternating phases */
+                }
+            }
             uint32_t px = pa;
-            if (base_b && al) {
+            if (base_b && num) {
                 uint32_t pb = yuv2rgb(frame_b[y * W + x], frame_b[CB_OFF + c], frame_b[CR_OFF + c]);
                 px = 0;
                 for (int sh = 0; sh < 24; sh += 8) {
                     int ca = (pa >> sh) & 0xff, cbv = (pb >> sh) & 0xff;
-                    px |= (uint32_t)((ca * (15 - al) + cbv * al) / 15) << sh;
+                    px |= (uint32_t)((ca * (den - num) + cbv * num) / den) << sh;
                 }
             }
             if (bright_delta != 0) {
