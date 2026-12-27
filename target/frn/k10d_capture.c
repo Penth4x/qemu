@@ -377,6 +377,9 @@ static void cap_b2y_exec(void)
     int cbcr_xor = (b_rd16(bank_4010, 0x0c00u) & 0x0800u) != 0;
     /* 0x40128108 bits[2:0]: < 4 shifts the 12-bit RAW left by 2 (+2 EV); 4..7 (stock = 7) is unity. */
     int ev_shl2 = (b_rd16(bank_4012, 0x8108u) & 0x7u) < 4u;
+    /* Gamma (0x40100A00 bit11) uses the uploaded 4096-byte LUT at 0x4010C000 when written -- matches
+     * both Stock sRGB and Film Lab custom tone curves bit-for-bit; else the computed sRGB fallback. */
+    const uint8_t *gamma_lut = wr_4010[0xc000u] ? &bank_4010[0xc000u] : srgb_lut;
 
     /* Unpack (out_w + 2) x (out_h + 2) 12-bit Bayer window with WB applied */
     uint32_t bw = out_w + 2u;
@@ -471,9 +474,9 @@ static void cap_b2y_exec(void)
                 gg = gg < 0 ? 0 : gg > 4095 ? 4095 : gg;
                 bb = bb < 0 ? 0 : bb > 4095 ? 4095 : bb;
                 /* sRGB gamma 12 -> 8 bit (0x40100A00 bit11), else linear */
-                int sr = gamma_en ? srgb_lut[rr] : (rr >> 4);
-                int sg = gamma_en ? srgb_lut[gg] : (gg >> 4);
-                int sb = gamma_en ? srgb_lut[bb] : (bb >> 4);
+                int sr = gamma_en ? gamma_lut[rr] : (rr >> 4);
+                int sg = gamma_en ? gamma_lut[gg] : (gg >> 4);
+                int sb = gamma_en ? gamma_lut[bb] : (bb >> 4);
                 int Y, Cb, Cr;
                 if (ycbcr_en) {
                     /* RGB -> YCbCr matrix */
