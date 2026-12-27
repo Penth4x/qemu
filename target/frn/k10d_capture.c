@@ -363,6 +363,16 @@ static void cap_b2y_exec(void)
         memcpy(yc, bt601, sizeof(yc));
     }
 
+    /* B2Y output-stage gates (silicon Slice #52, bit-for-bit verified live on IMGP0014.DNG):
+     *  0x40100B00 bit15 = RGB->YCbCr enable. Clear -> B2Y BYPASSES the matrix and writes raw
+     *                     (G, B, R) straight into the (Y, Cb, Cr) planes (the green/magenta cast).
+     *  0x40100A00 bit11 = sRGB gamma enable. Clear -> linear 12->8 bit.
+     *  0x40100C00 bit11 = XOR Cb/Cr with 0x80 (signed->unsigned offset-128). Applied uniformly to
+     *                     both the matrix and the bypass path (C00=0 -> raw passthrough). */
+    int ycbcr_en = (b_rd16(bank_4010, 0x0b00u) & 0x8000u) != 0;
+    int gamma_en = (b_rd16(bank_4010, 0x0a00u) & 0x0800u) != 0;
+    int cbcr_xor = (b_rd16(bank_4010, 0x0c00u) & 0x0800u) != 0;
+
     /* Unpack (out_w + 2) x (out_h + 2) 12-bit Bayer window with WB applied */
     uint32_t bw = out_w + 2u;
     uint32_t bh = out_h + 2u;
@@ -453,17 +463,29 @@ static void cap_b2y_exec(void)
                 rr = rr < 0 ? 0 : rr > 4095 ? 4095 : rr;
                 gg = gg < 0 ? 0 : gg > 4095 ? 4095 : gg;
                 bb = bb < 0 ? 0 : bb > 4095 ? 4095 : bb;
-                /* sRGB gamma 12 -> 8 bit */
-                int sr = srgb_lut[rr];
-                int sg = srgb_lut[gg];
-                int sb = srgb_lut[bb];
-                /* RGB -> YCbCr */
-                int Y  = ((yc[0] * sr + yc[1] * sg + yc[2] * sb + 128) >> 8);
-                int Cb = ((yc[3] * sr + yc[4] * sg + yc[5] * sb + 128) >> 8) + 128;
-                int Cr = ((yc[6] * sr + yc[7] * sg + yc[8] * sb + 128) >> 8) + 128;
+                /* sRGB gamma 12 -> 8 bit (0x40100A00 bit11), else linear */
+                int sr = gamma_en ? srgb_lut[rr] : (rr >> 4);
+                int sg = gamma_en ? srgb_lut[gg] : (gg >> 4);
+                int sb = gamma_en ? srgb_lut[bb] : (bb >> 4);
+                int Y, Cb, Cr;
+                if (ycbcr_en) {
+                    /* RGB -> YCbCr matrix */
+                    Y = (yc[0] * sr + yc[1] * sg + yc[2] * sb + 128) >> 8;
+                    int cb = (yc[3] * sr + yc[4] * sg + yc[5] * sb + 128) >> 8;
+                    int cr = (yc[6] * sr + yc[7] * sg + yc[8] * sb + 128) >> 8;
+                    cb = cb < -128 ? -128 : cb > 127 ? 127 : cb;
+                    cr = cr < -128 ? -128 : cr > 127 ? 127 : cr;
+                    Cb = cb & 0xff;
+                    Cr = cr & 0xff;
+                } else {
+                    /* 0x40100B00 clear: bypass matrix, raw (G, B, R) -> (Y, Cb, Cr) */
+                    Y = sg; Cb = sb; Cr = sr;
+                }
+                /* 0x40100C00 bit11: uniform Cb/Cr ^0x80 (signed->unsigned), both paths */
+                if (cbcr_xor) { Cb ^= 0x80; Cr ^= 0x80; }
                 py[x] = (uint8_t)(Y < 0 ? 0 : Y > 255 ? 255 : Y);
-                Cb = Cb < 0 ? 0 : Cb > 255 ? 255 : Cb;
-                Cr = Cr < 0 ? 0 : Cr > 255 ? 255 : Cr;
+                Cb &= 0xff;
+                Cr &= 0xff;
                 if ((x & 1u) == 0) {
                     cb_acc = Cb;
                     cr_acc = Cr;
