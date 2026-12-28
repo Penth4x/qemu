@@ -40,68 +40,86 @@ static int frn_main_active = 1;
 
 /* FRN_SDRAM_PROFILE=1: the FR60 external 0x8xxxxxxx SDRAM is uncached (no D-cache), so CPU loads
  * and stores pay a bus cost that the HW DMA engines (B2Y, 0x400A, JPEG) avoid. Model measured on
- * K10D Body #1 (Keel, d362, zero-spill FR30 asm probe running from on-chip SRAM 0x6a007e00, so no
- * SDRAM instruction fetch on the bus; CPU 96 MHz; costs are deltas over an empty loop and do not
- * depend on access width):
- *   - one 32-byte READ buffer: same 32 B line 25 ns; the other 32 B half of the same 64 B block
- *     120 ns; any other line 214 ns (flat from 64 B to 128 MB);
- *   - one 32-byte WRITE buffer (posted): same line 25 ns; another line in the same 4 KB page
- *     78 ns; another page 84 ns;
- *   - a write to the line held in the read buffer invalidates it; a read of the line held in the
- *     write buffer drains it; each switch between reading and writing costs 16 ns.
- * Checked against the probe's ping-pong, read+write pair (84 ns different lines, 328 ns same line)
- * and stride sweeps. Estimates memory access time only, not instruction execution.
- * Limit: costs are additive, but the CPU overlaps memory accesses with neighbouring instructions
- * by an amount that depends on the code. The firmware's 5-instruction _memcpy_bytes loop measures
- * 61 ns/byte of memory time on Body #1 against 88 modelled, while the probe's ld/st pair loop shows
- * no overlap (84 ns = 25 + 25 + 2 x 16). Expect roughly +-30% on individual loops. */
+ * K10D Body #1 (Keel, d362, zero-spill FR30 asm probes run from on-chip SRAM 0x6a007e00, CPU 96 MHz,
+ * costs net of an empty loop, no access-width dependence, no read<->write switch cost):
+ *   - READS block. One 32-byte read line: same line 24 ns; the other 32 B half of the same 64 B
+ *     block 120 ns; any other line 213 ns (flat to 128 MB). A read miss waits for the bus.
+ *   - WRITES go to one 32-byte write line that holds dirty data until forced out (it does not
+ *     drain while idle: store A then load A+4 costs the same after 32 nops as after none).
+ *     Writing the held line, or into an empty buffer: 23 ns. Writing another line: 40 ns for the
+ *     CPU, and the evicted line occupies the bus for 124 ns (same 4 KB page) / 130 ns (other
+ *     page) in the background; a write or read miss that needs the bus meanwhile stalls.
+ *   - Reading the line held in the write buffer forces a blocking commit (61 ns, after any bus
+ *     wait) before the read; writing the line held in the read buffer invalidates it.
+ * Time between accesses is taken as main-CPU instructions x 16.3 ns (see [sdram-est]). Reproduces
+ * the POVL nop-distance sweeps within a few ns, except alternating writes to two lines (model 105
+ * vs 80 ns/pair with long gaps, 178 vs 160 with none) and the write stride sweep (83/89 vs 78/84).
+ * The firmware's _memcpy_bytes loop models at 52 ns/byte vs 61 measured. OPEN: an in-place byte
+ * read-modify-write loop (load x, ALU work, store x, load x+1) pays a forced commit plus a far
+ * read on every element here, as the store A / load A+4 probe implies, but Grain/Vignette on
+ * silicon look much cheaper; same-word read-after-write is unmeasured. Estimates memory stall only. */
 static int frn_sdram_prof = -1;
 static uint32_t frn_sd_rline = ~0u, frn_sd_wline = ~0u, frn_sd_wpage = ~0u;
-static int frn_sd_lastwr = -1;
-static unsigned long long frn_sd_n[2][3];     /* [0 read / 1 write][0 hit / 1 near / 2 far] */
-static unsigned long long frn_sd_turn;        /* read<->write switches */
-static unsigned long long frn_sd_ps;          /* estimated access time, picoseconds */
+static unsigned long long frn_sd_n[2][3];     /* [0 read / 1 write][read: hit/half/far | write: hit/evict-page/evict-far] */
+static unsigned long long frn_sd_commit;      /* reads that forced a write-line commit */
+static unsigned long long frn_sd_ps;          /* estimated memory stall time, picoseconds */
+static unsigned long long frn_sd_now, frn_sd_busfree;   /* CPU time and bus-free time, picoseconds */
 long k10d_main_ic(void);                      /* below: main CPU instructions (idle spinning included) */
-static long frn_sd_ic0 = -1;
+static long frn_sd_ic0 = -1, frn_sd_iclast;
+#define FRN_SD_INSN_PS 16300ull
 
 static void frn_sdram_report(void)
 {
     unsigned long long rd = frn_sd_n[0][0] + frn_sd_n[0][1] + frn_sd_n[0][2];
     unsigned long long wr = frn_sd_n[1][0] + frn_sd_n[1][1] + frn_sd_n[1][2];
     if (!rd && !wr) return;
-    fprintf(stderr, "[sdram] CPU SDRAM loads+stores: %llu -> ~%.1f ms (~%.2f s) memory access time, "
-            "Body #1 32B read/write buffer model (instructions not included)\n",
+    fprintf(stderr, "[sdram] CPU SDRAM loads+stores: %llu -> ~%.1f ms (~%.2f s) memory stall, "
+            "Body #1 read line + posted write line model (instructions not included)\n",
             rd + wr, frn_sd_ps / 1e9, frn_sd_ps / 1e12);
-    fprintf(stderr, "[sdram-class] rd hit/half/far=%llu/%llu/%llu wr hit/page/far=%llu/%llu/%llu rw-switches=%llu\n",
-            frn_sd_n[0][0], frn_sd_n[0][1], frn_sd_n[0][2], frn_sd_n[1][0], frn_sd_n[1][1], frn_sd_n[1][2], frn_sd_turn);
+    fprintf(stderr, "[sdram-class] rd hit/half/far=%llu/%llu/%llu wr hit/evict-page/evict-far=%llu/%llu/%llu "
+            "rd-forced-commits=%llu\n", frn_sd_n[0][0], frn_sd_n[0][1], frn_sd_n[0][2],
+            frn_sd_n[1][0], frn_sd_n[1][1], frn_sd_n[1][2], frn_sd_commit);
     long ic = k10d_main_ic() - frn_sd_ic0;
     fprintf(stderr, "[sdram-insns] main CPU instructions while profiling: %ld (includes idle spinning)\n", ic);
     /* 16.3 ns/instruction (1.56 cycles at 96 MHz): fitted on ONE Body #1 delta, Slice #71 optin minus
-     * fast (same DMA work): 3.00 s over 184.5M instructions. Tight copy loops run faster than this;
-     * idle spinning is counted, so only differences between two runs are meaningful. */
-    fprintf(stderr, "[sdram-est] memory %.2f s + instructions %.2f s (16.3 ns each, fitted) = %.2f s; "
+     * fast (same DMA work), under the earlier additive memory model. Idle spinning is counted, so only
+     * differences between two runs are meaningful. */
+    fprintf(stderr, "[sdram-est] memory %.2f s + instructions %.2f s (16.3 ns each) = %.2f s; "
             "excludes DMA engines; compare deltas between runs\n",
             frn_sd_ps / 1e12, ic * 16.3e-9, frn_sd_ps / 1e12 + ic * 16.3e-9);
 }
 
-static inline void frn_sdram_profile(uint32_t off, int wr)
+static inline void frn_sd_stall(unsigned long long ps) { frn_sd_ps += ps; frn_sd_now += ps; }
+static inline void frn_sd_waitbus(void) { if (frn_sd_busfree > frn_sd_now) frn_sd_stall(frn_sd_busfree - frn_sd_now); }
+
+static inline void frn_sdram_profile(uint32_t off, int wr, long ic)
 {
     uint32_t line = off >> 5;
-    if (frn_sd_lastwr >= 0 && frn_sd_lastwr != wr) { frn_sd_turn++; frn_sd_ps += 16000; }
-    frn_sd_lastwr = wr;
+    frn_sd_now += (unsigned long long)(ic - frn_sd_iclast) * FRN_SD_INSN_PS;
+    frn_sd_iclast = ic;
     if (!wr) {
-        int c = line == frn_sd_rline ? 0 : (line >> 1) == (frn_sd_rline >> 1) ? 1 : 2;
-        frn_sd_n[0][c]++;
-        frn_sd_ps += c == 0 ? 25000 : c == 1 ? 120000 : 214000;
+        if (line == frn_sd_wline) {                 /* read of the held write line: blocking commit */
+            frn_sd_waitbus(); frn_sd_stall(61000); frn_sd_wline = ~0u; frn_sd_commit++;
+        }
+        if (line == frn_sd_rline) { frn_sd_n[0][0]++; frn_sd_stall(24000); return; }
+        int half = (line >> 1) == (frn_sd_rline >> 1);
+        frn_sd_waitbus();
+        frn_sd_n[0][half ? 1 : 2]++;
+        frn_sd_stall(half ? 120000 : 213000);
         frn_sd_rline = line;
-        if (line == frn_sd_wline) frn_sd_wline = ~0u;          /* read of a pending line drains it */
     } else {
         uint32_t page = off >> 12;
-        int c = line == frn_sd_wline ? 0 : page == frn_sd_wpage ? 1 : 2;
-        frn_sd_n[1][c]++;
-        frn_sd_ps += c == 0 ? 25000 : c == 1 ? 78000 : 84000;
+        if (line == frn_sd_wline || frn_sd_wline == ~0u) {
+            frn_sd_n[1][0]++; frn_sd_stall(23000);
+        } else {                                     /* evict the held line in the background */
+            int far = page != frn_sd_wpage;
+            frn_sd_waitbus();
+            frn_sd_n[1][far ? 2 : 1]++;
+            frn_sd_busfree = frn_sd_now + (far ? 130000 : 124000);   /* bus time starts at the store */
+            frn_sd_stall(40000);
+        }
         frn_sd_wline = line; frn_sd_wpage = page;
-        if (line == frn_sd_rline) frn_sd_rline = ~0u;          /* write invalidates the read line */
+        if (line == frn_sd_rline) frn_sd_rline = ~0u;
     }
 }
 
@@ -119,13 +137,13 @@ static inline void frn_sdram_cpu(uint32_t a, int wr, unsigned size)
     if (frn_sdram_prof < 0) {
         frn_sdram_prof = getenv("FRN_SDRAM_PROFILE") ? 1 : 0;
         if (!frn_sdram_prof) return;
-        frn_sd_ic0 = k10d_main_ic();
+        frn_sd_ic0 = frn_sd_iclast = k10d_main_ic();
         atexit(frn_sdram_report);
     }
     uint32_t off = a - 0x80000000u;
     if (off >= 0x10000000u) return;
     if (off >= k10d_sdram_size) off &= (k10d_sdram_size - 1u);
-    frn_sdram_profile(off, wr);
+    frn_sdram_profile(off, wr, k10d_main_ic());
 }
 
 static inline const uint8_t *frn_host(uint32_t a, unsigned n)
