@@ -38,34 +38,56 @@ extern uint8_t *k10d_host_blk5c;
  * main-board hooks, traces and debug knobs act only for the main CPU. One vCPU thread at a time. */
 static int frn_main_active = 1;
 
-/* FRN_SDRAM_PROFILE=1: the FR60 external 0x8xxxxxxx SDRAM is uncached (no D-cache), so every CPU
- * load/store pays a DRAM row cost that the HW DMA engines (B2Y, 0x400A, JPEG) avoid. Model, from
- * K10D Body #1 @192MHz / 64MB 32-bit SDRAM / 4KB page-row (page = off>>12) / 4 banks (page&3) with
- * one open row per bank: same-row access ~19 cyc (~100ns), row-miss ~54 cyc (~280ns). We count
- * accesses and accumulate a cycle/time estimate so CPU LUT/memcpy/chroma loops cost realistically
- * and anyone doing big CPU loops instead of DMA is flagged at exit. Counting-only (no timer advance
- * yet). Calibrated to ~18-20s (2_fast_m4) and ~55-65s (YS1). */
+/* FRN_SDRAM_PROFILE=1: the FR60 external 0x8xxxxxxx SDRAM is uncached (no D-cache), so CPU loads
+ * and stores pay a DRAM row cost that the HW DMA engines (B2Y, 0x400A, JPEG) avoid. The SDRAM
+ * geometry and per-access costs are NOT known yet, so every candidate geometry is simulated at once
+ * and reported with reads and writes counted separately; the costs are then fitted offline against
+ * builds with measured silicon times. Each geometry keeps one open row per bank (4 banks); a row is
+ * 2 KB or 4 KB; the bank is either the low page bits (page & 3) or two high address bits (off >> s).
+ * The "[sdram]" summary line uses the original guess (4 KB row, low banks, 19 / 54 cyc) and is
+ * uncalibrated: it is known to miss silicon by up to 13x (Keel, d362, Slice #68 / #69b). */
+#define FRN_SD_NCFG 12
+static const struct { uint8_t row_shift, bank_shift; const char *name; } frn_sd_cfg[FRN_SD_NCFG] = {
+    { 12, 0,  "row4K bank=page&3" }, { 12, 22, "row4K bank=off>>22" }, { 12, 23, "row4K bank=off>>23" },
+    { 12, 24, "row4K bank=off>>24" }, { 12, 25, "row4K bank=off>>25" }, { 12, 26, "row4K bank=off>>26" },
+    { 11, 0,  "row2K bank=page&3" }, { 11, 22, "row2K bank=off>>22" }, { 11, 23, "row2K bank=off>>23" },
+    { 11, 24, "row2K bank=off>>24" }, { 11, 25, "row2K bank=off>>25" }, { 11, 26, "row2K bank=off>>26" },
+};
+long k10d_main_ic(void);   /* below: the main CPU instruction count (includes idle-loop spinning) */
 static int frn_sdram_prof = -1;
-static long long frn_sdram_acc, frn_sdram_hit, frn_sdram_miss;
-static unsigned long long frn_sdram_cyc;
-static uint32_t frn_sdram_open[4] = { ~0u, ~0u, ~0u, ~0u };
+static uint32_t frn_sd_open[FRN_SD_NCFG][4];
+static unsigned long long frn_sd_n[FRN_SD_NCFG][2][2];   /* [cfg][0 read / 1 write][0 hit / 1 miss] */
+static unsigned long long frn_sd_mix[2][3];               /* [read/write][8 / 16 / 32-bit] */
 
 static void frn_sdram_report(void)
 {
-    if (!frn_sdram_acc) return;
-    double ms = (double)frn_sdram_cyc / 192000.0;   /* cycles / 192e6 s = cycles / 192000 ms */
+    unsigned long long rd = frn_sd_n[0][0][0] + frn_sd_n[0][0][1], wr = frn_sd_n[0][1][0] + frn_sd_n[0][1][1];
+    if (!rd && !wr) return;
+    unsigned long long hit = frn_sd_n[0][0][0] + frn_sd_n[0][1][0], miss = frn_sd_n[0][0][1] + frn_sd_n[0][1][1];
+    unsigned long long cyc = hit * 19 + miss * 54;
     fprintf(stderr,
-        "[sdram] CPU uncached SDRAM loads+stores: %lld (same-row %lld / row-miss %lld) -> "
-        "~%llu cyc @192MHz = ~%.1f ms (~%.2f s) CPU stall the HW DMA engines would avoid\n",
-        frn_sdram_acc, frn_sdram_hit, frn_sdram_miss, frn_sdram_cyc, ms, ms / 1000.0);
+        "[sdram] CPU uncached SDRAM loads+stores: %llu (same-row %llu / row-miss %llu) -> "
+        "~%llu cyc @192MHz = ~%.1f ms (~%.2f s) [UNCALIBRATED guess model]\n",
+        rd + wr, hit, miss, cyc, cyc / 192000.0, cyc / 192e6);
+    fprintf(stderr, "[sdram-mix] rd8=%llu rd16=%llu rd32=%llu wr8=%llu wr16=%llu wr32=%llu\n",
+            frn_sd_mix[0][0], frn_sd_mix[0][1], frn_sd_mix[0][2],
+            frn_sd_mix[1][0], frn_sd_mix[1][1], frn_sd_mix[1][2]);
+    fprintf(stderr, "[sdram-insns] main_ic=%ld (whole run, idle spinning included)\n", k10d_main_ic());
+    for (int c = 0; c < FRN_SD_NCFG; c++)
+        fprintf(stderr, "[sdram-cfg] %-18s rd_hit=%llu rd_miss=%llu wr_hit=%llu wr_miss=%llu\n",
+                frn_sd_cfg[c].name, frn_sd_n[c][0][0], frn_sd_n[c][0][1], frn_sd_n[c][1][0], frn_sd_n[c][1][1]);
 }
 
-static inline void frn_sdram_profile(uint32_t off)
+static inline void frn_sdram_profile(uint32_t off, int wr, unsigned size)
 {
-    uint32_t page = off >> 12, bank = page & 3u, row = page >> 2;
-    frn_sdram_acc++;
-    if (frn_sdram_open[bank] == row) { frn_sdram_hit++; frn_sdram_cyc += 19; }
-    else { frn_sdram_miss++; frn_sdram_cyc += 54; frn_sdram_open[bank] = row; }
+    frn_sd_mix[wr][size == 1 ? 0 : size == 2 ? 1 : 2]++;
+    for (int c = 0; c < FRN_SD_NCFG; c++) {
+        uint32_t page = off >> frn_sd_cfg[c].row_shift;
+        uint32_t bank = frn_sd_cfg[c].bank_shift ? (off >> frn_sd_cfg[c].bank_shift) & 3u : page & 3u;
+        int miss = frn_sd_open[c][bank] != page;
+        frn_sd_open[c][bank] = page;
+        frn_sd_n[c][wr][miss]++;
+    }
 }
 
 /* Nonzero while a DMA model (SD block mover 0xd60, gdma channels) moves data through the CPU
@@ -75,18 +97,19 @@ static int frn_hw_xfer;
 /* Called from the main CPU's data access functions (rd8/16/32_raw, wr8/16/32_raw) only. Not from
  * frn_host: that resolver also serves instruction fetch (I-cached) and the image-processor / capture
  * DMA engines (k10d_img_ld8), none of which pay the uncached CPU row cost. */
-static inline void frn_sdram_cpu(uint32_t a)
+static inline void frn_sdram_cpu(uint32_t a, int wr, unsigned size)
 {
     if (likely(frn_sdram_prof == 0) || frn_hw_xfer) return;
     if (frn_sdram_prof < 0) {
         frn_sdram_prof = getenv("FRN_SDRAM_PROFILE") ? 1 : 0;
         if (!frn_sdram_prof) return;
+        memset(frn_sd_open, 0xff, sizeof frn_sd_open);
         atexit(frn_sdram_report);
     }
     uint32_t off = a - 0x80000000u;
     if (off >= 0x10000000u) return;
     if (off >= k10d_sdram_size) off &= (k10d_sdram_size - 1u);
-    frn_sdram_profile(off);
+    frn_sdram_profile(off, wr, size);
 }
 
 static inline const uint8_t *frn_host(uint32_t a, unsigned n)
@@ -1615,7 +1638,7 @@ static inline const uint8_t *frn_comp_host(uint32_t a, unsigned n)
 static inline uint32_t rd8_raw(CPUFRNState *e, uint32_t a)
 {
     ioc_note(e, a, 0, 8, 0);
-    if (e->board_main) frn_sdram_cpu(a);
+    if (e->board_main) frn_sdram_cpu(a, 0, 1);
     if (!e->board_main) { const uint8_t *h = frn_comp_host(a, 1); return h ? h[0] : cpu_ldub_data(e, a); }
     if (a == 0x5c004023u || a == 0x5c004024u) return 0xffu;      /* serial channel 2 RX (idle bus) */
     /* 0x5c004000..0x5c004007 (CSIO ch0 rear LCD panel SPI) is modeled by hw/frn/k10d_lcd.c. */
@@ -1840,7 +1863,7 @@ static inline void mmioh_note(CPUFRNState *e, uint32_t a, uint32_t v)
 static inline void wr8_raw(CPUFRNState *e, uint32_t a, uint32_t v)
 {
     ioc_note(e, a, 1, 8, v);
-    if (e->board_main) frn_sdram_cpu(a);
+    if (e->board_main) frn_sdram_cpu(a, 1, 1);
     mmioh_note(e, a, v);
     if (!e->board_main) { frn_wr_watch(e, a, v); cpu_stb_data(e, a, v); return; }
     if ((a == 0x5c004023u || a == 0x5c004024u)) { static int lg = -1, n; if (lg < 0) lg = getenv("FRN_CH2_LOG") ? 1 : 0;
@@ -1899,7 +1922,7 @@ static inline void wr8_raw(CPUFRNState *e, uint32_t a, uint32_t v)
 static inline uint32_t rd16_raw(CPUFRNState *e, uint32_t a)
 {
     ioc_note(e, a, 0, 16, 0);
-    if (e->board_main) frn_sdram_cpu(a);
+    if (e->board_main) frn_sdram_cpu(a, 0, 2);
     if (!e->board_main) { const uint8_t *h = frn_comp_host(a, 2); return h ? (uint32_t)(h[0] << 8 | h[1]) : cpu_lduw_be_data(e, a); }
     /* Serial channel 2 at 0x5c004020 (same layout as the companion link at 0x5c004040:
      * +0 control/status, bit 0x100 start, bit 0x800 transfer done; data +3). The capture
@@ -1937,7 +1960,7 @@ static inline uint32_t rd16_raw(CPUFRNState *e, uint32_t a)
 static inline uint32_t rd32_raw(CPUFRNState *e, uint32_t a)
 {
     ioc_note(e, a, 0, 32, 0);
-    if (e->board_main) frn_sdram_cpu(a);
+    if (e->board_main) frn_sdram_cpu(a, 0, 4);
     if (!e->board_main) { const uint8_t *h = frn_comp_host(a, 4); return h ? ((uint32_t)h[0] << 24 | h[1] << 16 | h[2] << 8 | h[3]) : cpu_ldl_be_data(e, a); }
     if (a < 0x50) return (rd8(e, a) << 24) | (rd8(e, a + 1) << 16)
                        | (rd8(e, a + 2) << 8) | rd8(e, a + 3);
@@ -2081,7 +2104,7 @@ static inline int frn_gdma_irq(CPUFRNState *e, int ch)
 static inline void wr16_raw(CPUFRNState *e, uint32_t a, uint32_t v)
 {
     ioc_note(e, a, 1, 16, v);
-    if (e->board_main) frn_sdram_cpu(a);
+    if (e->board_main) frn_sdram_cpu(a, 1, 2);
     mmioh_note(e, a, v);
     if (unlikely(a - 0x10000000u < 0x00800000u) && e->board_main) {     /* FRN_FLASH_WRLOG: main flash writes */
         static int fl = -1; if (fl < 0) fl = getenv("FRN_FLASH_WRLOG") ? 1 : 0;
@@ -2123,7 +2146,7 @@ uint32_t frn_lcd_scanout;     /* debug: scanout base once programmed */
 static inline void wr32_raw(CPUFRNState *e, uint32_t a, uint32_t v)
 {
     ioc_note(e, a, 1, 32, v);
-    if (e->board_main) frn_sdram_cpu(a);
+    if (e->board_main) frn_sdram_cpu(a, 1, 4);
     mmioh_note(e, a, v);
     if (!e->board_main) { frn_wr_watch(e, a, v); cpu_stl_be_data(e, a, v); return; }
     /* the main flash chip (hw/frn/k10d.c) has a 16-bit bus: a word store is two bus cycles */
