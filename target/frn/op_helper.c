@@ -50,7 +50,11 @@ static int frn_main_active = 1;
  *   - a write to the line held in the read buffer invalidates it; a read of the line held in the
  *     write buffer drains it; each switch between reading and writing costs 16 ns.
  * Checked against the probe's ping-pong, read+write pair (84 ns different lines, 328 ns same line)
- * and stride sweeps. Estimates memory access time only, not instruction execution. */
+ * and stride sweeps. Estimates memory access time only, not instruction execution.
+ * Limit: costs are additive, but the CPU overlaps memory accesses with neighbouring instructions
+ * by an amount that depends on the code. The firmware's 5-instruction _memcpy_bytes loop measures
+ * 61 ns/byte of memory time on Body #1 against 88 modelled, while the probe's ld/st pair loop shows
+ * no overlap (84 ns = 25 + 25 + 2 x 16). Expect roughly +-30% on individual loops. */
 static int frn_sdram_prof = -1;
 static uint32_t frn_sd_rline = ~0u, frn_sd_wline = ~0u, frn_sd_wpage = ~0u;
 static int frn_sd_lastwr = -1;
