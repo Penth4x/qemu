@@ -2841,7 +2841,8 @@ static inline __attribute__((always_inline)) void frn_poke_tick(CPUFRNState *e)
  *            mark            log only
  * Deadline: a step whose trigger has not happened within FRN_INPUT_TIMEOUT instructions (default
  * 1e9) of the previous step FAILS the run: "[input] FAIL step <i> ..." and exit status 3. A
- * trigger suffix ~N sets that step's own limit (fn=x~200000000:pause).
+ * trigger suffix ~N sets that step's own limit (fn=x~200000000:pause). It is a deadline, never a
+ * range: insns=0~N fires at once, and is rejected.
  * Every step logs "[input] step <i> <trigger>:<action> ic=<n>" on stderr.
  * FRN_INPUT_TASKVAR=addr (default 0x6a003758, halfword) is the variable idle= watches.
  * FRN_INPUT_IDLE_IGNORE=<id,id,...> lists RTOS task IDs whose switches into and out of do not
@@ -2888,7 +2889,14 @@ static void frn_input_init(void)
         *c = 0; g_strlcpy(x->trig, st, sizeof x->trig); g_strlcpy(x->act, c + 1, sizeof x->act);
         char *tl = strchr(st, '~'); x->limit = tl ? strtol(tl + 1, NULL, 0) : deflimit;
         if (!strncmp(st, "idle=", 5)) { x->pc_trig = 0; x->n = strtol(st + 5, NULL, 0); }
-        else if (!strncmp(st, "insns=", 6)) { x->pc_trig = 2; x->n = strtol(st + 6, NULL, 0); }
+        else if (!strncmp(st, "insns=", 6)) {
+            x->pc_trig = 2; x->n = strtol(st + 6, NULL, 0);
+            /* "insns=0~N" reads like a range but means: fire immediately (insns=0), deadline N. As an
+             * exit step the run executes nothing. (~ on insns=N>0 only raises the deadline: legitimate.) */
+            if (tl && x->n == 0) { fprintf(stderr, "[input] bad trigger '%s': insns=0 fires immediately and ~ is "
+                                   "only a deadline, not a range end. To run N instructions and stop, write "
+                                   "insns=N:%s\n", st, x->act); exit(2); }
+        }
         else if (!strncmp(st, "quiet=", 6)) { x->pc_trig = 3; x->n = strtol(st + 6, NULL, 0); }
         else if (!strncmp(st, "led=", 4)) { x->pc_trig = 4; x->n = strtol(st + 4, NULL, 0); x->pc = UINT32_MAX; }
         else if (!strncmp(st, "pc=", 3)) {
@@ -2944,6 +2952,11 @@ static void __attribute__((noinline)) frn_input_step_slow(CPUFRNState *env, uint
     } else if (!strcmp(x->act, "pause")) {
         qemu_system_vmstop_request_prepare(); qemu_system_vmstop_request(RUN_STATE_PAUSED);
     } else if (!strcmp(x->act, "exit")) {
+        if (frn_ic == 0) {   /* a run that executed nothing cannot pass any check */
+            fprintf(stderr, "[input] FAIL step %d %s:%s exits before any instruction ran (ic=0)\n",
+                    frn_in_i - 1, x->trig, x->act);   /* frn_in_i already advanced past this step */
+            etr_flush(); fflush(NULL); exit(3);
+        }
         { uint64_t fh; int fn = k10d_frames_final(frn_now(), &fh); if (fn >= 0) frn_etr_frame(fn, (uint32_t)fh); }
         etr_flush(); fflush(NULL); exit(0);
     }
