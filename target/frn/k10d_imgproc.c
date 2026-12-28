@@ -136,6 +136,21 @@ static void rc_perform(int u)
     }
     if (k10d_cap_enabled()) {
         uint16_t ctrl = rc_get(u, 0x1000) & 0x00ffu;
+        {   /* FRN_SDRAM_PROFILE engine time, Body #1 (Keel, d362): output-pixel bound, 33.3 ns (1
+             * channel) / 77.2 ns (4 channels) per output pixel per engine (2-3 channels unmeasured,
+             * interpolated); a downscale is also bound by ~7.8 ns per input pixel. */
+            int nin = 0, nout = 0;
+            for (int k = 0; k < 4; k++) { nin += in_on[k]; nout += out_on[k]; }
+            int nch = nin > nout ? nin : nout;
+            if (nch < 1) nch = 1;
+            double ns = (nch >= 4 ? 77.2 : 33.3 + (77.2 - 33.3) * (nch - 1) / 3.0) * rows * w;
+            if (ctrl == 0x0002u) {
+                uint32_t bvr = rc_get(u, 0x000a) ?: 0x0100u, bhr = rc_get(u, 0x000c) ?: 0x0100u;
+                double in_px = (double)((rows * bvr) >> 8) * ((w * bhr) >> 8);
+                if (7.8 * in_px > ns) ns = 7.8 * in_px;
+            }
+            k10d_dma_account(u ? K10D_DMA_RC1 : K10D_DMA_RC0, ns);
+        }
         if (ctrl == 0x0002u) {
             /* 2D resize (+000a = V-ratio, +000c = H-ratio, 8.8 fixed; +0002 = V, +0004 = H subpixel
              * start, 8.8). Real Milbeaut M-4 does BILINEAR interpolation on upscale (not nearest-box);

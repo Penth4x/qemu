@@ -68,11 +68,35 @@ long k10d_main_ic(void);                      /* below: main CPU instructions (i
 static long frn_sd_ic0 = -1, frn_sd_iclast;
 #define FRN_SD_INSN_PS 16300ull
 
+static unsigned long long frn_dma_ps[K10D_DMA_N], frn_dma_n[K10D_DMA_N];
+static void frn_sdram_report(void);
+static int frn_sdram_init(void)
+{
+    if (frn_sdram_prof < 0) {
+        frn_sdram_prof = getenv("FRN_SDRAM_PROFILE") ? 1 : 0;
+        if (frn_sdram_prof) { frn_sd_ic0 = frn_sd_iclast = k10d_main_ic(); atexit(frn_sdram_report); }
+    }
+    return frn_sdram_prof;
+}
+
+/* Engine time per operation, billed by the device models with rates measured on Body #1 (Keel,
+ * d362, PDMABW microbenchmark, not fitted to any recipe). The emulator completes DMA instantly, so
+ * when the firmware really waited is unknown; the report gives a fully serial total and one with
+ * RC0 and RC1 assumed perfectly overlapped (they run 2.00x in parallel on silicon). */
+void k10d_dma_account(int engine, double ns)
+{
+    if (engine < 0 || engine >= K10D_DMA_N || frn_sdram_init() <= 0) return;
+    frn_dma_ps[engine] += (unsigned long long)(ns * 1000.0);
+    frn_dma_n[engine]++;
+}
+
 static void frn_sdram_report(void)
 {
     unsigned long long rd = frn_sd_n[0][0] + frn_sd_n[0][1] + frn_sd_n[0][2];
     unsigned long long wr = frn_sd_n[1][0] + frn_sd_n[1][1] + frn_sd_n[1][2];
-    if (!rd && !wr) return;
+    int anydma = 0;
+    for (int e = 0; e < K10D_DMA_N; e++) anydma |= frn_dma_n[e] != 0;
+    if (!rd && !wr && !anydma) return;
     fprintf(stderr, "[sdram] CPU SDRAM loads+stores: %llu -> ~%.1f ms (~%.2f s) memory stall, "
             "Body #1 read line + posted write line model (instructions not included)\n",
             rd + wr, frn_sd_ps / 1e9, frn_sd_ps / 1e12);
@@ -84,9 +108,19 @@ static void frn_sdram_report(void)
     /* 16.3 ns/instruction (1.56 cycles at 96 MHz): fitted on ONE Body #1 delta, Slice #71 optin minus
      * fast (same DMA work), under the earlier additive memory model. Idle spinning is counted, so only
      * differences between two runs are meaningful. */
-    fprintf(stderr, "[sdram-est] memory %.2f s + instructions %.2f s (16.3 ns each) = %.2f s; "
-            "excludes DMA engines; compare deltas between runs\n",
-            frn_sd_ps / 1e12, ic * 16.3e-9, frn_sd_ps / 1e12 + ic * 16.3e-9);
+    static const char *en[K10D_DMA_N] = { "B2Y", "0x400A", "RC0", "RC1", "JPEG" };
+    double dma = 0, rc0 = frn_dma_ps[K10D_DMA_RC0] / 1e12, rc1 = frn_dma_ps[K10D_DMA_RC1] / 1e12;
+    fprintf(stderr, "[sdram-dma]");
+    for (int e = 0; e < K10D_DMA_N; e++) {
+        fprintf(stderr, " %s=%llux/%.3fs", en[e], frn_dma_n[e], frn_dma_ps[e] / 1e12);
+        dma += frn_dma_ps[e] / 1e12;
+    }
+    double dma_par = dma - (rc0 < rc1 ? rc0 : rc1);
+    fprintf(stderr, " -> serial %.3f s, RC0||RC1 overlapped %.3f s\n", dma, dma_par);
+    double cpu = frn_sd_ps / 1e12 + ic * 16.3e-9;
+    fprintf(stderr, "[sdram-est] memory %.2f s + instructions %.2f s (16.3 ns each) + DMA %.2f..%.2f s "
+            "= %.2f..%.2f s; compare deltas between runs\n",
+            frn_sd_ps / 1e12, ic * 16.3e-9, dma_par, dma, cpu + dma_par, cpu + dma);
 }
 
 static inline void frn_sd_stall(unsigned long long ps) { frn_sd_ps += ps; frn_sd_now += ps; }
@@ -134,12 +168,7 @@ static inline void frn_sdram_cpu(uint32_t a, int wr, unsigned size)
 {
     (void)size;   /* the Body #1 probe found no width dependence */
     if (likely(frn_sdram_prof == 0) || frn_hw_xfer) return;
-    if (frn_sdram_prof < 0) {
-        frn_sdram_prof = getenv("FRN_SDRAM_PROFILE") ? 1 : 0;
-        if (!frn_sdram_prof) return;
-        frn_sd_ic0 = frn_sd_iclast = k10d_main_ic();
-        atexit(frn_sdram_report);
-    }
+    if (frn_sdram_prof < 0 && !frn_sdram_init()) return;
     uint32_t off = a - 0x80000000u;
     if (off >= 0x10000000u) return;
     if (off >= k10d_sdram_size) off &= (k10d_sdram_size - 1u);

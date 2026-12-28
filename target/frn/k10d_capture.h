@@ -21,6 +21,10 @@ static inline int k10d_cap_enabled(void)
     return k10d_cap_on >= 0 ? k10d_cap_on : k10d_cap_enabled_init();
 }
 void k10d_cap_set_mem(uint8_t (*ld8)(uint32_t), void (*st8)(uint32_t, uint8_t));
+/* FRN_SDRAM_PROFILE: bill one hardware engine operation (op_helper.c). ns = engine time measured
+ * on K10D Body #1 for this operation's size. No-op unless the profiler is on. */
+enum { K10D_DMA_B2Y, K10D_DMA_400A, K10D_DMA_RC0, K10D_DMA_RC1, K10D_DMA_JPEG, K10D_DMA_N };
+void k10d_dma_account(int engine, double ns);
 void k10d_cap_tick_lean(void);      /* FRN_JIT lean loop: skips no-op ticks between countdown expiries */
 uint32_t k10d_cap_irq_mask(void);  /* FRN_JIT: k10d_cap_irq34..47 as bits 0..7 */
 

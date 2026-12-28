@@ -300,6 +300,7 @@ static void cap_b2y_exec(void)
     if (!in_str || !out_w || y_end <= y_start || out_w > 8192) return;
     uint32_t out_h = y_end - y_start;
     if (out_h > 8192) return;
+    k10d_dma_account(K10D_DMA_B2Y, 16.0 * out_w * out_h);   /* Body #1: 16.0 ns per output pixel */
     uint32_t in_w = (in_str * 2u) / 3u;             /* 3936 pixels */
     uint32_t x_start = (in_w > out_w) ? (((in_w - out_w) / 2u) & ~1u) : 0u;
     uint32_t c_str = out_w >> 1;
@@ -730,6 +731,7 @@ static int cap_jpg_encode(void)
     c.comp_info[2].v_samp_factor = 1;
 
     jpeg_start_compress(&c, TRUE);
+    k10d_dma_account(K10D_DMA_JPEG, 16.4 * dma_w * dma_h);   /* Body #1: 16.4 ns per input pixel */
     uint8_t *row = g_malloc((size_t)ew * 3u);
     JSAMPROW rp = row;
     while (c.next_scanline < eh) {
@@ -1323,6 +1325,9 @@ static void cap_400a_exec(void)
      * LUT_A 64x10b Q8 gain @ +0x100 (LUT_B @ +0x180 not yet modelled). */
     int filt = (ms == 0x8000u || ms == 0x0000u || ms == 0x0100u || ms == 0x0200u);   /* Mode 2 (0x0000) == Mode 3 (0x8000), silicon-confirmed */
     if ((!fwd && !inv && !filt) || !sw || !sh || !ss || !ds) return;
+    /* Body #1 ns per pixel: FDCT 11.3, IDCT 11.5, filter mode 0x0100 8.68 (the other filter modes are
+     * unmeasured and billed like 0x0100). */
+    k10d_dma_account(K10D_DMA_400A, (fwd ? 11.3 : inv ? 11.5 : 8.68) * sw * sh);
     unsigned nbx = sw / 8, nby = sh / 8;
     for (unsigned by = 0; by < nby; by++)
         for (unsigned bx = 0; bx < nbx; bx++) {
