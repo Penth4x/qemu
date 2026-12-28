@@ -302,7 +302,11 @@ static void cap_b2y_exec(void)
     if (out_h > 8192) return;
     k10d_dma_account(K10D_DMA_B2Y, 16.0 * out_w * out_h);   /* Body #1: 16.0 ns per output pixel */
     uint32_t in_w = (in_str * 2u) / 3u;             /* 3936 pixels */
-    uint32_t x_start = (in_w > out_w) ? (((in_w - out_w) / 2u) & ~1u) : 0u;
+    /* Raw origin: Body #1 maps output (x, y) to raw (x + 8, y + 8) from the input address, a fixed
+     * demosaic border (d362, measured by correlating B2Y crops with the source DNG). Changing out_w
+     * (0x40128210) or the vertical start 0x4012810e does not move it; 0x4012810e / 0x40128110 only
+     * give the line count. Centring ((in_w - out_w) / 2 = 32) and y_start = 16 shifted every frame. */
+    const uint32_t x_start = 8u, y_org = 8u;
     uint32_t c_str = out_w >> 1;
 
     /* White balance gains (0x100 = 1.0): R, B, Gr, Gb */
@@ -390,7 +394,7 @@ static void cap_b2y_exec(void)
     uint32_t bh = out_h + 2u;
     uint16_t *bayer = g_malloc((size_t)bw * bh * sizeof(uint16_t));
     for (uint32_t ry = 0; ry < bh; ry++) {
-        uint32_t sy = (y_start + ry > 0) ? (y_start + ry - 1u) : 0u;
+        uint32_t sy = (y_org + ry > 0) ? (y_org + ry - 1u) : 0u;
         const uint8_t *srow = cap_sdram_ptr(in_addr + sy * in_str, in_str);
         uint16_t *drow = bayer + (size_t)ry * bw;
         if (!srow) {
@@ -430,7 +434,7 @@ static void cap_b2y_exec(void)
     uint8_t *dstCr = cap_sdram_ptr(out_cr, c_str * out_h);
     if (dstY && dstCb && dstCr) {
         uint32_t x0_par = x_start & 1u;
-        uint32_t y0_par = y_start & 1u;
+        uint32_t y0_par = y_org & 1u;
         for (uint32_t y = 0; y < out_h; y++) {
             const uint16_t *r0 = bayer + (size_t)y * bw;
             const uint16_t *r1 = r0 + bw;
@@ -524,7 +528,7 @@ static void cap_b2y_exec(void)
     g_free(bayer);
     if (cap_log) {
         fprintf(stderr, "[cap] B2Y developed %ux%u (crop +%u,+%u) WB=%x/%x/%x/%x -> Y=0x%08x\n",
-                out_w, out_h, x_start, y_start, wb_r, wb_gr, wb_gb, wb_b, out_y);
+                out_w, out_h, x_start, y_org, wb_r, wb_gr, wb_gb, wb_b, out_y);
     }
 }
 
