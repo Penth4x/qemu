@@ -70,8 +70,14 @@ static void frn_sdram_report(void)
             rd + wr, frn_sd_ps / 1e9, frn_sd_ps / 1e12);
     fprintf(stderr, "[sdram-class] rd hit/half/far=%llu/%llu/%llu wr hit/page/far=%llu/%llu/%llu rw-switches=%llu\n",
             frn_sd_n[0][0], frn_sd_n[0][1], frn_sd_n[0][2], frn_sd_n[1][0], frn_sd_n[1][1], frn_sd_n[1][2], frn_sd_turn);
-    fprintf(stderr, "[sdram-insns] main CPU instructions while profiling: %ld (includes idle spinning)\n",
-            k10d_main_ic() - frn_sd_ic0);
+    long ic = k10d_main_ic() - frn_sd_ic0;
+    fprintf(stderr, "[sdram-insns] main CPU instructions while profiling: %ld (includes idle spinning)\n", ic);
+    /* 16.3 ns/instruction (1.56 cycles at 96 MHz): fitted on ONE Body #1 delta, Slice #71 optin minus
+     * fast (same DMA work): 3.00 s over 184.5M instructions. Tight copy loops run faster than this;
+     * idle spinning is counted, so only differences between two runs are meaningful. */
+    fprintf(stderr, "[sdram-est] memory %.2f s + instructions %.2f s (16.3 ns each, fitted) = %.2f s; "
+            "excludes DMA engines; compare deltas between runs\n",
+            frn_sd_ps / 1e12, ic * 16.3e-9, frn_sd_ps / 1e12 + ic * 16.3e-9);
 }
 
 static inline void frn_sdram_profile(uint32_t off, int wr)
