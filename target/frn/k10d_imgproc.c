@@ -137,28 +137,46 @@ static void rc_perform(int u)
     if (k10d_cap_enabled()) {
         uint16_t ctrl = rc_get(u, 0x1000) & 0x00ffu;
         if (ctrl == 0x0002u) {
-            /* 2D resize mode (+000a = V-ratio, +000c = H-ratio in 8.8 fixed point) */
+            /* 2D resize (+000a = V-ratio, +000c = H-ratio, 8.8 fixed; +0002 = V, +0004 = H subpixel
+             * start, 8.8). Real Milbeaut M-4 does BILINEAR interpolation on upscale (not nearest-box);
+             * for downscale the area-average box is kept (anti-aliasing). Source pos = start + out*ratio. */
             uint32_t vr = rc_get(u, 0x000a) ?: 0x0100u;
             uint32_t hr = rc_get(u, 0x000c) ?: 0x0100u;
+            uint32_t sv0 = rc_get(u, 0x0002), sh0 = rc_get(u, 0x0004);
+            int bilin = (vr <= 0x100u && hr <= 0x100u);
+            uint32_t in_rows = ((rows * vr) >> 8) + 2u;
             for (int k = 0; k < 4; k++) {
                 if (!in_on[k] || !out_on[k]) continue;
                 for (uint32_t y = 0; y < rows; y++) {
-                    uint32_t y0 = (y * vr) >> 8;
-                    uint32_t y1 = ((y + 1u) * vr) >> 8;
+                    if (bilin) {
+                        uint32_t syf = sv0 + y * vr, sy = syf >> 8, fy = syf & 0xffu, sy1 = sy + 1u;
+                        if (sy >= in_rows) sy = in_rows - 1u;
+                        if (sy1 >= in_rows) sy1 = sy;
+                        for (uint32_t x = 0; x < w; x++) {
+                            uint32_t sxf = sh0 + x * hr, sx = sxf >> 8, fx = sxf & 0xffu, sx1 = sx + 1u;
+                            if (sx >= si) sx = si - 1u;
+                            if (sx1 >= si) sx1 = sx;
+                            int p00 = ld8(in[k] + sy * si + sx),  p01 = ld8(in[k] + sy * si + sx1);
+                            int p10 = ld8(in[k] + sy1 * si + sx), p11 = ld8(in[k] + sy1 * si + sx1);
+                            int top = p00 * (256 - (int)fx) + p01 * (int)fx;
+                            int bot = p10 * (256 - (int)fx) + p11 * (int)fx;
+                            int val = (top * (256 - (int)fy) + bot * (int)fy + 32768) >> 16;
+                            st8(outp[k] + y * so + x, (uint8_t)(val < 0 ? 0 : val > 255 ? 255 : val));
+                        }
+                        continue;
+                    }
+                    uint32_t y0 = (sv0 + y * vr) >> 8;
+                    uint32_t y1 = (sv0 + (y + 1u) * vr) >> 8;
                     if (y1 <= y0) y1 = y0 + 1u;
                     for (uint32_t x = 0; x < w; x++) {
-                        uint32_t x0 = (x * hr) >> 8;
-                        uint32_t x1 = ((x + 1u) * hr) >> 8;
+                        uint32_t x0 = (sh0 + x * hr) >> 8;
+                        uint32_t x1 = (sh0 + (x + 1u) * hr) >> 8;
                         if (x1 <= x0) x1 = x0 + 1u;
                         if (x0 >= si) x0 = si - 1u;
                         if (x1 > si) x1 = si;
                         uint32_t sum = 0, cnt = 0;
-                        for (uint32_t sy = y0; sy < y1; sy++) {
-                            for (uint32_t sx = x0; sx < x1; sx++) {
-                                sum += ld8(in[k] + sy * si + sx);
-                                cnt++;
-                            }
-                        }
+                        for (uint32_t sy = y0; sy < y1; sy++)
+                            for (uint32_t sx = x0; sx < x1; sx++) { sum += ld8(in[k] + sy * si + sx); cnt++; }
                         st8(outp[k] + y * so + x, (uint8_t)(cnt ? (sum + (cnt >> 1)) / cnt : 0));
                     }
                 }
