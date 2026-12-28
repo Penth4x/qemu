@@ -12,6 +12,7 @@ N=${1:-270000000}
 FW=${2:-dirty_stock_131.bin}
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 QEMU=${QEMU:-$HERE/build/qemu-system-frn}
+case $QEMU in /*) ;; *) QEMU=$(pwd)/$QEMU ;; esac   # the run cds to FW_DIR below
 FW_DIR=${FW_DIR:-/home/memorai/k10d-emu/nojig-ladder-v3}
 LOG=$(mktemp "${TMPDIR:-/tmp}/frn_stock_neutral.XXXXXX")
 

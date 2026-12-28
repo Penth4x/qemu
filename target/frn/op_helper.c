@@ -39,55 +39,46 @@ extern uint8_t *k10d_host_blk5c;
 static int frn_main_active = 1;
 
 /* FRN_SDRAM_PROFILE=1: the FR60 external 0x8xxxxxxx SDRAM is uncached (no D-cache), so CPU loads
- * and stores pay a DRAM row cost that the HW DMA engines (B2Y, 0x400A, JPEG) avoid. The SDRAM
- * geometry and per-access costs are NOT known yet, so every candidate geometry is simulated at once
- * and reported with reads and writes counted separately; the costs are then fitted offline against
- * builds with measured silicon times. Each geometry keeps one open row per bank (4 banks); a row is
- * 2 KB or 4 KB; the bank is either the low page bits (page & 3) or two high address bits (off >> s).
- * The "[sdram]" summary line uses the original guess (4 KB row, low banks, 19 / 54 cyc) and is
- * uncalibrated: it is known to miss silicon by up to 13x (Keel, d362, Slice #68 / #69b). */
-#define FRN_SD_NCFG 12
-static const struct { uint8_t row_shift, bank_shift; const char *name; } frn_sd_cfg[FRN_SD_NCFG] = {
-    { 12, 0,  "row4K bank=page&3" }, { 12, 22, "row4K bank=off>>22" }, { 12, 23, "row4K bank=off>>23" },
-    { 12, 24, "row4K bank=off>>24" }, { 12, 25, "row4K bank=off>>25" }, { 12, 26, "row4K bank=off>>26" },
-    { 11, 0,  "row2K bank=page&3" }, { 11, 22, "row2K bank=off>>22" }, { 11, 23, "row2K bank=off>>23" },
-    { 11, 24, "row2K bank=off>>24" }, { 11, 25, "row2K bank=off>>25" }, { 11, 26, "row2K bank=off>>26" },
-};
-long k10d_main_ic(void);   /* below: the main CPU instruction count (includes idle-loop spinning) */
+ * and stores pay a bus cost that the HW DMA engines (B2Y, 0x400A, JPEG) avoid. Model measured on
+ * K10D Body #1 (Keel, d362, zero-spill FR30 asm probe, deltas over an empty loop): the CPU-SDRAM
+ * bridge holds ONE 64-byte line (line = off >> 6). An access to the line of the previous access is
+ * a hit; any other line is a miss -- flat for every stride from 64 B to 128 MB, so no bank/row
+ * geometry is visible. Costs in ns (hit / miss): rd32 108/202, rd8 202/299, wr32 13/79, wr8 31/86.
+ * Assumptions not yet measured: reads and writes share the one line (Slice #69b's byte memcpy,
+ * 19.6 s on silicon, only fits if every alternating read and write misses), and rd16/wr16 cost
+ * like rd8/wr8. Estimates memory access time only, not instruction execution. */
 static int frn_sdram_prof = -1;
-static uint32_t frn_sd_open[FRN_SD_NCFG][4];
-static unsigned long long frn_sd_n[FRN_SD_NCFG][2][2];   /* [cfg][0 read / 1 write][0 hit / 1 miss] */
-static unsigned long long frn_sd_mix[2][3];               /* [read/write][8 / 16 / 32-bit] */
+static uint32_t frn_sd_line = ~0u;
+static unsigned long long frn_sd_n[2][3][2];     /* [0 read / 1 write][8 / 16 / 32-bit][0 hit / 1 miss] */
+static unsigned long long frn_sd_ps;             /* estimated access time, picoseconds */
+static const uint32_t frn_sd_cost_ps[2][3][2] = {
+    { { 202000, 299000 }, { 202000, 299000 }, { 108000, 202000 } },   /* rd8, rd16 (= rd8), rd32 */
+    { {  31000,  86000 }, {  31000,  86000 }, {  13000,  79000 } },   /* wr8, wr16 (= wr8), wr32 */
+};
 
 static void frn_sdram_report(void)
 {
-    unsigned long long rd = frn_sd_n[0][0][0] + frn_sd_n[0][0][1], wr = frn_sd_n[0][1][0] + frn_sd_n[0][1][1];
-    if (!rd && !wr) return;
-    unsigned long long hit = frn_sd_n[0][0][0] + frn_sd_n[0][1][0], miss = frn_sd_n[0][0][1] + frn_sd_n[0][1][1];
-    unsigned long long cyc = hit * 19 + miss * 54;
-    fprintf(stderr,
-        "[sdram] CPU uncached SDRAM loads+stores: %llu (same-row %llu / row-miss %llu) -> "
-        "~%llu cyc @192MHz = ~%.1f ms (~%.2f s) [UNCALIBRATED guess model]\n",
-        rd + wr, hit, miss, cyc, cyc / 192000.0, cyc / 192e6);
-    fprintf(stderr, "[sdram-mix] rd8=%llu rd16=%llu rd32=%llu wr8=%llu wr16=%llu wr32=%llu\n",
-            frn_sd_mix[0][0], frn_sd_mix[0][1], frn_sd_mix[0][2],
-            frn_sd_mix[1][0], frn_sd_mix[1][1], frn_sd_mix[1][2]);
-    fprintf(stderr, "[sdram-insns] main_ic=%ld (whole run, idle spinning included)\n", k10d_main_ic());
-    for (int c = 0; c < FRN_SD_NCFG; c++)
-        fprintf(stderr, "[sdram-cfg] %-18s rd_hit=%llu rd_miss=%llu wr_hit=%llu wr_miss=%llu\n",
-                frn_sd_cfg[c].name, frn_sd_n[c][0][0], frn_sd_n[c][0][1], frn_sd_n[c][1][0], frn_sd_n[c][1][1]);
+    unsigned long long n = 0, hit = 0;
+    for (int w = 0; w < 2; w++) for (int z = 0; z < 3; z++) { hit += frn_sd_n[w][z][0]; n += frn_sd_n[w][z][0] + frn_sd_n[w][z][1]; }
+    if (!n) return;
+    fprintf(stderr, "[sdram] CPU SDRAM loads+stores: %llu (64B-line hits %llu / misses %llu) -> "
+            "~%.1f ms (~%.2f s) access time, Body #1 line-buffer model\n",
+            n, hit, n - hit, frn_sd_ps / 1e9, frn_sd_ps / 1e12);
+    static const char *nm[2][3] = { { "rd8", "rd16", "rd32" }, { "wr8", "wr16", "wr32" } };
+    fprintf(stderr, "[sdram-class]");
+    for (int w = 0; w < 2; w++) for (int z = 0; z < 3; z++)
+        fprintf(stderr, " %s=%llu/%llu", nm[w][z], frn_sd_n[w][z][0], frn_sd_n[w][z][1]);
+    fprintf(stderr, " (hit/miss)\n");
 }
 
 static inline void frn_sdram_profile(uint32_t off, int wr, unsigned size)
 {
-    frn_sd_mix[wr][size == 1 ? 0 : size == 2 ? 1 : 2]++;
-    for (int c = 0; c < FRN_SD_NCFG; c++) {
-        uint32_t page = off >> frn_sd_cfg[c].row_shift;
-        uint32_t bank = frn_sd_cfg[c].bank_shift ? (off >> frn_sd_cfg[c].bank_shift) & 3u : page & 3u;
-        int miss = frn_sd_open[c][bank] != page;
-        frn_sd_open[c][bank] = page;
-        frn_sd_n[c][wr][miss]++;
-    }
+    int z = size == 1 ? 0 : size == 2 ? 1 : 2;
+    uint32_t line = off >> 6;
+    int miss = line != frn_sd_line;
+    frn_sd_line = line;
+    frn_sd_n[wr][z][miss]++;
+    frn_sd_ps += frn_sd_cost_ps[wr][z][miss];
 }
 
 /* Nonzero while a DMA model (SD block mover 0xd60, gdma channels) moves data through the CPU
@@ -103,7 +94,6 @@ static inline void frn_sdram_cpu(uint32_t a, int wr, unsigned size)
     if (frn_sdram_prof < 0) {
         frn_sdram_prof = getenv("FRN_SDRAM_PROFILE") ? 1 : 0;
         if (!frn_sdram_prof) return;
-        memset(frn_sd_open, 0xff, sizeof frn_sd_open);
         atexit(frn_sdram_report);
     }
     uint32_t off = a - 0x80000000u;
