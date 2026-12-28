@@ -40,45 +40,59 @@ static int frn_main_active = 1;
 
 /* FRN_SDRAM_PROFILE=1: the FR60 external 0x8xxxxxxx SDRAM is uncached (no D-cache), so CPU loads
  * and stores pay a bus cost that the HW DMA engines (B2Y, 0x400A, JPEG) avoid. Model measured on
- * K10D Body #1 (Keel, d362, zero-spill FR30 asm probe, deltas over an empty loop): the CPU-SDRAM
- * bridge holds ONE 64-byte line (line = off >> 6). An access to the line of the previous access is
- * a hit; any other line is a miss -- flat for every stride from 64 B to 128 MB, so no bank/row
- * geometry is visible. Costs in ns (hit / miss): rd32 108/202, rd8 202/299, wr32 13/79, wr8 31/86.
- * Assumptions not yet measured: reads and writes share the one line (Slice #69b's byte memcpy,
- * 19.6 s on silicon, only fits if every alternating read and write misses), and rd16/wr16 cost
- * like rd8/wr8. Estimates memory access time only, not instruction execution. */
+ * K10D Body #1 (Keel, d362, zero-spill FR30 asm probe running from on-chip SRAM 0x6a007e00, so no
+ * SDRAM instruction fetch on the bus; CPU 96 MHz; costs are deltas over an empty loop and do not
+ * depend on access width):
+ *   - one 32-byte READ buffer: same 32 B line 25 ns; the other 32 B half of the same 64 B block
+ *     120 ns; any other line 214 ns (flat from 64 B to 128 MB);
+ *   - one 32-byte WRITE buffer (posted): same line 25 ns; another line in the same 4 KB page
+ *     78 ns; another page 84 ns;
+ *   - a write to the line held in the read buffer invalidates it; a read of the line held in the
+ *     write buffer drains it; each switch between reading and writing costs 16 ns.
+ * Checked against the probe's ping-pong, read+write pair (84 ns different lines, 328 ns same line)
+ * and stride sweeps. Estimates memory access time only, not instruction execution. */
 static int frn_sdram_prof = -1;
-static uint32_t frn_sd_line = ~0u;
-static unsigned long long frn_sd_n[2][3][2];     /* [0 read / 1 write][8 / 16 / 32-bit][0 hit / 1 miss] */
-static unsigned long long frn_sd_ps;             /* estimated access time, picoseconds */
-static const uint32_t frn_sd_cost_ps[2][3][2] = {
-    { { 202000, 299000 }, { 202000, 299000 }, { 108000, 202000 } },   /* rd8, rd16 (= rd8), rd32 */
-    { {  31000,  86000 }, {  31000,  86000 }, {  13000,  79000 } },   /* wr8, wr16 (= wr8), wr32 */
-};
+static uint32_t frn_sd_rline = ~0u, frn_sd_wline = ~0u, frn_sd_wpage = ~0u;
+static int frn_sd_lastwr = -1;
+static unsigned long long frn_sd_n[2][3];     /* [0 read / 1 write][0 hit / 1 near / 2 far] */
+static unsigned long long frn_sd_turn;        /* read<->write switches */
+static unsigned long long frn_sd_ps;          /* estimated access time, picoseconds */
+long k10d_main_ic(void);                      /* below: main CPU instructions (idle spinning included) */
+static long frn_sd_ic0 = -1;
 
 static void frn_sdram_report(void)
 {
-    unsigned long long n = 0, hit = 0;
-    for (int w = 0; w < 2; w++) for (int z = 0; z < 3; z++) { hit += frn_sd_n[w][z][0]; n += frn_sd_n[w][z][0] + frn_sd_n[w][z][1]; }
-    if (!n) return;
-    fprintf(stderr, "[sdram] CPU SDRAM loads+stores: %llu (64B-line hits %llu / misses %llu) -> "
-            "~%.1f ms (~%.2f s) access time, Body #1 line-buffer model\n",
-            n, hit, n - hit, frn_sd_ps / 1e9, frn_sd_ps / 1e12);
-    static const char *nm[2][3] = { { "rd8", "rd16", "rd32" }, { "wr8", "wr16", "wr32" } };
-    fprintf(stderr, "[sdram-class]");
-    for (int w = 0; w < 2; w++) for (int z = 0; z < 3; z++)
-        fprintf(stderr, " %s=%llu/%llu", nm[w][z], frn_sd_n[w][z][0], frn_sd_n[w][z][1]);
-    fprintf(stderr, " (hit/miss)\n");
+    unsigned long long rd = frn_sd_n[0][0] + frn_sd_n[0][1] + frn_sd_n[0][2];
+    unsigned long long wr = frn_sd_n[1][0] + frn_sd_n[1][1] + frn_sd_n[1][2];
+    if (!rd && !wr) return;
+    fprintf(stderr, "[sdram] CPU SDRAM loads+stores: %llu -> ~%.1f ms (~%.2f s) memory access time, "
+            "Body #1 32B read/write buffer model (instructions not included)\n",
+            rd + wr, frn_sd_ps / 1e9, frn_sd_ps / 1e12);
+    fprintf(stderr, "[sdram-class] rd hit/half/far=%llu/%llu/%llu wr hit/page/far=%llu/%llu/%llu rw-switches=%llu\n",
+            frn_sd_n[0][0], frn_sd_n[0][1], frn_sd_n[0][2], frn_sd_n[1][0], frn_sd_n[1][1], frn_sd_n[1][2], frn_sd_turn);
+    fprintf(stderr, "[sdram-insns] main CPU instructions while profiling: %ld (includes idle spinning)\n",
+            k10d_main_ic() - frn_sd_ic0);
 }
 
-static inline void frn_sdram_profile(uint32_t off, int wr, unsigned size)
+static inline void frn_sdram_profile(uint32_t off, int wr)
 {
-    int z = size == 1 ? 0 : size == 2 ? 1 : 2;
-    uint32_t line = off >> 6;
-    int miss = line != frn_sd_line;
-    frn_sd_line = line;
-    frn_sd_n[wr][z][miss]++;
-    frn_sd_ps += frn_sd_cost_ps[wr][z][miss];
+    uint32_t line = off >> 5;
+    if (frn_sd_lastwr >= 0 && frn_sd_lastwr != wr) { frn_sd_turn++; frn_sd_ps += 16000; }
+    frn_sd_lastwr = wr;
+    if (!wr) {
+        int c = line == frn_sd_rline ? 0 : (line >> 1) == (frn_sd_rline >> 1) ? 1 : 2;
+        frn_sd_n[0][c]++;
+        frn_sd_ps += c == 0 ? 25000 : c == 1 ? 120000 : 214000;
+        frn_sd_rline = line;
+        if (line == frn_sd_wline) frn_sd_wline = ~0u;          /* read of a pending line drains it */
+    } else {
+        uint32_t page = off >> 12;
+        int c = line == frn_sd_wline ? 0 : page == frn_sd_wpage ? 1 : 2;
+        frn_sd_n[1][c]++;
+        frn_sd_ps += c == 0 ? 25000 : c == 1 ? 78000 : 84000;
+        frn_sd_wline = line; frn_sd_wpage = page;
+        if (line == frn_sd_rline) frn_sd_rline = ~0u;          /* write invalidates the read line */
+    }
 }
 
 /* Nonzero while a DMA model (SD block mover 0xd60, gdma channels) moves data through the CPU
@@ -90,16 +104,18 @@ static int frn_hw_xfer;
  * DMA engines (k10d_img_ld8), none of which pay the uncached CPU row cost. */
 static inline void frn_sdram_cpu(uint32_t a, int wr, unsigned size)
 {
+    (void)size;   /* the Body #1 probe found no width dependence */
     if (likely(frn_sdram_prof == 0) || frn_hw_xfer) return;
     if (frn_sdram_prof < 0) {
         frn_sdram_prof = getenv("FRN_SDRAM_PROFILE") ? 1 : 0;
         if (!frn_sdram_prof) return;
+        frn_sd_ic0 = k10d_main_ic();
         atexit(frn_sdram_report);
     }
     uint32_t off = a - 0x80000000u;
     if (off >= 0x10000000u) return;
     if (off >= k10d_sdram_size) off &= (k10d_sdram_size - 1u);
-    frn_sdram_profile(off, wr, size);
+    frn_sdram_profile(off, wr);
 }
 
 static inline const uint8_t *frn_host(uint32_t a, unsigned n)
