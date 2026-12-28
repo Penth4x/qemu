@@ -37,6 +37,37 @@ extern uint8_t *k10d_host_blk5c;
 /* 1 while the K10D main CPU executes, 0 for a CPU without the main-board model (the companion):
  * main-board hooks, traces and debug knobs act only for the main CPU. One vCPU thread at a time. */
 static int frn_main_active = 1;
+
+/* FRN_SDRAM_PROFILE=1: the FR60 external 0x8xxxxxxx SDRAM is uncached (no D-cache), so every CPU
+ * load/store pays a DRAM row cost that the HW DMA engines (B2Y, 0x400A, JPEG) avoid. Model, from
+ * K10D Body #1 @192MHz / 64MB 32-bit SDRAM / 4KB page-row (page = off>>12) / 4 banks (page&3) with
+ * one open row per bank: same-row access ~19 cyc (~100ns), row-miss ~54 cyc (~280ns). We count
+ * accesses and accumulate a cycle/time estimate so CPU LUT/memcpy/chroma loops cost realistically
+ * and anyone doing big CPU loops instead of DMA is flagged at exit. Counting-only (no timer advance
+ * yet). Calibrated to ~18-20s (2_fast_m4) and ~55-65s (YS1). */
+static int frn_sdram_prof = -1;
+static long long frn_sdram_acc, frn_sdram_hit, frn_sdram_miss;
+static unsigned long long frn_sdram_cyc;
+static uint32_t frn_sdram_open[4] = { ~0u, ~0u, ~0u, ~0u };
+
+static void frn_sdram_report(void)
+{
+    if (!frn_sdram_acc) return;
+    double ms = (double)frn_sdram_cyc / 192000.0;   /* cycles / 192e6 s = cycles / 192000 ms */
+    fprintf(stderr,
+        "[sdram] CPU uncached SDRAM accesses: %lld (same-row %lld / row-miss %lld) -> "
+        "~%llu cyc @192MHz = ~%.1f ms (~%.2f s) CPU stall the HW DMA engines would avoid\n",
+        frn_sdram_acc, frn_sdram_hit, frn_sdram_miss, frn_sdram_cyc, ms, ms / 1000.0);
+}
+
+static inline void frn_sdram_profile(uint32_t off)
+{
+    uint32_t page = off >> 12, bank = page & 3u, row = page >> 2;
+    frn_sdram_acc++;
+    if (frn_sdram_open[bank] == row) { frn_sdram_hit++; frn_sdram_cyc += 19; }
+    else { frn_sdram_miss++; frn_sdram_cyc += 54; frn_sdram_open[bank] = row; }
+}
+
 static inline const uint8_t *frn_host(uint32_t a, unsigned n)
 {
     if (a - 0x80000000u <= 0x10000000u - n) {
@@ -45,6 +76,13 @@ static inline const uint8_t *frn_host(uint32_t a, unsigned n)
         /* SDRAM-controller aliasing: wrap CPU accesses above the real size into [0, size). Straddling
          * the wrap boundary falls to the slow path (rare). Default 256 MiB size = identity (no wrap). */
         if (off >= k10d_sdram_size) { off &= (k10d_sdram_size - 1u); if (off + n > k10d_sdram_size) return NULL; }
+        if (frn_sdram_prof != 0) {
+            if (frn_sdram_prof < 0) {
+                frn_sdram_prof = getenv("FRN_SDRAM_PROFILE") ? 1 : 0;
+                if (frn_sdram_prof) atexit(frn_sdram_report);
+            }
+            if (frn_sdram_prof > 0) frn_sdram_profile(off);
+        }
         return k10d_host_sdram + off;
     }
     /* ROM window: the low 8 MiB may be an emulated flash chip (FRN_PFLASH) -- while it is in a
