@@ -7,7 +7,8 @@ The first line is the reference build. Every other build is compared to it as a
 DELTA (counts minus reference counts vs seconds minus reference seconds), so boot
 work and fixed overhead cancel and only the benchmark difference is fitted.
 
-For every simulated geometry the script grid-searches the four per-access costs
+It first fits a FLAT model (one cost per read, one per write, no open-row effect), then
+for every simulated geometry it grid-searches the four per-access costs
 (read hit, read miss, write hit, write miss, in CPU cycles at 192 MHz) over
 physically plausible ranges and reports the best fit and its per-build error.
 A geometry that fits every delta with sane costs is the candidate; one that
@@ -82,6 +83,27 @@ def main():
                         if best is None or err < best[0]:
                             best = (err, rh, rm, wh, wm)
         results.append((best, name, deltas))
+    # Flat model: no open-row effect, one cost per read and one per write (geometry-independent,
+    # so the totals of any simulated geometry serve). Two parameters: well determined by 3+ builds.
+    flat = None
+    any_cfg = names[0]
+    fdeltas = []
+    for label, secs, c in builds[1:]:
+        d = [a - b for a, b in zip(c[any_cfg], ref_c[any_cfg])]
+        fdeltas.append((label, secs - ref_s, d[0] + d[1], d[2] + d[3]))
+    for r in range(1, 201):
+        for w in range(0, 201):
+            err = 0.0
+            for _, ds, nr, nw in fdeltas:
+                est = (r * nr + w * nw) / (mhz * 1e6)
+                err += ((est - ds) / max(abs(ds), 0.05)) ** 2
+            if flat is None or err < flat[0]:
+                flat = (err, r, w)
+    err, r, w = flat
+    print(f"{'FLAT (no geometry)':20s} rms rel err {(err / len(fdeltas)) ** 0.5 * 100:6.1f}%   read={r} write={w} cyc")
+    for label, ds, nr, nw in fdeltas:
+        print(f"    {label:18s} silicon {ds:+8.3f} s   model {(r * nr + w * nw) / (mhz * 1e6):+8.3f} s")
+    print()
     results.sort(key=lambda r: r[0][0])
     for (err, rh, rm, wh, wm), name, deltas in results:
         rms = (err / len(deltas)) ** 0.5 * 100
