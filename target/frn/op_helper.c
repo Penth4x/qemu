@@ -55,7 +55,7 @@ static void frn_sdram_report(void)
     if (!frn_sdram_acc) return;
     double ms = (double)frn_sdram_cyc / 192000.0;   /* cycles / 192e6 s = cycles / 192000 ms */
     fprintf(stderr,
-        "[sdram] CPU uncached SDRAM accesses: %lld (same-row %lld / row-miss %lld) -> "
+        "[sdram] CPU uncached SDRAM loads+stores: %lld (same-row %lld / row-miss %lld) -> "
         "~%llu cyc @192MHz = ~%.1f ms (~%.2f s) CPU stall the HW DMA engines would avoid\n",
         frn_sdram_acc, frn_sdram_hit, frn_sdram_miss, frn_sdram_cyc, ms, ms / 1000.0);
 }
@@ -68,6 +68,27 @@ static inline void frn_sdram_profile(uint32_t off)
     else { frn_sdram_miss++; frn_sdram_cyc += 54; frn_sdram_open[bank] = row; }
 }
 
+/* Nonzero while a DMA model (SD block mover 0xd60, gdma channels) moves data through the CPU
+ * access functions: those transfers are hardware, not CPU loads/stores, and are not billed. */
+static int frn_hw_xfer;
+
+/* Called from the main CPU's data access functions (rd8/16/32_raw, wr8/16/32_raw) only. Not from
+ * frn_host: that resolver also serves instruction fetch (I-cached) and the image-processor / capture
+ * DMA engines (k10d_img_ld8), none of which pay the uncached CPU row cost. */
+static inline void frn_sdram_cpu(uint32_t a)
+{
+    if (likely(frn_sdram_prof == 0) || frn_hw_xfer) return;
+    if (frn_sdram_prof < 0) {
+        frn_sdram_prof = getenv("FRN_SDRAM_PROFILE") ? 1 : 0;
+        if (!frn_sdram_prof) return;
+        atexit(frn_sdram_report);
+    }
+    uint32_t off = a - 0x80000000u;
+    if (off >= 0x10000000u) return;
+    if (off >= k10d_sdram_size) off &= (k10d_sdram_size - 1u);
+    frn_sdram_profile(off);
+}
+
 static inline const uint8_t *frn_host(uint32_t a, unsigned n)
 {
     if (a - 0x80000000u <= 0x10000000u - n) {
@@ -76,13 +97,6 @@ static inline const uint8_t *frn_host(uint32_t a, unsigned n)
         /* SDRAM-controller aliasing: wrap CPU accesses above the real size into [0, size). Straddling
          * the wrap boundary falls to the slow path (rare). Default 256 MiB size = identity (no wrap). */
         if (off >= k10d_sdram_size) { off &= (k10d_sdram_size - 1u); if (off + n > k10d_sdram_size) return NULL; }
-        if (frn_sdram_prof != 0) {
-            if (frn_sdram_prof < 0) {
-                frn_sdram_prof = getenv("FRN_SDRAM_PROFILE") ? 1 : 0;
-                if (frn_sdram_prof) atexit(frn_sdram_report);
-            }
-            if (frn_sdram_prof > 0) frn_sdram_profile(off);
-        }
         return k10d_host_sdram + off;
     }
     /* ROM window: the low 8 MiB may be an emulated flash chip (FRN_PFLASH) -- while it is in a
@@ -1601,6 +1615,7 @@ static inline const uint8_t *frn_comp_host(uint32_t a, unsigned n)
 static inline uint32_t rd8_raw(CPUFRNState *e, uint32_t a)
 {
     ioc_note(e, a, 0, 8, 0);
+    if (e->board_main) frn_sdram_cpu(a);
     if (!e->board_main) { const uint8_t *h = frn_comp_host(a, 1); return h ? h[0] : cpu_ldub_data(e, a); }
     if (a == 0x5c004023u || a == 0x5c004024u) return 0xffu;      /* serial channel 2 RX (idle bus) */
     /* 0x5c004000..0x5c004007 (CSIO ch0 rear LCD panel SPI) is modeled by hw/frn/k10d_lcd.c. */
@@ -1825,6 +1840,7 @@ static inline void mmioh_note(CPUFRNState *e, uint32_t a, uint32_t v)
 static inline void wr8_raw(CPUFRNState *e, uint32_t a, uint32_t v)
 {
     ioc_note(e, a, 1, 8, v);
+    if (e->board_main) frn_sdram_cpu(a);
     mmioh_note(e, a, v);
     if (!e->board_main) { frn_wr_watch(e, a, v); cpu_stb_data(e, a, v); return; }
     if ((a == 0x5c004023u || a == 0x5c004024u)) { static int lg = -1, n; if (lg < 0) lg = getenv("FRN_CH2_LOG") ? 1 : 0;
@@ -1883,6 +1899,7 @@ static inline void wr8_raw(CPUFRNState *e, uint32_t a, uint32_t v)
 static inline uint32_t rd16_raw(CPUFRNState *e, uint32_t a)
 {
     ioc_note(e, a, 0, 16, 0);
+    if (e->board_main) frn_sdram_cpu(a);
     if (!e->board_main) { const uint8_t *h = frn_comp_host(a, 2); return h ? (uint32_t)(h[0] << 8 | h[1]) : cpu_lduw_be_data(e, a); }
     /* Serial channel 2 at 0x5c004020 (same layout as the companion link at 0x5c004040:
      * +0 control/status, bit 0x100 start, bit 0x800 transfer done; data +3). The capture
@@ -1920,6 +1937,7 @@ static inline uint32_t rd16_raw(CPUFRNState *e, uint32_t a)
 static inline uint32_t rd32_raw(CPUFRNState *e, uint32_t a)
 {
     ioc_note(e, a, 0, 32, 0);
+    if (e->board_main) frn_sdram_cpu(a);
     if (!e->board_main) { const uint8_t *h = frn_comp_host(a, 4); return h ? ((uint32_t)h[0] << 24 | h[1] << 16 | h[2] << 8 | h[3]) : cpu_ldl_be_data(e, a); }
     if (a < 0x50) return (rd8(e, a) << 24) | (rd8(e, a + 1) << 16)
                        | (rd8(e, a + 2) << 8) | rd8(e, a + 3);
@@ -1962,7 +1980,7 @@ static void frn_dma_d60_xfer(CPUFRNState *e, uint32_t src, uint32_t dst, uint32_
     if (n > 0x1000000) n = 0;
     for (uint32_t i = 0; i < n; i += 4) {      /* the DMA's own reads/writes: hardware, not the running task */
         uint32_t da = dfix ? dst : dst + i;
-        etr_nest++; uint32_t v = rd32(e, sfix ? src : src + i); wr32(e, da, v); etr_nest--;
+        etr_nest++; frn_hw_xfer++; uint32_t v = rd32(e, sfix ? src : src + i); wr32(e, da, v); frn_hw_xfer--; etr_nest--;
         frn_etr_hw(4, da, v);
     }
     cpu_stw_be_data(e, 0xd62, 0x0100); frn_etr_hw(2, 0xd62, 0x0100);
@@ -2038,9 +2056,11 @@ static void frn_gdma_start(CPUFRNState *e, int ch, uint32_t c1)
     for (uint32_t i = 0; i + es <= n; i += es) {   /* the DMA's own reads/writes: hardware, not the running task */
         uint32_t sa = sinc ? src + i : src, da = dinc ? dst + i : dst, v;
         etr_nest++;
+        frn_hw_xfer++;
         if (es == 4)      { v = rd32(e, sa); wr32(e, da, v); }
         else if (es == 2) { v = rd16(e, sa); wr16(e, da, v); }
         else              { v = rd8(e, sa);  wr8(e, da, v); }
+        frn_hw_xfer--;
         etr_nest--;
         frn_etr_hw(es, da, v);
     }
@@ -2061,6 +2081,7 @@ static inline int frn_gdma_irq(CPUFRNState *e, int ch)
 static inline void wr16_raw(CPUFRNState *e, uint32_t a, uint32_t v)
 {
     ioc_note(e, a, 1, 16, v);
+    if (e->board_main) frn_sdram_cpu(a);
     mmioh_note(e, a, v);
     if (unlikely(a - 0x10000000u < 0x00800000u) && e->board_main) {     /* FRN_FLASH_WRLOG: main flash writes */
         static int fl = -1; if (fl < 0) fl = getenv("FRN_FLASH_WRLOG") ? 1 : 0;
@@ -2102,6 +2123,7 @@ uint32_t frn_lcd_scanout;     /* debug: scanout base once programmed */
 static inline void wr32_raw(CPUFRNState *e, uint32_t a, uint32_t v)
 {
     ioc_note(e, a, 1, 32, v);
+    if (e->board_main) frn_sdram_cpu(a);
     mmioh_note(e, a, v);
     if (!e->board_main) { frn_wr_watch(e, a, v); cpu_stl_be_data(e, a, v); return; }
     /* the main flash chip (hw/frn/k10d.c) has a 16-bit bus: a word store is two bus cycles */
