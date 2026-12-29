@@ -30,6 +30,11 @@ if (keys.length) { await send('Runtime.evaluate', { expression: 'window.__k=0; a
     await send('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...p }); await new Promise(r => setTimeout(r, 300));
     await send('Input.dispatchKeyEvent', { type: 'keyUp', ...p }); await new Promise(r => setTimeout(r, 1500)); console.log(ts(), 'key', k); }
   await new Promise(r => setTimeout(r, 3000)); }
+if (process.env.SAMPLE) { const seen = {};
+  for (let i = 0; i < 40; i++) { const r = await send('Runtime.evaluate', { returnByValue: true, expression:
+    `(()=>{const c=document.getElementById("canvas"),t=document.createElement("canvas");t.width=c.width;t.height=c.height;const x=t.getContext("2d");x.drawImage(c,0,0);const d=x.getImageData(0,0,c.width,c.height).data;let h=0;for(let i=0;i<d.length;i+=97)h=(h*31+d[i])|0;return h})()` });
+    seen[r.result.value] = (seen[r.result.value] || 0) + 1; await new Promise(r => setTimeout(r, 150)); }
+  console.log(ts(), 'SAMPLES distinct canvas images over 6 s:', JSON.stringify(seen)); }
 const ev = await send('Runtime.evaluate', { expression: `document.getElementById("status").textContent + " | isolated=" + crossOriginIsolated + " keydowns=" + window.__k + " hasFocus=" + document.hasFocus() + " canvas=" + (c=>c.width+"x"+c.height+" css "+c.clientWidth+"x"+c.clientHeight+" style "+c.style.cssText)(document.getElementById("canvas")) + "\\nLOG:\\n" + document.getElementById("log").textContent.slice(-1500)`, returnByValue: true });
 console.log(ts(), 'STATUS', ev.result.value);
 const shot = await send('Page.captureScreenshot', { format: 'png' });

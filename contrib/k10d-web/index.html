@@ -40,7 +40,11 @@ status.textContent = 'firmware ' + fw.length + ' bytes, starting emulator…';
 const t0 = performance.now();
 window.qemu = await Module({
   canvas: document.getElementById('canvas'),
-  arguments: ['-M', 'k10d', '-display', 'sdl', '-audiodev', 'none,id=nosnd', '-bios', '/fw.bin'],
+  /* -monitor/-serial/-parallel: with -display sdl they default to text consoles ("vc"), each its own SDL
+   * window, and in the browser every SDL window draws into the one canvas: the camera screen and a QEMU
+   * console took turns (flicker). The k10d machine uses no serial or parallel port. */
+  arguments: ['-M', 'k10d', '-display', 'sdl', '-monitor', 'none', '-serial', 'null', '-parallel', 'none',
+              '-audiodev', 'none,id=nosnd', '-bios', '/fw.bin'],
   print: log, printErr: (s) => { if (!s.includes('unsupported syscall')) log(s); },
   preRun: [(M) => {
     M.FS.writeFile('/fw.bin', fw);

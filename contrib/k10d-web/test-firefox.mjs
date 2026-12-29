@@ -19,13 +19,13 @@ ws.onmessage = (e) => { const m = JSON.parse(e.data);
   if (m.method === 'log.entryAdded') { const s = (m.params.text || '').slice(0, 200);
     if (s.includes('unsupported syscall')) return;
     const n = (seen.get(s) || 0) + 1; seen.set(s, n); if (n <= 2) console.log(ts(), 'log', m.params.level, s); } };
-await send('session.new', { capabilities: {} });
+await send('session.new', { capabilities: { alwaysMatch: { acceptInsecureCerts: true } } });
 await send('session.subscribe', { events: ['log.entryAdded'] });
 const ctx = (await send('browsingContext.getTree', {})).contexts[0].context;
 await send('browsingContext.navigate', { context: ctx, url, wait: 'complete' });
 await new Promise(r => setTimeout(r, secs * 1000));
 const ev = await send('script.evaluate', { target: { context: ctx }, awaitPromise: false, expression:
-  `document.getElementById("status").textContent + " | webgl=" + !!document.createElement("canvas").getContext("webgl2") + "\\nLOG:\\n" + document.getElementById("log").textContent.slice(-800)` });
+  `document.getElementById("status").textContent + " | isolated=" + crossOriginIsolated + " webgl=" + !!document.createElement("canvas").getContext("webgl2") + "\\nLOG:\\n" + document.getElementById("log").textContent.slice(-800)` });
 console.log(ts(), 'STATUS', ev.result.value);
 for (const [s, n] of seen) if (n > 2) console.log('  (repeated x' + n + ')', s.slice(0, 120));
 const shot = await send('browsingContext.captureScreenshot', { context: ctx });

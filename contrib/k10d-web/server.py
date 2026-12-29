@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """Serve the K10D browser page: python3 server.py [port] [rom.bin]
 
+Env: K10D_HOST=0.0.0.0 to serve beyond this machine; K10D_TLS=cert.pem:key.pem for HTTPS. Over the LAN
+the page needs HTTPS: SharedArrayBuffer (wasm threads) only exists in a secure context, which plain
+http is only on localhost. A self-signed certificate works once the browser warning is accepted.
+
 Sends the COOP/COEP headers that SharedArrayBuffer (wasm threads) needs, serves the emulator from
 ../../build-wasm, and, if a ROM image is given, serves it as fw.bin (otherwise the page asks for one).
-Binds 127.0.0.1 only."""
-import http.server, os, sys
+By default binds 127.0.0.1 only."""
+import http.server, os, ssl, sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 BUILD = os.path.join(HERE, "..", "..", "build-wasm")
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8090
@@ -30,4 +34,9 @@ class H(http.server.SimpleHTTPRequestHandler):
 
 H.extensions_map[".wasm"] = "application/wasm"
 H.extensions_map[".js"] = H.extensions_map[".mjs"] = "text/javascript"
-http.server.ThreadingHTTPServer(("127.0.0.1", PORT), H).serve_forever()
+srv = http.server.ThreadingHTTPServer((os.environ.get("K10D_HOST", "127.0.0.1"), PORT), H)
+if os.environ.get("K10D_TLS"):
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(*os.environ["K10D_TLS"].split(":"))
+    srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+srv.serve_forever()
