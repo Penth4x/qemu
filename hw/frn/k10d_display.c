@@ -94,7 +94,8 @@ static void k10d_blank(uint8_t *dst, int stride)
  * full nibble as a 0..15 blend and IGNORED bit0, so an odd-alpha layer rendered steady while real silicon
  * blinks at ~1Hz (the d361 green/blue "static"). Under FRN_STRICT_SILICON we honour the real format:
  * opacity = nib>>1, and bit0 blanks Layer B on alternating compose phases (reproduces the blink RED) +
- * logs [STRICT OSD-BLINK]. Default (non-strict) keeps the legacy 4-bit blend unchanged. */
+ * logs [STRICT OSD-BLINK] when more than a quarter of the screen blinks (stock blinks small icons). Default
+ * (non-strict) keeps the legacy 4-bit blend unchanged. */
 static int osd_strict(void)   /* UNCONDITIONAL (d361): the Layer-B alpha-bit0 blink + 3-bit opacity are
                                * proven silicon behaviour; opt-out retired (no permitting non-hardware). */
 {
@@ -144,6 +145,7 @@ static void k10d_compose(uint8_t *dst, int stride)
         address_space_read(&address_space_memory, 0x80000000u | base_al, MEMTXATTRS_UNSPECIFIED, alpha_b, sizeof alpha_b);
     else memset(alpha_b, base_b ? 0xff : 0, sizeof alpha_b);
     g_osd_compose_n++;   /* per-frame phase for the [STRICT OSD-BLINK] alpha-bit0 blink model */
+    int blink_px = 0;    /* Layer B pixels with the blink bit set this frame */
     for (int y = 0; y < H; y++) {
         uint32_t *row = (uint32_t *)(dst + y * stride);
         for (int x = 0; x < W; x++) {
@@ -155,9 +157,7 @@ static void k10d_compose(uint8_t *dst, int stride)
             if (osd_strict()) {
                 num = anib >> 1; den = 7;                         /* bits[3:1] = real 3-bit opacity */
                 if ((anib & 1) && base_al) {                      /* bit0 = hardware blink attribute (real alpha plane only) */
-                    if (!g_osd_blink_logged++) fprintf(stderr,
-                        "[STRICT OSD-BLINK] Layer B alpha nibble 0x%x has bit0 set = hardware blink "
-                        "attribute (stock uses even nibbles 0xE/0xC/0x6/0x0); blinks at ~1Hz on silicon\n", anib);
+                    blink_px++;
                     if (g_osd_compose_n & 1) num = 0;             /* blank Layer B on alternating phases */
                 }
             }
@@ -182,6 +182,13 @@ static void k10d_compose(uint8_t *dst, int stride)
             row[x] = px;
         }
     }
+    /* Stock blinks small warning icons on purpose (battery / card / AF, odd nibble 0xF; Keel d362), so a
+     * single blinking pixel is normal. The d361 bug set the whole Layer B to blink; report only when
+     * more than a quarter of the screen blinks. */
+    if (osd_strict() && blink_px > (W * H) / 4 && !g_osd_blink_logged++)
+        fprintf(stderr, "[STRICT OSD-BLINK] %d of %d Layer B pixels (%d%%) have the alpha blink bit (bit0) set: "
+                "the overlay blinks at ~1Hz on silicon; stock only blinks small icons\n",
+                blink_px, W * H, 100 * blink_px / (W * H));
 }
 
 /* Status panel under the rear screen: the camera's TOP LCD (K10D manual p.28), drawn from the segment driver's 16

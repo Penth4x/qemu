@@ -93,13 +93,19 @@ static uint32_t frn_co_wline = ~0u, frn_co_rline = ~0u;
 static int frn_co_rstale;
 static const char *frn_co_rstale_by;
 static unsigned long frn_co_viol;
+static void frn_co_total(void);
 static void frn_co_report(const char *what, const char *who, uint32_t line, uint32_t pc)
 {
+    if (frn_co_viol == 0) atexit(frn_co_total);
     if (++frn_co_viol <= 20)
         fprintf(stderr, "[STRICT SDRAM-COHERENCY] %s: %s, SDRAM line 0x%08x (pc=%08x)\n",
                 what, who, 0x80000000u + (line << 5), pc);
     else if (frn_co_viol == 21)
-        fprintf(stderr, "[STRICT SDRAM-COHERENCY] further violations not printed\n");
+        fprintf(stderr, "[STRICT SDRAM-COHERENCY] further violations not printed; total at exit\n");
+}
+static void frn_co_total(void)
+{
+    if (frn_co_viol > 20) fprintf(stderr, "[STRICT SDRAM-COHERENCY] total violations: %lu\n", frn_co_viol);
 }
 static inline void frn_co_cpu(uint32_t off, int wr, uint32_t pc)
 {
