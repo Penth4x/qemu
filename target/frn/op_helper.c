@@ -313,8 +313,6 @@ static inline void frn_onchip_irq_set(uint32_t bit, int asserted)
 }
 void frn_etr_hw(int w, uint32_t a, uint32_t v);      /* FRN_ETRACE hardware store (below) */
 void frn_etr_frame(int n, uint32_t h);               /* FRN_ETRACE FRAME record (below) */
-int k10d_frames_tick(long ic, uint64_t *hash_out);   /* hw/frn/k10d_display.c (FRN_FRAMES) */
-int k10d_frames_final(long ic, uint64_t *hash_out);  /* hw/frn/k10d_display.c: the screen at exit */
 /* k10d_sd_* declarations come from hw/frn/k10d_sd.h */
 /* board.h: device-model memory access through the main CPU's bus */
 static CPUFRNState *frn_bus_env;
@@ -1092,7 +1090,7 @@ static long     frn_ic = 0;              /* global instruction counter */
  * more instructions for the same work). FRN_CLOCK=insns restores time = instructions (single-build work only). */
 static int      frn_clk_mode = -1;       /* 1 calls (default), 0 instructions (FRN_CLOCK=insns) */
 static long     frn_clk = 0, frn_clk_owed = 0, frn_clk_ecnt = 0, frn_clk_k = 53, frn_clk_e = 64;
-static uint32_t *frn_clk_skip, frn_clk_taskvar = 0x6a003758u;
+static uint32_t *frn_clk_skip, frn_clk_taskvar;
 static int      frn_clk_nskip;
 static int frn_clk_cmp(const void *a, const void *b) { uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b; return x < y ? -1 : x > y; }
 static void frn_clk_init(void)
@@ -1316,7 +1314,7 @@ static uint8_t *etr_buf; static size_t etr_len;
 static uint32_t etr_task = 0xffffffffu;
 static int      etr_pkind; static uint32_t etr_ptgt, etr_pret;
 static long     etr_maxinsn;
-static uint32_t etr_tv = 0x6a003758u, etr_tvsz = 2, etr_tvcur = 0xffffffffu;
+static uint32_t etr_tv, etr_tvsz = 2, etr_tvcur = 0xffffffffu;
 static int      etr_regs, etr_stka;
 static inline uint32_t rd32_raw(CPUFRNState *e, uint32_t a);
 #define ETR_CAP (64u << 20)
@@ -2690,12 +2688,14 @@ static inline __attribute__((always_inline)) void frn_poke_tick(CPUFRNState *e)
  * FRN_INPUT_TASKVAR=addr (default 0x6a003758, halfword) is the variable idle= watches.
  * FRN_INPUT_IDLE_IGNORE=<id,id,...> lists RTOS task IDs whose switches into and out of do not
  * reset idle='s counter (e.g. companion-CPU CPUCOM tasks woken periodically with the companion CPU modelled). */
-bool k10d_key_inject(const char *name, bool down);       /* hw/frn/k10d_display.c */
 typedef struct { int pc_trig; uint32_t pc; long n, limit; char trig[48], act[32]; } FrnInStep;
 static FrnInStep frn_in[64];
 static int frn_in_n = -1, frn_in_i;
 static long frn_in_hits, frn_in_since, frn_in_start;
-static uint32_t frn_in_tv = 0x6a003758u, frn_in_tvlast = 0xffffffffu;
+static uint32_t frn_in_tv, frn_in_tvlast = 0xffffffffu;
+/* board.h: the firmware's RTOS current-task variable, the default the call clock, FRN_INPUT idle= and the
+ * etrace task watch use (each still takes FRN_INPUT_TASKVAR over it) */
+void frn_set_rtos_taskvar(uint32_t a) { frn_clk_taskvar = etr_tv = frn_in_tv = a; }
 static uint32_t frn_in_ign[32];
 static int frn_in_ign_n;
 
@@ -2771,8 +2771,8 @@ static void __attribute__((noinline)) frn_input_step_slow(CPUFRNState *env, uint
     } else if (x->pc_trig == 2) {
         if (frn_now() - frn_in_since < x->n) return;
     } else if (x->pc_trig == 4) {            /* led=K: the K-th time the SD access LED turns on since the step began */
-        if (x->pc == UINT32_MAX) x->pc = k10d_sd_led_ons();
-        if (k10d_sd_led_ons() - x->pc < (unsigned long)x->n) return;
+        if (x->pc == UINT32_MAX) x->pc = env->board->led_ons();
+        if (env->board->led_ons() - x->pc < (unsigned long)x->n) return;
     } else if (x->pc_trig == 3) {
         long q = frn_last_new_fn > frn_in_since ? frn_last_new_fn : frn_in_since;
         if (frn_now() - q < x->n) return;
@@ -2786,12 +2786,12 @@ static void __attribute__((noinline)) frn_input_step_slow(CPUFRNState *env, uint
     fprintf(stderr, "[input] step %d %s:%s ic=%ld\n", frn_in_i, x->trig, x->act, frn_ic);
     frn_in_i++; frn_in_hits = 0; frn_in_since = frn_in_start = frn_now();
     if (!strncmp(x->act, "key=", 4)) {
-        if (!k10d_key_inject(x->act + 4, true) || !k10d_key_inject(x->act + 4, false)) {
+        if (!env->board->key(x->act + 4, true) || !env->board->key(x->act + 4, false)) {
             fprintf(stderr, "[input] unknown key '%s'\n", x->act + 4); exit(2);
         }
     } else if (!strncmp(x->act, "down=", 5) || !strncmp(x->act, "up=", 3)) {
         bool dn = x->act[0] == 'd'; const char *k = strchr(x->act, '=') + 1;
-        if (!k10d_key_inject(k, dn)) { fprintf(stderr, "[input] unknown key '%s'\n", k); exit(2); }
+        if (!env->board->key(k, dn)) { fprintf(stderr, "[input] unknown key '%s'\n", k); exit(2); }
     } else if (!strcmp(x->act, "pause")) {
         qemu_system_vmstop_request_prepare(); qemu_system_vmstop_request(RUN_STATE_PAUSED);
     } else if (!strcmp(x->act, "exit")) {
@@ -2800,7 +2800,7 @@ static void __attribute__((noinline)) frn_input_step_slow(CPUFRNState *env, uint
                     frn_in_i - 1, x->trig, x->act);   /* frn_in_i already advanced past this step */
             etr_flush(); fflush(NULL); exit(3);
         }
-        { uint64_t fh; int fn = k10d_frames_final(frn_now(), &fh); if (fn >= 0) frn_etr_frame(fn, (uint32_t)fh); }
+        { uint64_t fh; int fn = env->board->frames_final(frn_now(), &fh); if (fn >= 0) frn_etr_frame(fn, (uint32_t)fh); }
         etr_flush(); fflush(NULL); exit(0);
     }
 }
@@ -2871,7 +2871,7 @@ static inline __attribute__((always_inline)) void frn_frames_step(void)
         if (unlikely(frn_maxinsn < 0)) { const char *m = getenv("FRN_MAXINSN"); frn_maxinsn = m ? strtol(m, NULL, 0) : 0; }
         if (frn_maxinsn && frn_ic >= frn_maxinsn) { fprintf(stderr, "[frn] FRN_MAXINSN reached at %ld\n", frn_ic);
                                                       frn_endstate_dump(); exit(0); }
-        uint64_t fh; int fn = k10d_frames_tick(frn_now(), &fh);
+        uint64_t fh; int fn = frn_main_env_p && frn_main_env_p->board ? frn_main_env_p->board->frames_tick(frn_now(), &fh) : -1;
         if (fn >= 0) frn_etr_frame(fn, (uint32_t)fh);
     }
 }

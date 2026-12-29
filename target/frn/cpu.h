@@ -164,7 +164,6 @@ static inline void frn_unpack_ps(CPUFRNState *env, uint32_t ps)
 
 
 /* defined in hw/frn/k10d.c, used by target/frn/op_helper.c */
-unsigned k10d_sd_led_ons(void);                     /* times the SD access LED (0x5000010E bit 0) turned on */
 
 /* defined in target/frn/op_helper.c, used by hw/frn/k10d.c */
 int64_t frn_clock_ns(void);                         /* the machine's emulated time base, ns */

@@ -50,6 +50,14 @@ typedef struct FrnBoard {
      * much time, one instruction at a time with frn_cpu_take_irq + frn_cpu_exec (lean: FRN_JIT=1) */
     void (*run_others)(CPUFRNState *main, int insns, int lean);
 
+    /* FRN_INPUT: press or release a button by name (false: no such button); led=K counts led_ons */
+    bool (*key)(const char *name, bool down);
+    unsigned (*led_ons)(void);
+    /* FRN_FRAMES: sample the screen at emulated time ic (frames_final: the one showing at exit); returns the
+     * new frame's number, or -1 if nothing changed, and its hash */
+    int (*frames_tick)(long ic, uint64_t *hash);
+    int (*frames_final)(long ic, uint64_t *hash);
+
     /* FRN_ENDSTATE, after the main CPU: the board's other CPUs (frn_dump_cpu) and a hash of each of its
      * memories (frn_hash_bytes), one "name=hash" line each, so two runs can be compared */
     void (*dump_state)(FILE *f);
@@ -62,6 +70,10 @@ void frn_set_windows(CPUFRNState *env, const FrnMemWindow *w, int n);
 
 /* Where diagnostic device output goes: the FRN_TRACE file if one is open, else stderr. */
 FILE *frn_trace_out(void);
+
+/* The firmware's RTOS current-task variable (a halfword): the call clock, FRN_INPUT idle= and the etrace task
+ * watch default to it. Set by the board before the CPU runs; FRN_INPUT_TASKVAR overrides. */
+void frn_set_rtos_taskvar(uint32_t a);
 
 /* One instruction on a CPU other than the main one: take its pending interrupt request (ext_irq_vec /
  * ext_irq_level, at an instruction boundary), then execute one instruction (lean: the FRN_JIT executor). */

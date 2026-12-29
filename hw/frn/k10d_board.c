@@ -13,6 +13,7 @@
 #include "hw/frn/k10d_companion.h"
 #include "hw/frn/k10d_prime_irq.h"
 #include "hw/frn/k10d_link.h"
+#include "hw/frn/k10d_display.h"
 #include "accel/tcg/cpu-ldst.h"
 
 /* one instruction of device time: image-processor and capture engine countdowns, the timed companion-CPU
@@ -271,6 +272,7 @@ static void k10d_run_others(CPUFRNState *main, int insns, int lean)
         for (owed += insns; owed >= ratio; owed -= ratio) k10d_companion_step(c, &pclog, 0);
 }
 
+
 /* FRN_ENDSTATE: the companion CPU and every host-backed memory, in the order the dump has always used */
 extern uint8_t *k10d_host_lowram, *k10d_host_rom, *k10d_host_rom_hi, *k10d_host_sdram, *k10d_host_wram;
 extern uint32_t k10d_sdram_size;
@@ -296,6 +298,10 @@ const FrnBoard k10d_board = {
     .bus_read = k10d_bus_read,
     .main_powered = k10d_main_powered,
     .run_others = k10d_run_others,
+    .key = k10d_key_inject,
+    .led_ons = k10d_sd_led_ons,
+    .frames_tick = k10d_frames_tick,
+    .frames_final = k10d_frames_final,
     .bus_write = k10d_bus_write,
     .dump_state = k10d_dump_state,
 };
