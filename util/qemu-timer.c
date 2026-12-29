@@ -326,7 +326,23 @@ int qemu_timeout_ns_to_ms(int64_t ns)
  */
 int qemu_poll_ns(GPollFD *fds, guint nfds, int64_t timeout)
 {
-#ifdef CONFIG_PPOLL
+#ifdef __EMSCRIPTEN__
+    /* Under Emscripten pthreads, poll() is proxied to the browser main thread and that proxied call
+     * aborts under Asyncify; ppoll is unimplemented and returns at once, so the main loop used to
+     * spin and starve the vCPU. In the browser no fd-driven I/O is used (no sockets or chardevs),
+     * so report no fd events and just wait up to 1 ms in this worker; timers still fire through the
+     * timeout and bottom halves are dispatched independently of fd readiness. */
+    for (guint i = 0; i < nfds; i++) {
+        fds[i].revents = 0;
+    }
+    if (timeout != 0) {
+        int64_t us = timeout < 0 ? 1000 : MIN(timeout / 1000, 1000);
+        if (us > 0) {
+            usleep(us);
+        }
+    }
+    return 0;
+#elif defined(CONFIG_PPOLL)
     if (timeout < 0) {
         return ppoll((struct pollfd *)fds, nfds, NULL, NULL);
     } else {

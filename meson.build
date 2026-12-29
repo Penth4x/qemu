@@ -2632,7 +2632,9 @@ config_host_data.set('CONFIG_POSIX_MEMALIGN', cc.has_function('posix_memalign', 
 config_host_data.set('CONFIG_ALIGNED_MALLOC', cc.has_function('_aligned_malloc'))
 config_host_data.set('CONFIG_VALLOC', cc.has_function('valloc'))
 config_host_data.set('CONFIG_MEMALIGN', cc.has_function('memalign'))
-config_host_data.set('CONFIG_PPOLL', cc.has_function('ppoll'))
+# Emscripten declares ppoll() but its syscall is unimplemented: every call fails at once, so the
+# main loop spins (logging "unsupported syscall" each time) and starves the vCPU. Use poll() there.
+config_host_data.set('CONFIG_PPOLL', cc.has_function('ppoll') and host_os != 'emscripten')
 config_host_data.set('CONFIG_PREADV', cc.has_function('preadv', prefix: '#include <sys/uio.h>'))
 config_host_data.set('CONFIG_PTHREAD_FCHDIR_NP', cc.has_function('pthread_fchdir_np'))
 config_host_data.set('CONFIG_SENDFILE', cc.has_function('sendfile'))
