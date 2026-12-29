@@ -263,6 +263,27 @@ static inline const uint8_t *frn_host(CPUFRNState *e, uint32_t a, unsigned n)
     }
     return NULL;
 }
+void frn_set_windows(CPUFRNState *e, const FrnMemWindow *w, int n)
+{
+    assert(n <= FRN_MAX_WIN);
+    e->nwin = n;
+    e->flash16_win = 0;
+    for (int i = 0; i < n; i++) {
+        e->win[i] = w[i];
+        if ((w[i].flags & FRN_WIN_FLASH16) && !e->flash16_win) e->flash16_win = i + 1;
+    }
+}
+/* inside the flash window (cpu.h FRN_WIN_FLASH16), whatever its mode */
+static inline int frn_in_flash16(CPUFRNState *e, uint32_t a)
+{
+    return e->flash16_win && a - e->win[e->flash16_win - 1].base < e->win[e->flash16_win - 1].span;
+}
+/* the flash is out of ROM (read-array) mode: command / status / CFI */
+static inline int frn_flash16_cmd_mode(CPUFRNState *e)
+{
+    const FrnMemWindow *w = &e->win[e->flash16_win - 1];
+    return w->romd && !memory_region_is_romd(w->romd);
+}
 static inline uint32_t frn_ld16(CPUFRNState *e, uint32_t a)
 {
     const uint8_t *h = frn_host(e, a, 2);
@@ -324,6 +345,7 @@ static void frn_timer_reg_written(CPUFRNState *e);
 #define FRN_WATCH_MAX 32
 static int      frn_tr_ready;
 static FILE    *frn_tr_out;
+FILE *frn_trace_out(void) { return frn_tr_out ? frn_tr_out : stderr; }
 static int      frn_tr_irq;
 static uint32_t frn_tr_watch[FRN_WATCH_MAX];
 static int      frn_tr_watch_n;
@@ -1037,68 +1059,6 @@ static int frn_force_lookup(uint32_t a, uint32_t *out)
     return 0;
 }
 
-/* --- Black-box DSP: CPUCOM SPI/CSIO at 0x5c004040(status)/0x5c004043(data) ----
- * The Cmd:04 handshake is a full-duplex SPI transfer (cpucom_spi_xfer 0x10465958):
- * firmware writes a TX byte to the data reg then reads the simultaneous RX byte;
- * the status reg bit10(0x400)=BUSY is polled until clear. The regs are in the
- * 0x5c block (RAM-backed -> read 0 -> all-zero reply -> validation times out). This
- * models the DSP: never-busy status, and a per-byte response stream. The firmware
- * sends [Cmd][Size][data...] and reads [resp0][InSize][data...]; discover the reply
- * that makes the transfer validate (result 0) empirically via FRN_SPI_REPLY. */
-#define SPI_STATUS 0x5c004040u
-#define SPI_DATA   0x5c004043u
-static uint8_t frn_spi_reply[64]; static int frn_spi_reply_len = -1;
-static int frn_spi_pos = 0; static int frn_spi_on = 0;
-static int frn_spi_busy = 0;   /* pulses 1 after a start, cleared on next status read */
-/* TX capture: the firmware writes [Cmd][OutSize][data...] to SPI_DATA. Record it so
- * the reply can be selected PER-COMMAND (the DSP answers Cmd:01 differently from
- * Cmd:04). frn_spi_tx[0]=Cmd, [1]=OutSize, [2..]=data. Reset on txn start. */
-static uint8_t frn_spi_tx[64]; static int frn_spi_txlen = 0;
-/* Per-command reply for Cmd:01 (the periodic DSP status poll). The full-duplex RX
- * stream is [ack][in-size][payload...]. The flat default stub returns ack=0x01 then
- * 0xff fill -> in-size reads 0xff -> firmware clamps it to 0 (sentinel) -> empty
- * payload -> the type-1 response handler never gets DSP status -> the poll repeats
- * forever and boot never advances past DSP init. So Cmd:01 MUST get a real in-size
- * (!=0xff) plus that many real payload bytes. Values are handler-defined (RAM vtable,
- * not statically known) -> probe via FRN_SPI_R01 (hex bytes, full RX stream incl. the
- * leading ack + in-size). Default: ack=01, in-size=04, payload a1 a2 a3 a4 (probe). */
-static uint8_t frn_spi_r01[64]; static int frn_spi_r01_len = -1;
-static uint8_t frn_hs_reqprev = 0, frn_hs_pendack = 0; static int frn_hs_busy[3];  /* 0x50000106 handshake: req edges -> ack pulse */
-static void frn_spi_init(void)
-{
-    if (frn_spi_reply_len >= 0) return;
-    frn_spi_reply_len = 0;
-    const char *s = getenv("FRN_SPI_REPLY");
-    /* The DSP/companion chip is ALWAYS physically present on the camera, so its
-     * CPUCOM reply is permanent model behavior — not opt-in. Default ON (opt out
-     * with FRN_NO_DSP for A/B testing). FRN_SPI_REPLY still overrides the reply
-     * bytes. Without it, default to a single 0x01 ack (the known-good handshake
-     * value) so the Cmd:04 transfer returns In Size:5 and POST passes. */
-    frn_spi_on = (getenv("FRN_NO_DSP") == NULL);
-    while (s && *s && frn_spi_reply_len < 64) {
-        while (*s==' '||*s==',') s++;
-        if (!*s) break;
-        char buf[3]={0}; int n=0; while (n<2 && isxdigit((unsigned char)*s)) buf[n++]=*s++;
-        if (!n) break;
-        frn_spi_reply[frn_spi_reply_len++] = (uint8_t)strtoul(buf,NULL,16);
-    }
-    if (frn_spi_reply_len == 0) { frn_spi_reply[0] = 0x01; frn_spi_reply_len = 1; }
-    /* Cmd:01 per-command reply (full RX stream): FRN_SPI_R01, else default probe. */
-    frn_spi_r01_len = 0;
-    const char *s1 = getenv("FRN_SPI_R01");
-    while (s1 && *s1 && frn_spi_r01_len < 64) {
-        while (*s1==' '||*s1==',') s1++;
-        if (!*s1) break;
-        char buf[3]={0}; int n=0; while (n<2 && isxdigit((unsigned char)*s1)) buf[n++]=*s1++;
-        if (!n) break;
-        frn_spi_r01[frn_spi_r01_len++] = (uint8_t)strtoul(buf,NULL,16);
-    }
-    if (frn_spi_r01_len == 0) {
-        static const uint8_t def01[] = { 0x01, 0x04, 0xa1, 0xa2, 0xa3, 0xa4 };
-        memcpy(frn_spi_r01, def01, sizeof def01); frn_spi_r01_len = sizeof def01;
-    }
-}
-
 /* --- Full execution + memory trace (FRN_FT) --------------------------------
  * Windowed by instruction count so volume stays sane. Set:
  *   FRN_FT=path          output file (default stderr)
@@ -1524,7 +1484,7 @@ static uint32_t frn_flash_dev_rd(CPUFRNState *e, uint32_t a, int w)
 }
 #define ETR_RD(W) static inline uint32_t rd##W(CPUFRNState *e, uint32_t a) { \
     if (!etr_nest) a &= ~(uint32_t)(W / 8 - 1); \
-    etr_nest++; uint32_t v = unlikely(a - 0x10000000u < 0x00800000u) && e->board_main && !k10d_flash_array_mode() \
+    etr_nest++; uint32_t v = unlikely(frn_in_flash16(e, a)) && frn_flash16_cmd_mode(e) \
         ? frn_flash_dev_rd(e, a, W) : rd##W##_raw(e, a); etr_nest--; \
     if (unlikely(etr_on > 0) && frn_main_active && !etr_nest) etr_mem(e, 0, W / 8, a, v); \
     return v; }
@@ -1775,114 +1735,14 @@ static inline uint32_t rd8_raw(CPUFRNState *e, uint32_t a)
     ioc_note(e, a, 0, 8, 0);
     if (e->board_main) frn_sdram_cpu(a, 0, 1, e->pc);
     if (!e->board_main) { const uint8_t *h = frn_host(e, a, 1); return h ? h[0] : cpu_ldub_data(e, a); }
-    if (a == 0x5c004023u || a == 0x5c004024u) return 0xffu;      /* serial channel 2 RX (idle bus) */
     /* 0x5c004000..0x5c004007 (CSIO ch0 rear LCD panel SPI) is modeled by hw/frn/k10d_lcd.c. */
 
     frn_ft_mem('R', a, 0, 1);
     frn_ui_check(e, a, 1);
     frn_rd_hist(a);
     frn_rd_watch(e, a);
-    { uint32_t cv; if (((a >> 20) == 0x400u || (a >> 20) == 0x401u) && k10d_cap_read8(a, &cv)) return cv & 0xffu; }
-    /* Black-box DSP GPIO handshake at 0x50000106: the firmware sets bit 0x40 ("byte
-     * ready" req to DSP) and polls bit 0x01 ("DSP ready" ack). Model the DSP acking:
-     * bit 0x01 mirrors bit 0x40 (ack follows req), so the per-byte handshake proceeds. */
-    /* 0x5c005000..0x5c00500f (Fujitsu I2C + Ricoh R2025S RTC) is modeled by hw/frn/k10d_rtc.c. */
-    /* FRN_GPIO107=hex: main-CPU input pins on port 0x50000107, ORed into reads. Bits 0x20 /
-     * 0x80 / 0x40 are the active-low inputs the screen manager reports as status items
-     * 0x2b / 0x2c / 0x2d (flag objects at screen manager +0x68/+0x6c/+0x70); the port is
-     * RAM-backed and reads 0 (= all asserted) without this. Default 0x80: item 0x2c released.
-     * With it asserted, every companion status update sends the mode controller to mode 0
-     * (rear display off) instead of passing keys to the UI. 0x40 is left asserted (with it
-     * released the key messages are not processed). 0x20 is the video-out cable detect, active
-     * low (k10d-firmware-c issue #7: item 0x2b -> event 30/230 -> 0x1048fbb6 programs the
-     * 0x4004xxxx video block, PAL or NTSC by setting 0xaa); the default leaves it asserted, i.e.
-     * the firmware sees a TV cable plugged in -- FRN_GPIO107=a0 is a camera without one.
-     * FRN_GPIO107=0 = old behaviour. */
-    if (a == 0x50000107u) { static int g = -2;
-        if (g == -2) { const char *gv = getenv("FRN_GPIO107"); g = gv ? (int)strtol(gv, NULL, 16) : 0x80; }
-        if (g) return cpu_ldub_data(e, a) | (uint32_t)g; }
-    if (a == 0x50000106u) { frn_spi_init();
-        if (k10d_companion_env) {
-            /* FRN_STRAP_BITS / FRN_RECOVERY_STRAPS containing 3: force bit 3 (the companion's P3.0)
-             * high -- a test override for the boot block's recovery gate, which samples it at reset,
-             * before the companion first drives it (when the main leaves reset after the companion
-             * enables it is not known) */
-            static int s3 = -1;
-            if (s3 < 0) { const char *sb = getenv("FRN_STRAP_BITS");
-                if (!sb && getenv("FRN_RECOVERY_STRAPS")) sb = "36";
-                s3 = sb && strchr(sb, '3'); }
-            return k10d_companion_link_lines(cpu_ldub_data(e, a)) | (s3 ? 0x08u : 0);
-        }
-        if (frn_spi_on) { uint32_t b = cpu_ldub_data(e, a);
-            /* Companion handshake lines (code-derived): the main CPU drives request bits
-             * 0x20/0x40/0x80; the companion answers on 0x01/0x02/0x04. A transfer step is
-             * req up -> wait ack clear, req down -> wait ack set. Line 0x01 is idle clear with a
-             * short busy pulse after request 0x20 falls: the capture task's start-up
-             * (0x10506bc0 -> 0x10466f00, no timeout) waits for 0x01 to be clear, and with the
-             * old inverse-of-request rule it never was. FRN_HS_OLD=1: the old rule for all lines. */
-            static int old = -1; if (old < 0) old = getenv("FRN_HS_OLD") ? 1 : 0;
-            if (old) return (b & 0xf8u) | (((~b) >> 5) & 0x07u);
-            /* Only line 0x01 changes: busy pulse after request 0x20 falls, idle clear.
-             * Lines 0x02/0x04 keep the inverse-of-request rule (boot handshake depends on it). */
-            uint32_t ack = ((~b) >> 5) & 0x06u;
-            if (frn_hs_busy[0] > 0) { ack |= 0x01; frn_hs_busy[0]--; }
-            if (getenv("FRN_HS_DBG")) { static int hn; if (hn++ < 400)
-                fprintf(frn_tr_out ? frn_tr_out : stderr,
-                    "[hsdbg] rd 0x50000106 stored=0x%02x -> ret 0x%02x (busy=%d) pc~0x%08x\n",
-                    b & 0xff, (b & 0xf8u) | ack, frn_hs_busy[0], e->pc); }
-            return (b & 0xf8u) | ack; } }
-    if (a == SPI_DATA) { frn_spi_init();
-        if (frn_spi_on) {
-            /* Select the reply by the captured command byte (frn_spi_tx[0]). Cmd:01 is
-             * the periodic status poll and needs a real in-size + payload; everything
-             * else keeps the flat default (ack 0x01 then 0xff), which the tolerant
-             * Cmd:04 POST accepts. */
-            uint8_t b;
-            uint8_t cmd = (frn_spi_txlen > 0) ? frn_spi_tx[0] : 0xff;
-            /* Companion-CPU model (k10d_cpucom.c) unless a legacy probe is configured. */
-            static int use_model = -1;
-            if (use_model < 0) use_model = k10d_cpucom_enabled() && !getenv("FRN_SPI_INJ")
-                                           && !getenv("FRN_SPI_R01") && !getenv("FRN_SPI_REPLY");
-            if (k10d_companion_env) {
-                b = k10d_companion_link_rx();
-            } else if (use_model) {
-                b = k10d_cpucom_rx(frn_tr_out ? frn_tr_out : stderr);
-            } else if (cmd == 0x01) {
-                /* FRN_SPI_INJ=N:hexbytes[;N:hexbytes...] — answer the N-th Cmd:01 poll (1-based)
-                 * with this full RX stream instead: a message the DSP originates, routed by its
-                 * first byte through the response registry (e.g. 41 09 ... = command 'A'). */
-                static int inj_k = -1, txn = 0; static int inj_n[8], inj_len[8]; static uint8_t inj[8][80];
-                if (inj_k < 0) {
-                    inj_k = 0; const char *q = getenv("FRN_SPI_INJ");
-                    while (q && *q && inj_k < 8) {
-                        inj_n[inj_k] = (int)strtol(q, (char **)&q, 0); if (*q == ':') q++;
-                        inj_len[inj_k] = 0;
-                        while (*q && *q != ';' && inj_len[inj_k] < 80) { while (*q == ' ' || *q == ',') q++;
-                            char hb[3] = {0}; int k = 0; while (k < 2 && isxdigit((unsigned char)*q)) hb[k++] = *q++;
-                            if (!k) break;
-                            inj[inj_k][inj_len[inj_k]++] = (uint8_t)strtoul(hb, NULL, 16); }
-                        inj_k++; if (*q == ';') q++;
-                    }
-                }
-                if (frn_spi_pos == 0) txn++;
-                int hit = -1;
-                for (int k = 0; k < inj_k; k++) if (inj_n[k] == txn) hit = k;
-                if (hit >= 0) {
-                    b = (frn_spi_pos < inj_len[hit]) ? inj[hit][frn_spi_pos] : 0xff;
-                    if (frn_spi_pos == 0) fprintf(frn_tr_out ? frn_tr_out : stderr,
-                        "[spi] injected DSP message on Cmd:01 poll #%d (resp0=0x%02x, %d bytes)\n", txn, inj[hit][0], inj_len[hit]);
-                } else
-                b = (frn_spi_pos < frn_spi_r01_len) ? frn_spi_r01[frn_spi_pos] : 0xff;
-            } else {
-                b = (frn_spi_pos < frn_spi_reply_len) ? frn_spi_reply[frn_spi_pos] : 0xff;
-            }
-            if (getenv("FRN_SPI_LOG")) fprintf(frn_tr_out?frn_tr_out:stderr,
-                "[spi] RX byte[%d]=0x%02x (cmd=0x%02x) pc=0x%08x\n", frn_spi_pos, b, cmd, e->pc);
-            frn_spi_pos++;
-            return b;
-        }
-    }
     { uint32_t fv; if (frn_force_lookup(a, &fv)) return fv & 0xff; }
+    { uint32_t bv; if (e->board && e->board->bus_read(e, a, 1, &bv)) return bv & 0xff; }   /* board devices */
     if (a == 0x4A) return (e->tmr_count >> 8) & 0xff;
     if (a == 0x4B) return e->tmr_count & 0xff;
     /* Debug UART status reg at 0x60: bit3 (0x08) = TX buffer ready/empty. The
@@ -2001,14 +1861,7 @@ static inline void wr8_raw(CPUFRNState *e, uint32_t a, uint32_t v)
     if (e->board_main) frn_sdram_cpu(a, 1, 1, e->pc);
     mmioh_note(e, a, v);
     if (!e->board_main) { frn_wr_watch(e, a, v); cpu_stb_data(e, a, v); return; }
-    if ((a == 0x5c004023u || a == 0x5c004024u)) { static int lg = -1, n; if (lg < 0) lg = getenv("FRN_CH2_LOG") ? 1 : 0;
-        if (lg && n++ < 400) fprintf(stderr, "[ch2] tx 0x%02x (reg %x) pc~0x%08x\n", v & 0xff, a & 0xff, e->pc); }
-
-    if ((a - 0x40020000u) < 0x2000u || (a - 0x400f0000u) < 0x2000u) k10d_img_write8(a, v);   /* converter LUT bytes */
-    if (((a >> 20) == 0x400u || (a >> 20) == 0x401u) && k10d_cap_enabled()) {
-        frn_bus_set_env(e); k10d_cap_set_mem(frn_bus_ld8, frn_bus_st8);
-        k10d_cap_write8(a, v & 0xffu, e->pc, frn_tr_out ? frn_tr_out : stderr);
-    }
+    if (e->board) e->board->bus_write(e, a, 1, v, FRN_BUS_BEFORE_STORE);   /* board devices */
     frn_ft_mem('W', a, v, 1);
     frn_wr_hist(a);
     frn_wr_watch(e, a, v);
@@ -2017,35 +1870,6 @@ static inline void wr8_raw(CPUFRNState *e, uint32_t a, uint32_t v)
         e->dicr_pending = v & 1;
     } else if (a >= 0x48 && a <= 0x4F) {
         frn_timer_reg_written(e);
-    } else if (a == 0x50000106u) {
-        if (k10d_companion_env) {
-            k10d_companion_link_main_write(v & 0xff);
-        } else {
-        /* DSP handshake: a req bit (0x20/0x40/0x80) rising schedules one ack pulse
-         * (req>>5) that the next read of this reg will deliver then consume. */
-        frn_spi_init();
-        if (frn_spi_on) { uint8_t nv = v & 0xff;
-            uint8_t rising = (uint8_t)(nv & 0xe0) & (uint8_t)~frn_hs_reqprev;
-            uint8_t falling = frn_hs_reqprev & (uint8_t)~(nv & 0xe0);
-            frn_hs_pendack |= (uint8_t)((rising >> 5) & 0x07u);
-            for (int k = 0; k < 3; k++) {
-                if (falling & (0x20 << k)) frn_hs_busy[k] = 4;     /* busy pulse after req falls */
-                if (nv & (0x20 << k)) frn_hs_busy[k] = 0;          /* req up: ack clear */
-            }
-            frn_hs_reqprev = nv & 0xe0; }
-        }
-    } else if (a == SPI_DATA) {
-        /* CPUCOM TX byte: record it so the per-command responder can see which
-         * command the firmware is sending. [0]=Cmd, [1]=OutSize, [2..]=data. */
-        frn_spi_init();
-        if (k10d_companion_env) {
-            k10d_companion_link_tx(v & 0xff, e->pc, e->rp, e->icount);
-        } else if (frn_spi_on && frn_spi_txlen < (int)sizeof frn_spi_tx) {
-            frn_spi_tx[frn_spi_txlen++] = v & 0xff;
-            k10d_cpucom_tx(v & 0xff);
-            if (getenv("FRN_SPI_LOG")) fprintf(frn_tr_out ? frn_tr_out : stderr,
-                "[spi] TX byte[%d]=0x%02x pc=0x%08x\n", frn_spi_txlen - 1, v & 0xff, e->pc);
-        }
     } else if (a == 0x61) {
         /* Debug UART TX data reg: capture the firmware's serial output so boot
          * progress / debug banners are visible. Gated by FRN_UART (default on). */
@@ -2053,18 +1877,13 @@ static inline void wr8_raw(CPUFRNState *e, uint32_t a, uint32_t v)
         if (uinit) { fputc(v & 0xff, frn_tr_out ? frn_tr_out : stderr);
                      fflush(frn_tr_out ? frn_tr_out : stderr); }
     }
+    if (e->board) e->board->bus_write(e, a, 1, v, FRN_BUS_AFTER_STORE);   /* board devices */
 }
 static inline uint32_t rd16_raw(CPUFRNState *e, uint32_t a)
 {
     ioc_note(e, a, 0, 16, 0);
     if (e->board_main) frn_sdram_cpu(a, 0, 2, e->pc);
     if (!e->board_main) { const uint8_t *h = frn_host(e, a, 2); return h ? (uint32_t)(h[0] << 8 | h[1]) : cpu_lduw_be_data(e, a); }
-    /* Serial channel 2 at 0x5c004020 (same layout as the companion link at 0x5c004040:
-     * +0 control/status, bit 0x100 start, bit 0x800 transfer done; data +3). The capture
-     * task's start-up (0x1041dc02 -> 0x104115ec) talks to a device on it and busy-waits on
-     * bit 0x800 with no timeout. Model: transfers complete at once (device not identified;
-     * received bytes read 0xff). FRN_CH2_LOG=1 logs the bytes sent. */
-    if (a == 0x5c004020u) return cpu_lduw_be_data(e, a) | 0x0800u;
     /* 0x5c004000..0x5c004007 (CSIO ch0 rear LCD panel SPI) is modeled by hw/frn/k10d_lcd.c. */
 
     if (a < 0x50) return (rd8(e, a) << 8) | rd8(e, a + 1);
@@ -2072,23 +1891,11 @@ static inline uint32_t rd16_raw(CPUFRNState *e, uint32_t a)
     frn_ui_check(e, a, 2);
     frn_rd_hist(a); frn_rd_watch(e, a);
     { uint32_t fv; if (frn_force_lookup(a, &fv)) return fv & 0xffff; }
-    { uint32_t iv; if (k10d_img_read16(a, &iv)) return iv & 0xffff; }   /* image-processor model */
-    { uint32_t cv; if (((a >> 20) == 0x400u || (a >> 20) == 0x401u) && k10d_cap_read16(a, &cv)) return cv & 0xffff; }
+    { uint32_t bv; if (e->board && e->board->bus_read(e, a, 2, &bv)) return bv & 0xffff; }   /* board devices */
     { int ch = frn_tmr_ch(a); if (ch >= 0) {
         uint32_t r = frn_tmr_ctrl_read(e, ch, cpu_lduw_be_data(e, a));
         if (frn_ft_active) fprintf(frn_ft_fp, "  R2 @0x%08x =0x%08x\n", a, r);
         return r; } }
-    if (a == SPI_STATUS) { frn_spi_init();
-        uint32_t r = cpu_lduw_be_data(e, a);
-        if (k10d_companion_env) return (r & ~0x0400u) | (k10d_companion_link_busy() ? 0x0400u : 0);   /* BUSY until the companion clocks */
-        if (frn_spi_on) r &= ~0x0400u;   /* black-box DSP: transfer completes instantly (busy clear) */
-        /* Hold BUSY for N status reads after each start (FRN_SPI_BUSY=N, default 20;
-         * 0 = instant completion). Real transfers take time; while BUSY the firmware
-         * polls its 50 ms timeout timer (FUN_10466234 -> timer channel 0). */
-        { static int hold = -1; if (hold < 0) { const char *h = getenv("FRN_SPI_BUSY"); hold = h ? atoi(h) : 20; }
-          if (frn_spi_on && hold > 0 && frn_spi_busy > 0) {
-              if (frn_spi_busy++ <= hold) r |= 0x0400u; else frn_spi_busy = 0; } }
-        return r; }
     { int bc = frn_btm_ch(a); if (bc >= 0) return frn_btm_read(e, bc, a & 7, cpu_lduw_be_data(e, a)); }
     { uint32_t r = frn_ld16(e, a); frn_rbw_check(e, a, 2, r); return r; }
 }
@@ -2102,11 +1909,10 @@ static inline uint32_t rd32_raw(CPUFRNState *e, uint32_t a)
     fa_mem(a);
     frn_ui_check(e, a, 4);
     frn_rd_hist(a); frn_rd_watch(e, a);
-    { uint32_t iv; if (k10d_img_read32(a, &iv)) return iv; }   /* image-processor model */
-    { uint32_t cv; if (((a >> 20) == 0x400u || (a >> 20) == 0x401u) && k10d_cap_read32(a, &cv)) return cv; }
     { uint32_t fv; if (frn_force_lookup(a, &fv)) {
         if (frn_ft_active) fprintf(frn_ft_fp, "  R4 @0x%08x =0x%08x\n", a, fv);
         return fv; } }
+    { uint32_t bv; if (e->board && e->board->bus_read(e, a, 4, &bv)) return bv; }   /* board devices */
     { uint32_t r = frn_ld32(e, a); frn_rbw_check(e, a, 4, r);
       if (frn_ft_active) fprintf(frn_ft_fp, "  R4 @0x%08x =0x%08x\n", a, r);
       return r; }
@@ -2241,9 +2047,9 @@ static inline void wr16_raw(CPUFRNState *e, uint32_t a, uint32_t v)
     ioc_note(e, a, 1, 16, v);
     if (e->board_main) frn_sdram_cpu(a, 1, 2, e->pc);
     mmioh_note(e, a, v);
-    if (unlikely(a - 0x10000000u < 0x00800000u) && e->board_main) {     /* FRN_FLASH_WRLOG: main flash writes */
+    if (unlikely(frn_in_flash16(e, a))) {     /* FRN_FLASH_WRLOG: writes to the flash */
         static int fl = -1; if (fl < 0) fl = getenv("FRN_FLASH_WRLOG") ? 1 : 0;
-        if (fl) fprintf(stderr, "[flashwr] 0x%06x = 0x%04x pc 0x%08x ic %llu\n", a - 0x10000000u, v & 0xffff, e->pc,
+        if (fl) fprintf(stderr, "[flashwr] 0x%06x = 0x%04x pc 0x%08x ic %llu\n", a - e->win[e->flash16_win - 1].base, v & 0xffff, e->pc,
                         (unsigned long long)e->icount);
     }
     if (!e->board_main) { frn_wr_watch(e, a, v); cpu_stw_be_data(e, a, v); return; }
@@ -2253,31 +2059,12 @@ static inline void wr16_raw(CPUFRNState *e, uint32_t a, uint32_t v)
     cpu_stw_be_data(e, a, v & 0xffff); frn_rbw_mark(a, 2);
     if (a == 0xd64 && (v & 0x8000)) frn_dma_d60_start(e);
     else if ((a == 0xd04 || a == 0xd24 || a == 0xd44) && (v & 0x8000)) frn_gdma_start(e, (int)((a - 0xd04) >> 5), v & 0xffff);
-    if ((a & 0xffff0000u) == 0x40060000u || (a - 0x40020000u) < 0x2000u || (a - 0x400f0000u) < 0x2000u) {   /* image-processor model */
-        frn_bus_set_env(e); k10d_img_set_store(frn_bus_st8); k10d_img_set_load(frn_bus_ld8);
-        k10d_img_write16(a, v & 0xffff, frn_tr_out ? frn_tr_out : stderr, frn_bus_ld16, frn_bus_ld32);
-    } else if (((a >> 20) == 0x400u || (a >> 20) == 0x401u) && k10d_cap_enabled()) {
-        frn_bus_set_env(e); k10d_cap_set_mem(frn_bus_ld8, frn_bus_st8);
-        k10d_cap_write16(a, v & 0xffff, e->pc, frn_tr_out ? frn_tr_out : stderr);
-    }
+    if (e->board) e->board->bus_write(e, a, 2, v, FRN_BUS_AFTER_STORE);   /* board devices */
     { int ch = frn_tmr_ch(a); if (ch >= 0) frn_tmr_ctrl_written(e, ch, v & 0xffff); }
     { int bc = frn_btm_ch(a); if (bc >= 0 && (a & 7) == 6) frn_btm_csr_written(e, bc, v & 0xffff); }
     /* CPUCOM SPI black-box: status write with config bit 0x200 = a new transaction
      * is being set up -> reset the per-byte response position. */
-    if (a == SPI_STATUS) { frn_spi_init(); if (frn_spi_on) {
-        if (v & 0x200) { if (getenv("FRN_SPI_LOG")) fprintf(frn_tr_out?frn_tr_out:stderr,
-                "[spi] txn start (status<-0x%04x) reset pos\n", v & 0xffff);
-            frn_spi_pos = 0; frn_spi_txlen = 0;
-            if (k10d_companion_env) k10d_companion_link_txn_start();
-            else k10d_cpucom_txn_start(frn_tr_out ? frn_tr_out : stderr); }
-        if (v & 0x100) {
-            if (k10d_companion_env) k10d_companion_link_clock();
-            else frn_spi_busy = 1;   /* bit8 start -> transfer in progress */
-        }
-    } }
 }
-uint64_t frn_lcd_writes;      /* debug: count of LCD-reg writes */
-uint32_t frn_lcd_scanout;     /* debug: scanout base once programmed */
 static inline void wr32_raw(CPUFRNState *e, uint32_t a, uint32_t v)
 {
     ioc_note(e, a, 1, 32, v);
@@ -2285,27 +2072,12 @@ static inline void wr32_raw(CPUFRNState *e, uint32_t a, uint32_t v)
     mmioh_note(e, a, v);
     if (!e->board_main) { frn_wr_watch(e, a, v); cpu_stl_be_data(e, a, v); return; }
     /* the main flash chip (hw/frn/k10d.c) has a 16-bit bus: a word store is two bus cycles */
-    if (a - 0x10000000u < 0x00800000u) { wr16_raw(e, a, v >> 16); wr16_raw(e, a + 2, v & 0xffff); return; }
+    if (frn_in_flash16(e, a)) { wr16_raw(e, a, v >> 16); wr16_raw(e, a + 2, v & 0xffff); return; }   /* 16-bit bus */
     if (a < 0x50) { wr8(e, a, v >> 24); wr8(e, a + 1, v >> 16);
                     wr8(e, a + 2, v >> 8); wr8(e, a + 3, v); return; }
     frn_ft_mem('W', a, v, 4);
     frn_wr_hist(a); frn_wr_watch(e, a, v);
-    if ((a & 0xffff0000u) == 0x40060000u || (a - 0x40020000u) < 0x2000u || (a - 0x400f0000u) < 0x2000u) {   /* image-processor model: two halfwords */
-        frn_bus_set_env(e); k10d_img_set_store(frn_bus_st8); k10d_img_set_load(frn_bus_ld8);
-        k10d_img_write16(a, v >> 16, frn_tr_out ? frn_tr_out : stderr, frn_bus_ld16, frn_bus_ld32);
-        k10d_img_write16(a + 2, v & 0xffff, frn_tr_out ? frn_tr_out : stderr, frn_bus_ld16, frn_bus_ld32);
-    } else if (((a >> 20) == 0x400u || (a >> 20) == 0x401u) && k10d_cap_enabled()) {
-        frn_bus_set_env(e); k10d_cap_set_mem(frn_bus_ld8, frn_bus_st8);
-        k10d_cap_write32(a, v, e->pc, frn_tr_out ? frn_tr_out : stderr);
-    }
-    if (a >= 0x40100000 && a < 0x40101000) {
-        frn_lcd_writes++;
-        if (a == 0x40100800 && v && !frn_lcd_scanout) {
-            frn_lcd_scanout = v;
-            fprintf(stderr, "[LCD] *** scanout base programmed: 0x40100800 <- %08x (lcd_writes=%llu) ***\n",
-                    v, (unsigned long long)frn_lcd_writes);
-        }
-    }
+    if (e->board) e->board->bus_write(e, a, 4, v, FRN_BUS_BEFORE_STORE);   /* board devices */
     cpu_stl_be_data(e, a, v); frn_rbw_mark(a, 4);
 }
 

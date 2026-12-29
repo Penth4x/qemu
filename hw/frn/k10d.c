@@ -1582,12 +1582,13 @@ static void k10d_init(MachineState *machine)
     cpu->env.board = &k10d_board;
     /* the interpreter's direct memory, tried in this order: SDRAM (aliased above the backed size), the
      * flash (direct only in read-array mode), the plain upper ROM, work RAM; and the on-chip registers */
-    cpu->env.win[0] = (FrnMemWindow){ K10D_SDRAM_BASE, K10D_SDRAM_SIZE, k10d_sdram_size, k10d_host_sdram, NULL };
-    cpu->env.win[1] = (FrnMemWindow){ K10D_ROM_BASE, K10D_FLASH_SIZE, K10D_FLASH_SIZE, k10d_host_rom, k10d_flash_mr };
-    cpu->env.win[2] = (FrnMemWindow){ K10D_ROM_BASE + K10D_FLASH_SIZE, K10D_ROM_SIZE / 2, K10D_ROM_SIZE / 2,
-                                      k10d_host_rom_hi, NULL };
-    cpu->env.win[3] = (FrnMemWindow){ K10D_WRAM_BASE, K10D_WRAM_SIZE, K10D_WRAM_SIZE, k10d_host_wram, NULL };
-    cpu->env.nwin = 4;
+    const FrnMemWindow win[] = {
+        { K10D_SDRAM_BASE, K10D_SDRAM_SIZE, k10d_sdram_size, k10d_host_sdram, NULL, 0 },
+        { K10D_ROM_BASE, K10D_FLASH_SIZE, K10D_FLASH_SIZE, k10d_host_rom, k10d_flash_mr, FRN_WIN_FLASH16 },
+        { K10D_ROM_BASE + K10D_FLASH_SIZE, K10D_ROM_SIZE / 2, K10D_ROM_SIZE / 2, k10d_host_rom_hi, NULL, 0 },
+        { K10D_WRAM_BASE, K10D_WRAM_SIZE, K10D_WRAM_SIZE, k10d_host_wram, NULL, 0 },
+    };
+    frn_set_windows(&cpu->env, win, ARRAY_SIZE(win));
     cpu->env.onchip_host = k10d_host_lowram;
     cpu->env.code_lo = K10D_ROM_BASE;
     cpu->env.code_hi = K10D_ROM_BASE + K10D_ROM_SIZE;

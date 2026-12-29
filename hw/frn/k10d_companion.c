@@ -34,6 +34,7 @@
 #include "system/memory.h"
 #include "cpu.h"
 #include "k10d_companion.h"
+#include "target/frn/board.h"
 #include "k10d_sound.h"
 #include "hw/frn/frn_env.h"   /* last: caches every getenv */
 
@@ -1389,13 +1390,12 @@ void k10d_companion_init(const char *cpu_type, const uint8_t *image, size_t imag
     env->code_lo = SUB_FLASH_BASE;
     env->code_hi = code_end;
     /* the interpreter's direct memory: RAM, the flash (direct only in ROM mode), the extra code ROM */
-    env->win[0] = (FrnMemWindow){ K10D_COMP_RAM_BASE, K10D_COMP_RAM_SIZE, K10D_COMP_RAM_SIZE, k10d_comp_ram_host, NULL };
-    env->win[1] = (FrnMemWindow){ K10D_COMP_FLASH_BASE, K10D_COMP_FLASH_SIZE, K10D_COMP_FLASH_SIZE,
-                                  k10d_comp_flash_host, k10d_comp_flash_mr };
-    env->nwin = 2;
-    if (k10d_comp_xrom_size)
-        env->win[env->nwin++] = (FrnMemWindow){ K10D_COMP_XROM_BASE, k10d_comp_xrom_size, k10d_comp_xrom_size,
-                                                k10d_comp_xrom_host, NULL };
+    FrnMemWindow win[3] = {
+        { K10D_COMP_RAM_BASE, K10D_COMP_RAM_SIZE, K10D_COMP_RAM_SIZE, k10d_comp_ram_host, NULL, 0 },
+        { K10D_COMP_FLASH_BASE, K10D_COMP_FLASH_SIZE, K10D_COMP_FLASH_SIZE, k10d_comp_flash_host, k10d_comp_flash_mr, 0 },
+        { K10D_COMP_XROM_BASE, k10d_comp_xrom_size, k10d_comp_xrom_size, k10d_comp_xrom_host, NULL, 0 },
+    };
+    frn_set_windows(env, win, k10d_comp_xrom_size ? 3 : 2);
     object_property_set_link(obj, "memory", OBJECT(&sub_root), &error_fatal);
     object_property_set_bool(obj, "start-powered-off", true, &error_fatal);
     qdev_realize(DEVICE(obj), NULL, &error_fatal);

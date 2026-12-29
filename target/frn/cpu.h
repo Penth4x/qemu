@@ -25,8 +25,14 @@ typedef struct FrnMemWindow {
     uint32_t base, span, size;
     uint8_t *host;
     MemoryRegion *romd;
+    uint32_t flags;
 } FrnMemWindow;
 #define FRN_MAX_WIN 4
+/* The window is a ROM device (romd) on a 16-bit bus -- a flash chip: while it is out of ROM mode the CPU reads
+ * it through the address space, because leaving ROM mode flushes the softmmu TLB only when the CPU next leaves
+ * its execution loop, and a stale ROM page would hide the chip's status; and a 32-bit store reaches it as two
+ * 16-bit ones. */
+#define FRN_WIN_FLASH16 (1u << 0)
 
 #define FRN_NGPR 16          /* r0..r15 ; r15 is the active (banked) stack ptr */
 
@@ -96,8 +102,9 @@ typedef struct CPUArchState {
     struct {} end_reset_fields;
     bool board_main;             /* the K10D main CPU: runs the built-in main-board model */
     const struct FrnBoard *board; /* the machine around this CPU (board.h); NULL: instructions only */
-    FrnMemWindow win[FRN_MAX_WIN]; /* this CPU's direct memory, set by the board */
+    FrnMemWindow win[FRN_MAX_WIN]; /* this CPU's direct memory, set by the board (frn_set_windows) */
     int nwin;
+    int flash16_win;             /* 1 + index of the FRN_WIN_FLASH16 window, 0 = none */
     uint8_t *onchip_host;        /* the FR60 on-chip register block (ICR etc.) as plain RAM, or NULL */
     uint32_t code_lo, code_hi;   /* valid interrupt / INT handler addresses [lo, hi) */
     bool reset_state_set;        /* CPU reset loads reset_pc / reset_tbr (else they stay 0) */

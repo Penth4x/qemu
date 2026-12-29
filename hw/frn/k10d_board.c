@@ -12,6 +12,8 @@
 #include "hw/frn/k10d_sd.h"
 #include "hw/frn/k10d_companion.h"
 #include "hw/frn/k10d_prime_irq.h"
+#include "hw/frn/k10d_link.h"
+#include "accel/tcg/cpu-ldst.h"
 
 /* one instruction of device time: image-processor and capture engine countdowns, the timed companion-CPU
  * messages, and the opt-in USB socket / SD card-eject polls */
@@ -125,6 +127,98 @@ static void k10d_irq_taken(CPUFRNState *e, int src)
     if (src == KI_SUBCPU) subcpu_rel_irq = 0;
 }
 
+/*
+ * The main CPU's bus outside its direct windows (board.h bus_read / bus_write): the image processor and
+ * capture blocks, serial channel 2, the GPIO input port, the LCD scanout register (logged), and the companion
+ * link (hw/frn/k10d_link.c).
+ */
+static uint64_t k10d_lcd_writes;      /* debug: count of LCD-reg writes */
+static uint32_t k10d_lcd_scanout;     /* debug: scanout base once programmed */
+
+static bool k10d_bus_read(CPUFRNState *e, uint32_t a, int size, uint32_t *v)
+{
+    switch (size) {
+    case 1:
+        if (a == 0x5c004023u || a == 0x5c004024u) { *v = 0xffu; return true; }   /* serial channel 2 RX (idle bus) */
+        { uint32_t cv; if (((a >> 20) == 0x400u || (a >> 20) == 0x401u) && k10d_cap_read8(a, &cv)) { *v = cv & 0xffu; return true; } }
+        /* Black-box DSP GPIO handshake at 0x50000106: the firmware sets bit 0x40 ("byte
+         * ready" req to DSP) and polls bit 0x01 ("DSP ready" ack). Model the DSP acking:
+         * bit 0x01 mirrors bit 0x40 (ack follows req), so the per-byte handshake proceeds. */
+        /* 0x5c005000..0x5c00500f (Fujitsu I2C + Ricoh R2025S RTC) is modeled by hw/frn/k10d_rtc.c. */
+        /* FRN_GPIO107=hex: main-CPU input pins on port 0x50000107, ORed into reads. Bits 0x20 /
+         * 0x80 / 0x40 are the active-low inputs the screen manager reports as status items
+         * 0x2b / 0x2c / 0x2d (flag objects at screen manager +0x68/+0x6c/+0x70); the port is
+         * RAM-backed and reads 0 (= all asserted) without this. Default 0x80: item 0x2c released.
+         * With it asserted, every companion status update sends the mode controller to mode 0
+         * (rear display off) instead of passing keys to the UI. 0x40 is left asserted (with it
+         * released the key messages are not processed). 0x20 is the video-out cable detect, active
+         * low (k10d-firmware-c issue #7: item 0x2b -> event 30/230 -> 0x1048fbb6 programs the
+         * 0x4004xxxx video block, PAL or NTSC by setting 0xaa); the default leaves it asserted, i.e.
+         * the firmware sees a TV cable plugged in -- FRN_GPIO107=a0 is a camera without one.
+         * FRN_GPIO107=0 = old behaviour. */
+        if (a == 0x50000107u) { static int g = -2;
+            if (g == -2) { const char *gv = getenv("FRN_GPIO107"); g = gv ? (int)strtol(gv, NULL, 16) : 0x80; }
+            if (g) { *v = cpu_ldub_data(e, a) | (uint32_t)g; return true; } }
+        return k10d_link_read8(e, a, v);
+    case 2:
+        /* Serial channel 2 at 0x5c004020 (same layout as the companion link at 0x5c004040:
+         * +0 control/status, bit 0x100 start, bit 0x800 transfer done; data +3). The capture
+         * task's start-up (0x1041dc02 -> 0x104115ec) talks to a device on it and busy-waits on
+         * bit 0x800 with no timeout. Model: transfers complete at once (device not identified;
+         * received bytes read 0xff). FRN_CH2_LOG=1 logs the bytes sent. */
+        if (a == 0x5c004020u) { *v = cpu_lduw_be_data(e, a) | 0x0800u; return true; }
+        { uint32_t iv; if (k10d_img_read16(a, &iv)) { *v = iv & 0xffff; return true; } }   /* image-processor model */
+        { uint32_t cv; if (((a >> 20) == 0x400u || (a >> 20) == 0x401u) && k10d_cap_read16(a, &cv)) { *v = cv & 0xffff; return true; } }
+        return k10d_link_read16(e, a, v);
+    case 4:
+        { uint32_t iv; if (k10d_img_read32(a, &iv)) { *v = iv; return true; } }   /* image-processor model */
+        { uint32_t cv; if (((a >> 20) == 0x400u || (a >> 20) == 0x401u) && k10d_cap_read32(a, &cv)) { *v = cv; return true; } }
+        return false;
+    }
+    return false;
+}
+
+static void k10d_bus_write(CPUFRNState *e, uint32_t a, int size, uint32_t v, int phase)
+{
+    if (size == 1 && phase == FRN_BUS_BEFORE_STORE) {
+        if ((a == 0x5c004023u || a == 0x5c004024u)) { static int lg = -1, n; if (lg < 0) lg = getenv("FRN_CH2_LOG") ? 1 : 0;
+            if (lg && n++ < 400) fprintf(stderr, "[ch2] tx 0x%02x (reg %x) pc~0x%08x\n", v & 0xff, a & 0xff, e->pc); }
+        if ((a - 0x40020000u) < 0x2000u || (a - 0x400f0000u) < 0x2000u) k10d_img_write8(a, v);   /* converter LUT bytes */
+        if (((a >> 20) == 0x400u || (a >> 20) == 0x401u) && k10d_cap_enabled()) {
+            frn_bus_set_env(e); k10d_cap_set_mem(frn_bus_ld8, frn_bus_st8);
+            k10d_cap_write8(a, v & 0xffu, e->pc, frn_trace_out());
+        }
+    } else if (size == 1 && phase == FRN_BUS_AFTER_STORE) {
+        k10d_link_write8(e, a, v);
+    } else if (size == 2 && phase == FRN_BUS_AFTER_STORE) {
+        if ((a & 0xffff0000u) == 0x40060000u || (a - 0x40020000u) < 0x2000u || (a - 0x400f0000u) < 0x2000u) {   /* image-processor model */
+            frn_bus_set_env(e); k10d_img_set_store(frn_bus_st8); k10d_img_set_load(frn_bus_ld8);
+            k10d_img_write16(a, v & 0xffff, frn_trace_out(), frn_bus_ld16, frn_bus_ld32);
+        } else if (((a >> 20) == 0x400u || (a >> 20) == 0x401u) && k10d_cap_enabled()) {
+            frn_bus_set_env(e); k10d_cap_set_mem(frn_bus_ld8, frn_bus_st8);
+            k10d_cap_write16(a, v & 0xffff, e->pc, frn_trace_out());
+        }
+        k10d_link_write16(e, a, v);
+    } else if (size == 4 && phase == FRN_BUS_BEFORE_STORE) {
+        if ((a & 0xffff0000u) == 0x40060000u || (a - 0x40020000u) < 0x2000u || (a - 0x400f0000u) < 0x2000u) {   /* image-processor model: two halfwords */
+            frn_bus_set_env(e); k10d_img_set_store(frn_bus_st8); k10d_img_set_load(frn_bus_ld8);
+            k10d_img_write16(a, v >> 16, frn_trace_out(), frn_bus_ld16, frn_bus_ld32);
+            k10d_img_write16(a + 2, v & 0xffff, frn_trace_out(), frn_bus_ld16, frn_bus_ld32);
+        } else if (((a >> 20) == 0x400u || (a >> 20) == 0x401u) && k10d_cap_enabled()) {
+            frn_bus_set_env(e); k10d_cap_set_mem(frn_bus_ld8, frn_bus_st8);
+            k10d_cap_write32(a, v, e->pc, frn_trace_out());
+        }
+        if (a >= 0x40100000 && a < 0x40101000) {
+            k10d_lcd_writes++;
+            if (a == 0x40100800 && v && !k10d_lcd_scanout) {
+                k10d_lcd_scanout = v;
+                fprintf(stderr, "[LCD] *** scanout base programmed: 0x40100800 <- %08x (lcd_writes=%llu) ***\n",
+                        v, (unsigned long long)k10d_lcd_writes);
+            }
+        }
+    }
+}
+
 /* FRN_ENDSTATE: the companion CPU and every host-backed memory, in the order the dump has always used */
 extern uint8_t *k10d_host_lowram, *k10d_host_rom, *k10d_host_rom_hi, *k10d_host_sdram, *k10d_host_wram;
 extern uint32_t k10d_sdram_size;
@@ -147,5 +241,7 @@ const FrnBoard k10d_board = {
     .n_irq = KI_N,
     .irq_poll = k10d_irq_poll,
     .irq_taken = k10d_irq_taken,
+    .bus_read = k10d_bus_read,
+    .bus_write = k10d_bus_write,
     .dump_state = k10d_dump_state,
 };

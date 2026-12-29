@@ -34,10 +34,28 @@ typedef struct FrnBoard {
     /* board source i's request was taken: clear whatever the board latched for it */
     void (*irq_taken)(CPUFRNState *env, int src);
 
+    /*
+     * The main CPU's loads and stores outside its direct windows, after the core's own observers (traces,
+     * watches, FRN_FORCE). bus_read: answer from a board device (true, *v) or leave it to the address space
+     * (false). bus_write is called with FRN_BUS_BEFORE_STORE before the store reaches the address space and
+     * with FRN_BUS_AFTER_STORE after it (8-bit stores get both; 16-bit stores only AFTER; 32-bit stores only
+     * BEFORE -- where the K10D's device models have always run). size is 1, 2 or 4 bytes.
+     */
+    bool (*bus_read)(CPUFRNState *env, uint32_t a, int size, uint32_t *v);
+    void (*bus_write)(CPUFRNState *env, uint32_t a, int size, uint32_t v, int phase);
+
     /* FRN_ENDSTATE, after the main CPU: the board's other CPUs (frn_dump_cpu) and a hash of each of its
      * memories (frn_hash_bytes), one "name=hash" line each, so two runs can be compared */
     void (*dump_state)(FILE *f);
 } FrnBoard;
+
+enum { FRN_BUS_BEFORE_STORE, FRN_BUS_AFTER_STORE };
+
+/* Install a CPU's direct-memory windows (cpu.h FrnMemWindow), tried in the given order. */
+void frn_set_windows(CPUFRNState *env, const FrnMemWindow *w, int n);
+
+/* Where diagnostic device output goes: the FRN_TRACE file if one is open, else stderr. */
+FILE *frn_trace_out(void);
 
 /* FRN_ENDSTATE helpers: a CPU's registers as "<tag> name=value" lines, and the FNV-1a hash of n bytes
  * (0 for NULL). */
