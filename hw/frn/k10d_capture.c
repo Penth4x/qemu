@@ -807,6 +807,13 @@ static int cap_jpg_encode(void)
     c.comp_info[1].v_samp_factor = 1;
     c.comp_info[2].h_samp_factor = 1;
     c.comp_info[2].v_samp_factor = 1;
+    /* Real Body #2 silicon (DA465C14): 0x40030005..06 big-endian DRI emits FF DD + FF D0..D7 */
+    {
+        uint16_t dri = b_rd16(bank_4003, 0x0005u);
+        if (dri > 0) {
+            c.restart_interval = dri;
+        }
+    }
 
     jpeg_start_compress(&c, TRUE);
     k10d_dma_account(K10D_DMA_JPEG, 16.4 * dma_w * dma_h);   /* Body #1: 16.4 ns per input pixel */
