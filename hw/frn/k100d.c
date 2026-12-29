@@ -1,0 +1,184 @@
+/*
+ * Pentax K100D (previous-generation Fujitsu Milbeaut, 6 MP CCD): bring-up board for the v1.02 firmware update
+ * image FWDC156B.BIN, loaded with -bios.
+ *
+ * Measured from the firmware (running it, d363):
+ *   0x10000000  the update image as loaded: the main program in the low 4 MiB, the companion CPU's 256 KiB
+ *               program at image offset 0x400000 (same layout as the K10D's at 0x800000); reset vector at
+ *               image offset 0xFFFFC = 0x100F0000 (the boot block)
+ *   0x80000000  SDRAM (64 MiB; the 256 MiB window aliases)
+ *   0x00000000  FR60 on-chip registers and RAM (the boot block's first stack is 0x42000)
+ *   0x50040000-0x5008ffff, 0x6c000000, 0x70000000  peripherals written during init (not modelled yet)
+ * Everything not modelled reads back what was written (FRN_LOG_UNMAPPED=1 logs each address once).
+ *
+ * Modelled devices:
+ *   0x6c000060/64  a synchronous serial port: the firmware writes a halfword to +4, sets control bits 0|1 and
+ *                  waits, with no timeout, for control bit 2 (transfer done). Transfers complete at once.
+ */
+#include "qemu/osdep.h"
+#include "qemu/error-report.h"
+#include "qapi/error.h"
+#include "hw/core/boards.h"
+#include "hw/core/loader.h"
+#include "system/address-spaces.h"
+#include "system/memory.h"
+#include "accel/tcg/cpu-ldst.h"
+#include "cpu.h"
+#include "target/frn/board.h"
+
+#define K100D_ROM_BASE    0x10000000u
+#define K100D_ROM_SIZE    0x00800000u     /* window; the image is 0x440000 bytes */
+#define K100D_SDRAM_BASE  0x80000000u
+#define K100D_SDRAM_WIN   0x10000000u
+#define K100D_SDRAM_SIZE  0x04000000u     /* 64 MiB, aliased across the window */
+#define K100D_LOW_SIZE    0x01000000u     /* on-chip block, as RAM */
+#define K100D_ENTRY       0x100F0000u     /* reset vector (image offset 0xFFFFC) */
+
+static uint8_t *k100d_host_low, *k100d_host_rom, *k100d_host_sdram;
+
+/* ---- the unmodelled bus: read-your-writes, every address logged once (FRN_LOG_UNMAPPED) ---- */
+static GHashTable *bg_store;     /* addr + 1 -> byte + 1 */
+
+static void bg_log(const char *kind, hwaddr a, uint64_t v, unsigned size)
+{
+    static int on = -1;
+    static GHashTable *seen;
+    if (on < 0) on = getenv("FRN_LOG_UNMAPPED") != NULL;
+    if (!on) return;
+    if (!seen) seen = g_hash_table_new(g_direct_hash, g_direct_equal);
+    if (g_hash_table_contains(seen, GUINT_TO_POINTER((uint32_t)a + 1))) return;
+    g_hash_table_add(seen, GUINT_TO_POINTER((uint32_t)a + 1));
+    fprintf(stderr, "[UNMAPPED %s] 0x%08x = 0x%08x (sz%u) pc~0x%08x\n", kind, (uint32_t)a, (uint32_t)v, size,
+            current_cpu ? FRN_CPU(current_cpu)->env.pc : 0);
+}
+
+static uint64_t bg_read(void *opaque, hwaddr a, unsigned size)
+{
+    uint64_t v = 0;
+    for (unsigned i = 0; i < size; i++) {
+        gpointer p = bg_store ? g_hash_table_lookup(bg_store, GUINT_TO_POINTER((uint32_t)a + i + 1)) : NULL;
+        v = (v << 8) | (p ? (uint8_t)(GPOINTER_TO_UINT(p) - 1) : 0);
+    }
+    bg_log("RD", a, v, size);
+    return v;
+}
+
+static void bg_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
+{
+    if (!bg_store) bg_store = g_hash_table_new(g_direct_hash, g_direct_equal);
+    for (unsigned i = 0; i < size; i++)
+        g_hash_table_insert(bg_store, GUINT_TO_POINTER((uint32_t)a + i + 1),
+                            GUINT_TO_POINTER(((v >> (8 * (size - 1 - i))) & 0xff) + 1));
+    bg_log("WR", a, v, size);
+}
+
+static const MemoryRegionOps bg_ops = {
+    .read = bg_read,
+    .write = bg_write,
+    .endianness = DEVICE_BIG_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 4,
+    .impl.min_access_size = 1,
+    .impl.max_access_size = 4,
+};
+
+/* ---- the board (target/frn/board.h) ---- */
+static void k100d_tick(CPUFRNState *env) { }
+
+static uint32_t k100d_irq_poll(CPUFRNState *env, int lean) { return 0; }
+static void k100d_irq_taken(CPUFRNState *env, int src) { }
+
+static bool k100d_bus_read(CPUFRNState *e, uint32_t a, int size, uint32_t *v)
+{
+    if (size == 2 && a == 0x6c000060u) {     /* serial port control: transfer done (bit 2) at once */
+        *v = cpu_lduw_be_data(e, a) | 0x0004u;
+        return true;
+    }
+    return false;
+}
+static void k100d_bus_write(CPUFRNState *e, uint32_t a, int size, uint32_t v, int phase) { }
+
+static bool k100d_key(const char *name, bool down) { return false; }
+static unsigned k100d_led_ons(void) { return 0; }
+static int k100d_frames(long ic, uint64_t *hash) { return -1; }
+
+static void k100d_dump_state(FILE *f)
+{
+    fprintf(f, "low=%016llx\n", (unsigned long long)frn_hash_bytes(k100d_host_low, K100D_LOW_SIZE));
+    fprintf(f, "sdram=%016llx\n", (unsigned long long)frn_hash_bytes(k100d_host_sdram, K100D_SDRAM_SIZE));
+    fprintf(f, "rom=%016llx\n", (unsigned long long)frn_hash_bytes(k100d_host_rom, K100D_ROM_SIZE));
+}
+
+static const FrnBoard k100d_board = {
+    .name = "k100d",
+    .tick = k100d_tick,
+    .tick_lean = k100d_tick,
+    .n_irq = 0,
+    .irq_poll = k100d_irq_poll,
+    .irq_taken = k100d_irq_taken,
+    .bus_read = k100d_bus_read,
+    .bus_write = k100d_bus_write,
+    .key = k100d_key,
+    .led_ons = k100d_led_ons,
+    .frames_tick = k100d_frames,
+    .frames_final = k100d_frames,
+    .dump_state = k100d_dump_state,
+};
+
+static void k100d_init(MachineState *machine)
+{
+    MemoryRegion *sysmem = get_system_memory();
+    MemoryRegion *bg = g_new(MemoryRegion, 1), *low = g_new(MemoryRegion, 1);
+    MemoryRegion *rom = g_new(MemoryRegion, 1), *sdram = g_new(MemoryRegion, 1);
+    FRNCPU *cpu = FRN_CPU(cpu_create(machine->cpu_type));
+
+    memory_region_init_io(bg, NULL, &bg_ops, NULL, "k100d.unmodelled", 0x100000000ULL);
+    memory_region_add_subregion_overlap(sysmem, 0, bg, -1);
+    memory_region_init_ram(low, NULL, "k100d.low", K100D_LOW_SIZE, &error_fatal);
+    memory_region_add_subregion(sysmem, 0, low);
+    memory_region_init_ram(rom, NULL, "k100d.rom", K100D_ROM_SIZE, &error_fatal);
+    memory_region_add_subregion(sysmem, K100D_ROM_BASE, rom);
+    memory_region_init_ram(sdram, NULL, "k100d.sdram", K100D_SDRAM_SIZE, &error_fatal);
+    memory_region_add_subregion(sysmem, K100D_SDRAM_BASE, sdram);
+    for (uint32_t off = K100D_SDRAM_SIZE; off < K100D_SDRAM_WIN; off += K100D_SDRAM_SIZE) {
+        MemoryRegion *al = g_new(MemoryRegion, 1);
+        memory_region_init_alias(al, NULL, "k100d.sdram.alias", sdram, 0, K100D_SDRAM_SIZE);
+        memory_region_add_subregion(sysmem, K100D_SDRAM_BASE + off, al);
+    }
+    k100d_host_low = memory_region_get_ram_ptr(low);
+    k100d_host_rom = memory_region_get_ram_ptr(rom);
+    k100d_host_sdram = memory_region_get_ram_ptr(sdram);
+    memset(k100d_host_rom, 0xff, K100D_ROM_SIZE);
+
+    if (!machine->firmware) {
+        error_report("k100d: -bios <FWDC156B.BIN> is required");
+        exit(1);
+    }
+    int sz = load_image_size(machine->firmware, k100d_host_rom, K100D_ROM_SIZE);
+    if (sz < 0x00440000) {
+        error_report("k100d: %s: expected the 0x440000-byte update image, got %d bytes", machine->firmware, sz);
+        exit(1);
+    }
+
+    CPUFRNState *env = &cpu->env;
+    env->board_main = true;
+    env->board = &k100d_board;
+    env->code_lo = K100D_ROM_BASE;
+    env->code_hi = K100D_ROM_BASE + K100D_ROM_SIZE;
+    const FrnMemWindow win[] = {
+        { K100D_SDRAM_BASE, K100D_SDRAM_WIN, K100D_SDRAM_SIZE, k100d_host_sdram, NULL, 0 },
+        { K100D_ROM_BASE, K100D_ROM_SIZE, K100D_ROM_SIZE, k100d_host_rom, NULL, 0 },
+    };
+    frn_set_windows(env, win, ARRAY_SIZE(win));
+    env->onchip_host = k100d_host_low;
+    env->pc = getenv("FRN_ENTRY") ? (uint32_t)strtoul(getenv("FRN_ENTRY"), NULL, 16) : K100D_ENTRY;
+}
+
+static void k100d_machine_init(MachineClass *mc)
+{
+    mc->desc = "Pentax K100D (previous-generation Fujitsu Milbeaut, FR) -- bring-up";
+    mc->init = k100d_init;
+    mc->default_cpu_type = TYPE_FRN_CPU;
+}
+
+DEFINE_MACHINE("k100d", k100d_machine_init)

@@ -3,3 +3,8 @@ config FRN_K10D
     default y
     depends on FRN
     select PFLASH_CFI02
+
+config FRN_K100D
+    bool
+    default y
+    depends on FRN
