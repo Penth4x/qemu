@@ -888,11 +888,16 @@ void k10d_companion_tick_lean(void)
  * e-dial -> its switch report byte 7) and channel 1 at 0xB2 (rear e-dial -> byte 8), every switch scan
  * (update_two_counter_deltas, 0x3c043/0x3c044): the change since the last scan divided by 2 is the number of
  * detents turned (an odd count takes its resync path), so a detent is 2 counts here. The counters' quadrature
- * inputs are not modelled; k10d_companion_dial() turns a dial by whole detents. */
+ * inputs are not modelled; k10d_companion_dial() turns a dial by whole detents, + = clockwise (right).
+ * Raw count per clockwise detent: channel 1 (rear) counts DOWN, -2; the program negates it (byte 8 =
+ * -raw), so byte 8 > 0 on clockwise, as measured on Body #2 (rear CW steps the aperture toward f/16).
+ * Channel 0 (front) counts UP, +2, and byte 7 = +raw: inferred from that negation, not yet measured. */
 static uint8_t sub_udc[2];
 void k10d_companion_dial(int dial, int detents)
 {
-    if (dial == 0 || dial == 1) __atomic_add_fetch(&sub_udc[dial], (uint8_t)(2 * detents), __ATOMIC_RELAXED);
+    static const int8_t cw_counts[2] = { +2, -2 };
+    if (dial == 0 || dial == 1)
+        __atomic_add_fetch(&sub_udc[dial], (uint8_t)(cw_counts[dial] * detents), __ATOMIC_RELAXED);
 }
 
 static uint8_t sub_rd8(uint32_t a)
