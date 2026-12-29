@@ -247,38 +247,36 @@ static inline void frn_sdram_cpu(uint32_t a, int wr, unsigned size, uint32_t pc)
     frn_sdram_profile(off, wr, k10d_main_ic());
 }
 
-static inline const uint8_t *frn_host(uint32_t a, unsigned n)
+/* The CPU's direct memory (cpu.h FrnMemWindow): the host bytes for [a, a + n), or NULL if the access must go
+ * through the address space (a device, the flash in command mode, a straddle). */
+static inline const uint8_t *frn_host(CPUFRNState *e, uint32_t a, unsigned n)
 {
-    if (a - 0x80000000u <= 0x10000000u - n) {
-        if (!k10d_host_sdram) return NULL;
-        uint32_t off = a - 0x80000000u;
-        /* SDRAM-controller aliasing: wrap CPU accesses above the real size into [0, size). Straddling
-         * the wrap boundary falls to the slow path (rare). Default 256 MiB size = identity (no wrap). */
-        if (off >= k10d_sdram_size) { off &= (k10d_sdram_size - 1u); if (off + n > k10d_sdram_size) return NULL; }
-        return k10d_host_sdram + off;
+    for (int i = 0; i < e->nwin; i++) {
+        const FrnMemWindow *w = &e->win[i];
+        uint32_t off = a - w->base;
+        if (off <= w->span - n) {
+            if (!w->host || (w->romd && !memory_region_is_romd(w->romd))) return NULL;
+            /* aliasing (the SDRAM controller): wrap into [0, size); straddling the wrap takes the slow path */
+            if (off >= w->size) { off &= w->size - 1u; if (off + n > w->size) return NULL; }
+            return w->host + off;
+        }
     }
-    /* ROM window: the low 8 MiB may be an emulated flash chip (FRN_PFLASH) -- while it is in a
-     * command / status / CFI mode its reads must go through the device, not the backing store */
-    if (a - 0x10000000u <= 0x00800000u - n)
-        return k10d_host_rom && k10d_flash_array_mode() ? k10d_host_rom + (a - 0x10000000u) : NULL;
-    if (a - 0x10800000u <= 0x00800000u - n) return k10d_host_rom_hi ? k10d_host_rom_hi + (a - 0x10800000u) : NULL;
-    if (a - 0x6a000000u <= 0x00100000u - n) return k10d_host_wram ? k10d_host_wram + (a - 0x6a000000u) : NULL;
     return NULL;
 }
 static inline uint32_t frn_ld16(CPUFRNState *e, uint32_t a)
 {
-    const uint8_t *h = frn_host(a, 2);
+    const uint8_t *h = frn_host(e, a, 2);
     return h ? (uint32_t)(h[0] << 8 | h[1]) : cpu_lduw_be_data(e, a);
 }
 static inline uint32_t frn_ld32(CPUFRNState *e, uint32_t a)
 {
-    const uint8_t *h = frn_host(a, 4);
+    const uint8_t *h = frn_host(e, a, 4);
     return h ? ((uint32_t)h[0] << 24 | h[1] << 16 | h[2] << 8 | h[3]) : cpu_ldl_be_data(e, a);
 }
 /* Low-RAM control registers read every instruction (timer 0x4e/0x4f, ICR 0x440-0x47f). */
 static inline uint32_t frn_icr(CPUFRNState *e, uint32_t a)
 {
-    return k10d_host_lowram ? k10d_host_lowram[a] : cpu_ldub_data(e, a);
+    return e->onchip_host ? e->onchip_host[a] : cpu_ldub_data(e, a);
 }
 uint32_t frn_irq_level(CPUFRNState *e, unsigned vec) { return frn_icr(e, 0x440 + (vec - 16)) & 0x1F; }
 /* FR60 on-chip interrupt lines that change only when their device does (event-driven, like the board's
@@ -303,7 +301,7 @@ void frn_bus_set_env(CPUFRNState *env) { frn_bus_env = env; }
 uint32_t frn_bus_ld16(uint32_t a) { return cpu_lduw_be_data(frn_bus_env, a); }
 uint32_t frn_bus_ld32(uint32_t a) { return cpu_ldl_be_data(frn_bus_env, a); }
 void frn_bus_st8(uint32_t a, uint8_t v) { cpu_stb_data(frn_bus_env, a, v); frn_etr_hw(1, a, v); }
-uint8_t frn_bus_ld8(uint32_t a) { const uint8_t *h = frn_host(a, 1); return h ? *h : cpu_ldub_data(frn_bus_env, a); }
+uint8_t frn_bus_ld8(uint32_t a) { const uint8_t *h = frn_host(frn_bus_env, a, 1); return h ? *h : cpu_ldub_data(frn_bus_env, a); }
 
 #define M32 0xffffffffu
 #define FW_BASE 0x10000000u
@@ -1772,23 +1770,11 @@ static inline __attribute__((always_inline)) void ioc_note(CPUFRNState *e, uint3
 }
 
 
-/* The companion CPU's plain memory (RAM, flash in read-array mode, extra ROM) through host pointers -- the
- * same bytes cpu_ld*_data would return; everything else (on-chip I/O, the flash in command mode) goes through
- * the address space as before.  Only for !board_main: frn_host maps the MAIN CPU's memory. */
-static inline const uint8_t *frn_comp_host(uint32_t a, unsigned n)
-{
-    if (a - K10D_COMP_RAM_BASE <= K10D_COMP_RAM_SIZE - n) return k10d_comp_ram_host ? k10d_comp_ram_host + (a - K10D_COMP_RAM_BASE) : NULL;
-    if (a - K10D_COMP_FLASH_BASE <= K10D_COMP_FLASH_SIZE - n)
-        return k10d_comp_flash_host && memory_region_is_romd(k10d_comp_flash_mr) ? k10d_comp_flash_host + (a - K10D_COMP_FLASH_BASE) : NULL;
-    if (k10d_comp_xrom_size && a - K10D_COMP_XROM_BASE <= k10d_comp_xrom_size - n) return k10d_comp_xrom_host + (a - K10D_COMP_XROM_BASE);
-    return NULL;
-}
-
 static inline uint32_t rd8_raw(CPUFRNState *e, uint32_t a)
 {
     ioc_note(e, a, 0, 8, 0);
     if (e->board_main) frn_sdram_cpu(a, 0, 1, e->pc);
-    if (!e->board_main) { const uint8_t *h = frn_comp_host(a, 1); return h ? h[0] : cpu_ldub_data(e, a); }
+    if (!e->board_main) { const uint8_t *h = frn_host(e, a, 1); return h ? h[0] : cpu_ldub_data(e, a); }
     if (a == 0x5c004023u || a == 0x5c004024u) return 0xffu;      /* serial channel 2 RX (idle bus) */
     /* 0x5c004000..0x5c004007 (CSIO ch0 rear LCD panel SPI) is modeled by hw/frn/k10d_lcd.c. */
 
@@ -2072,7 +2058,7 @@ static inline uint32_t rd16_raw(CPUFRNState *e, uint32_t a)
 {
     ioc_note(e, a, 0, 16, 0);
     if (e->board_main) frn_sdram_cpu(a, 0, 2, e->pc);
-    if (!e->board_main) { const uint8_t *h = frn_comp_host(a, 2); return h ? (uint32_t)(h[0] << 8 | h[1]) : cpu_lduw_be_data(e, a); }
+    if (!e->board_main) { const uint8_t *h = frn_host(e, a, 2); return h ? (uint32_t)(h[0] << 8 | h[1]) : cpu_lduw_be_data(e, a); }
     /* Serial channel 2 at 0x5c004020 (same layout as the companion link at 0x5c004040:
      * +0 control/status, bit 0x100 start, bit 0x800 transfer done; data +3). The capture
      * task's start-up (0x1041dc02 -> 0x104115ec) talks to a device on it and busy-waits on
@@ -2110,7 +2096,7 @@ static inline uint32_t rd32_raw(CPUFRNState *e, uint32_t a)
 {
     ioc_note(e, a, 0, 32, 0);
     if (e->board_main) frn_sdram_cpu(a, 0, 4, e->pc);
-    if (!e->board_main) { const uint8_t *h = frn_comp_host(a, 4); return h ? ((uint32_t)h[0] << 24 | h[1] << 16 | h[2] << 8 | h[3]) : cpu_ldl_be_data(e, a); }
+    if (!e->board_main) { const uint8_t *h = frn_host(e, a, 4); return h ? ((uint32_t)h[0] << 24 | h[1] << 16 | h[2] << 8 | h[3]) : cpu_ldl_be_data(e, a); }
     if (a < 0x50) return (rd8(e, a) << 24) | (rd8(e, a + 1) << 16)
                        | (rd8(e, a + 2) << 8) | rd8(e, a + 3);
     fa_mem(a);
@@ -2670,12 +2656,12 @@ static void frn_vd_init(void)
     frn_vd_period = us > 0 ? us * 33 * frn_tmr_ipt : 0;   /* 33 counts per us, as the timers */
     if (frn_vd_period > 0) fprintf(stderr, "[vd] FRN_VD_US=%ld: sensor frame edge on vector 32 every %ld us while enabled\n", us, us);
 }
-static inline __attribute__((always_inline)) int frn_vd_irq(void)
+static inline __attribute__((always_inline)) int frn_vd_irq(CPUFRNState *e)
 {
     if (likely(frn_vd_period == 0)) return 0;
     if (unlikely(frn_vd_period < 0)) { frn_vd_init(); if (frn_vd_period == 0) return 0; }
-    if (!k10d_host_lowram) return 0;
-    uint8_t *eirr = k10d_host_lowram + 0x38, enir = k10d_host_lowram[0x39];
+    if (!e->onchip_host) return 0;
+    uint8_t *eirr = e->onchip_host + 0x38, enir = e->onchip_host[0x39];
     if (enir & 0x04) {
         long now = frn_now();
         if (frn_vd_next == 0) frn_vd_next = now + frn_vd_period;
@@ -2769,7 +2755,7 @@ static inline __attribute__((always_inline)) void frn_deliver_impl(CPUFRNState *
         if ((ob & FRN_ONCHIP_IRQ_BTM_ANY) && (frn_btm_irq(e, 0) || frn_btm_irq(e, 1))) m |= DS_BTM;
         if ((ob & FRN_ONCHIP_IRQ_GDMA) && (frn_gdma_irq(e, 0) || frn_gdma_irq(e, 1) || frn_gdma_irq(e, 2))) m |= DS_GDMA;
     }
-    if (unlikely(frn_vd_period != 0) && frn_vd_irq()) m |= DS_VD;
+    if (unlikely(frn_vd_period != 0) && frn_vd_irq(e)) m |= DS_VD;
     if (unlikely(m | bm)) frn_deliver_slow(e, m, bm);
 }
 static inline __attribute__((always_inline)) void frn_deliver(CPUFRNState *e) { frn_deliver_impl(e, 0); }
@@ -3069,14 +3055,14 @@ static inline __attribute__((always_inline)) void frn_dev_tick_lean(CPUFRNState 
  * host-backed memory region, so two runs (e.g. FRN_JIT=1 against the default path) can be compared at a
  * fixed instruction count without tracing.  Read only at exit; costs nothing per instruction. */
 static CPUFRNState *frn_main_env_p;
-static uint64_t frn_fnv(const uint8_t *p, size_t n)
+uint64_t frn_hash_bytes(const uint8_t *p, size_t n)
 {
     uint64_t h = 1469598103934665603ull;
     if (!p) return 0;
     for (size_t i = 0; i < n; i++) { h ^= p[i]; h *= 1099511628211ull; }
     return h;
 }
-static void frn_endstate_cpu(FILE *f, const char *tag, CPUFRNState *e)
+void frn_dump_cpu(FILE *f, const char *tag, CPUFRNState *e)
 {
     if (!e) return;
     fprintf(f, "%s pc=%08x ps=%08x tbr=%08x rp=%08x mdh=%08x mdl=%08x ilm=%u delay=%d:%08x icount=%llu\n", tag,
@@ -3091,13 +3077,9 @@ static void frn_endstate_dump(void)
     FILE *f = fopen(path, "w");
     if (!f) return;
     fprintf(f, "frn_ic=%ld clk=%ld\n", frn_ic, (long)frn_now());
-    frn_endstate_cpu(f, "main", frn_main_env_p);
-    frn_endstate_cpu(f, "comp", k10d_companion_env);
-    fprintf(f, "lowram=%016llx\n", (unsigned long long)frn_fnv(k10d_host_lowram, 0x01000000));
-    fprintf(f, "sdram=%016llx\n",  (unsigned long long)frn_fnv(k10d_host_sdram, k10d_sdram_size));
-    fprintf(f, "wram=%016llx\n",   (unsigned long long)frn_fnv(k10d_host_wram, 0x00100000));
-    fprintf(f, "rom=%016llx\n",    (unsigned long long)frn_fnv(k10d_host_rom, 0x00800000));
-    fprintf(f, "rom_hi=%016llx\n", (unsigned long long)frn_fnv(k10d_host_rom_hi, 0x00800000));
+    frn_dump_cpu(f, "main", frn_main_env_p);
+    if (frn_main_env_p && frn_main_env_p->board && frn_main_env_p->board->dump_state)
+        frn_main_env_p->board->dump_state(f);   /* the board's other CPUs and memory */
     fclose(f);
 }
 
@@ -3804,7 +3786,7 @@ static void frn_interp_lean(CPUFRNState *env)
         static uint32_t prev_pc = 0xffffffffu;
         uint32_t cur = env->pc;
         if (cur == prev_pc && likely(!env->delay_armed)) {
-            const uint8_t *h = frn_host(cur, 2);
+            const uint8_t *h = frn_host(env, cur, 2);
             if (h && h[0] == 0xe0 && h[1] == 0xff) return;
         }
         prev_pc = cur;

@@ -14,7 +14,7 @@
     comp_fh_note(env, pc);
     main_fh_note(env, pc);
 #endif
-    const uint8_t *fh = frn_host(pc, 2);                                       /* fetch: RAM fast path */
+    const uint8_t *fh = frn_host(env, pc, 2);                                       /* fetch: RAM fast path */
     uint32_t w = fh ? (uint32_t)(fh[0] << 8 | fh[1]) : IFETCH(rd16(env, pc));
     uint32_t pending = env->delay_armed ? env->delay_pc : 0xffffffffu;
     int had_pending = env->delay_armed;

@@ -125,6 +125,19 @@ static void k10d_irq_taken(CPUFRNState *e, int src)
     if (src == KI_SUBCPU) subcpu_rel_irq = 0;
 }
 
+/* FRN_ENDSTATE: the companion CPU and every host-backed memory, in the order the dump has always used */
+extern uint8_t *k10d_host_lowram, *k10d_host_rom, *k10d_host_rom_hi, *k10d_host_sdram, *k10d_host_wram;
+extern uint32_t k10d_sdram_size;
+static void k10d_dump_state(FILE *f)
+{
+    frn_dump_cpu(f, "comp", k10d_companion_env);
+    fprintf(f, "lowram=%016llx\n", (unsigned long long)frn_hash_bytes(k10d_host_lowram, 0x01000000));
+    fprintf(f, "sdram=%016llx\n",  (unsigned long long)frn_hash_bytes(k10d_host_sdram, k10d_sdram_size));
+    fprintf(f, "wram=%016llx\n",   (unsigned long long)frn_hash_bytes(k10d_host_wram, 0x00100000));
+    fprintf(f, "rom=%016llx\n",    (unsigned long long)frn_hash_bytes(k10d_host_rom, 0x00800000));
+    fprintf(f, "rom_hi=%016llx\n", (unsigned long long)frn_hash_bytes(k10d_host_rom_hi, 0x00800000));
+}
+
 const FrnBoard k10d_board = {
     .name = "k10d",
     .tick = k10d_tick,
@@ -134,4 +147,5 @@ const FrnBoard k10d_board = {
     .n_irq = KI_N,
     .irq_poll = k10d_irq_poll,
     .irq_taken = k10d_irq_taken,
+    .dump_state = k10d_dump_state,
 };

@@ -14,6 +14,20 @@
 #include "exec/cpu-interrupt.h"
 #include "exec/cpu-defs.h"
 
+/*
+ * Plain memory the interpreter accesses through host pointers instead of the address space (no device
+ * model, no side effects): guest range [base, base + span) backed by host bytes. Offsets at or above
+ * size alias modulo size (a power of two; size == span: no aliasing). With romd set, the window is direct
+ * only while that ROM device is in ROM (read-array) mode. The board fills a CPU's windows (board.h);
+ * they are tried in order.
+ */
+typedef struct FrnMemWindow {
+    uint32_t base, span, size;
+    uint8_t *host;
+    MemoryRegion *romd;
+} FrnMemWindow;
+#define FRN_MAX_WIN 4
+
 #define FRN_NGPR 16          /* r0..r15 ; r15 is the active (banked) stack ptr */
 
 /*
@@ -82,6 +96,9 @@ typedef struct CPUArchState {
     struct {} end_reset_fields;
     bool board_main;             /* the K10D main CPU: runs the built-in main-board model */
     const struct FrnBoard *board; /* the machine around this CPU (board.h); NULL: instructions only */
+    FrnMemWindow win[FRN_MAX_WIN]; /* this CPU's direct memory, set by the board */
+    int nwin;
+    uint8_t *onchip_host;        /* the FR60 on-chip register block (ICR etc.) as plain RAM, or NULL */
     uint32_t code_lo, code_hi;   /* valid interrupt / INT handler addresses [lo, hi) */
     bool reset_state_set;        /* CPU reset loads reset_pc / reset_tbr (else they stay 0) */
     uint32_t reset_pc, reset_tbr;

@@ -33,7 +33,16 @@ typedef struct FrnBoard {
     uint32_t (*irq_poll)(CPUFRNState *env, int lean);
     /* board source i's request was taken: clear whatever the board latched for it */
     void (*irq_taken)(CPUFRNState *env, int src);
+
+    /* FRN_ENDSTATE, after the main CPU: the board's other CPUs (frn_dump_cpu) and a hash of each of its
+     * memories (frn_hash_bytes), one "name=hash" line each, so two runs can be compared */
+    void (*dump_state)(FILE *f);
 } FrnBoard;
+
+/* FRN_ENDSTATE helpers: a CPU's registers as "<tag> name=value" lines, and the FNV-1a hash of n bytes
+ * (0 for NULL). */
+void frn_dump_cpu(FILE *f, const char *tag, CPUFRNState *env);
+uint64_t frn_hash_bytes(const uint8_t *p, size_t n);
 
 /* The level (0-31) an FR interrupt vector is programmed to in the ICR; 31 = disabled. */
 uint32_t frn_irq_level(CPUFRNState *env, unsigned vec);
