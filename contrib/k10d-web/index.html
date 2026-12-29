@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Pentax K10D — qemu-frn in the browser</title>
+<style>
+ body{background:#111;color:#ddd;font:14px system-ui,sans-serif;margin:24px}
+ canvas{background:#000;image-rendering:pixelated;outline:1px solid #333;width:640px;height:552px} /* 640x480 LCD + 72 px panel (hw/frn/k10d_display.c W, H+PANEL_H) */
+ #status{margin:8px 0;color:#9c9} kbd{background:#333;border-radius:3px;padding:1px 5px}
+ #pad{margin:8px 0} #pad button{background:#333;color:#ddd;border:1px solid #555;border-radius:4px;padding:4px 9px;margin:1px}
+ #log{white-space:pre-wrap;font:12px monospace;color:#888;max-height:12em;overflow:auto}
+</style></head>
+<body>
+<h3>Pentax K10D — qemu-frn (WebAssembly)</h3>
+<canvas id="canvas" width="640" height="552" tabindex="0"></canvas>
+<div id="status">loading…</div>
+<input type="file" id="pick" hidden>
+<div>Click the screen, then: <kbd>←↑→↓</kbd> 4-way pad · <kbd>Enter</kbd> OK ·
+ <kbd>,</kbd>/<kbd>.</kbd> front e-dial · <kbd>[</kbd>/<kbd>]</kbd> rear e-dial · <kbd>PgUp</kbd>/<kbd>PgDn</kbd> mode dial</div>
+<div id="pad">
+ <button data-k="11">MENU</button> <button data-k="25">INFO</button> <button data-k="24">PLAY</button> <button data-k="26">DELETE</button>
+ &nbsp; <button data-k="0">▲</button> <button data-k="2">◀</button> <button data-k="4">OK</button> <button data-k="3">▶</button> <button data-k="1">▼</button>
+ &nbsp; front <button data-k="5">−</button><button data-k="6">+</button> rear <button data-k="7">−</button><button data-k="8">+</button>
+ &nbsp; mode <button data-k="9">↺</button><button data-k="10">↻</button>
+</div>
+<div id="log"></div>
+<script type="module">
+import Module from './qemu-system-frn.js';
+const status = document.getElementById('status'), logEl = document.getElementById('log');
+const log = (s) => { logEl.textContent += s + '\n'; logEl.scrollTop = logEl.scrollHeight; };
+if (!crossOriginIsolated) status.textContent = 'not cross-origin isolated: serve with COOP/COEP headers (server.py)';
+/* Firmware: ?fw=<url> (default fw.bin next to the page); if that is missing, ask for a file. Pentax firmware
+ * is not redistributable, so a public deployment serves the page without it. */
+async function firmware() {
+  const r = await fetch(new URLSearchParams(location.search).get('fw') || 'fw.bin').catch(() => null);
+  if (r && r.ok) return new Uint8Array(await r.arrayBuffer());
+  status.textContent = 'choose a K10D ROM image (the file qemu-frn takes as -bios):';
+  const pick = document.getElementById('pick'); pick.hidden = false;
+  return new Promise((ok) => pick.onchange = async () => { pick.hidden = true; ok(new Uint8Array(await pick.files[0].arrayBuffer())); });
+}
+const fw = await firmware();
+status.textContent = 'firmware ' + fw.length + ' bytes, starting emulator…';
+const t0 = performance.now();
+window.qemu = await Module({
+  canvas: document.getElementById('canvas'),
+  arguments: ['-M', 'k10d', '-display', 'sdl', '-audiodev', 'none,id=nosnd', '-bios', '/fw.bin'],
+  print: log, printErr: (s) => { if (!s.includes('unsupported syscall')) log(s); },
+  preRun: [(M) => {
+    M.FS.writeFile('/fw.bin', fw);
+    Object.assign(M.ENV, { FRN_ENTRY: '100F0000', FRN_COMPANION: '1', FRN_CAP_MODEL: '1' });
+    /* ?env=K=V,K=V adds qemu-frn environment knobs (debug logs, FRN_INPUT scripts) */
+    for (const kv of (new URLSearchParams(location.search).get('env') || '').split(',').filter(Boolean)) {
+      const i = kv.indexOf('='); M.ENV[kv.slice(0, i)] = kv.slice(i + 1);
+    }
+  }],
+});
+status.textContent = 'running (started in ' + ((performance.now() - t0) / 1000).toFixed(1) + ' s)';
+/* Input goes straight to the camera's button record via k10d_web_key(id, down); the ids are the order of
+ * k10d_web_keys in hw/frn/k10d_display.c. SDL is used for the display only. */
+const press = (id, down) => qemu._k10d_web_key(id, down ? 1 : 0);
+const KEYS = { ArrowUp: 0, ArrowDown: 1, ArrowLeft: 2, ArrowRight: 3, Enter: 4, ',': 5, '.': 6, '[': 7, ']': 8,
+  PageUp: 9, PageDown: 10, m: 11, i: 23, v: 24, f: 25, Delete: 26 };
+for (const type of ['keydown', 'keyup']) addEventListener(type, (e) => {
+  const id = KEYS[e.key]; if (id === undefined || (type === 'keydown' && e.repeat)) return;
+  e.preventDefault(); e.stopPropagation(); press(id, type === 'keydown');
+}, true);
+for (const b of document.querySelectorAll('#pad button')) {
+  const id = +b.dataset.k;
+  b.addEventListener('pointerdown', (e) => { e.preventDefault(); press(id, true); });
+  for (const t of ['pointerup', 'pointerleave']) b.addEventListener(t, () => press(id, false));
+}
+document.getElementById('canvas').focus();
+</script>
+</body></html>

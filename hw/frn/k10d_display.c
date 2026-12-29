@@ -334,8 +334,51 @@ static void k10d_draw_panel(uint8_t *dst, int stride)
     }
 }
 
+static void k10d_key_apply(int q, bool down);
+
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+/* Browser build: the page calls k10d_web_key() from the browser main thread (keyboard and on-screen
+ * buttons). It only pushes into this ring; the display refresh, which runs in QEMU's main loop under the
+ * BQL, applies the presses through k10d_key_apply like the live window and FRN_INPUT do. Button ids are
+ * indexes into k10d_web_keys; the page (k10d-web/index.html) uses the same order. */
+static const char *const k10d_web_keys[] = {
+    "up", "down", "left", "right", "ret",      /* 0-4: 4-way pad, OK */
+    "comma", "dot",                             /* 5-6: front e-dial -/+ */
+    "bracket_left", "bracket_right",            /* 7-8: rear e-dial -/+ */
+    "pgup", "pgdn",                             /* 9-10: mode dial */
+    "m", "s", "a", "e", "g", "w", "c", "d", "z", "u", "r", "x", "i", "v", "f", "delete",
+};
+static uint16_t web_key_ring[64];
+static unsigned web_key_w, web_key_r;
+
+EMSCRIPTEN_KEEPALIVE int k10d_web_key(int id, int down)
+{
+    if (id < 0 || id >= (int)ARRAY_SIZE(k10d_web_keys)) return 0;
+    unsigned w = __atomic_load_n(&web_key_w, __ATOMIC_RELAXED);
+    if (w - __atomic_load_n(&web_key_r, __ATOMIC_ACQUIRE) >= ARRAY_SIZE(web_key_ring)) return 0;
+    web_key_ring[w % ARRAY_SIZE(web_key_ring)] = (uint16_t)(id << 1 | !!down);
+    __atomic_store_n(&web_key_w, w + 1, __ATOMIC_RELEASE);
+    return 1;
+}
+
+static void k10d_web_key_drain(void)
+{
+    unsigned r = web_key_r;
+    while (r != __atomic_load_n(&web_key_w, __ATOMIC_ACQUIRE)) {
+        uint16_t e = web_key_ring[r % ARRAY_SIZE(web_key_ring)];
+        int q = qapi_enum_parse(&QKeyCode_lookup, k10d_web_keys[e >> 1], -1, NULL);
+        if (q >= 0) k10d_key_apply(q, e & 1);
+        __atomic_store_n(&web_key_r, ++r, __ATOMIC_RELEASE);
+    }
+}
+#endif
+
 static bool k10d_display_update(void *opaque)
 {
+#ifdef __EMSCRIPTEN__
+    k10d_web_key_drain();
+#endif
     DisplaySurface *s = qemu_console_surface(con);
     k10d_compose(surface_data(s), surface_stride(s));
     k10d_draw_panel(surface_data(s), surface_stride(s));
