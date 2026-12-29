@@ -30,11 +30,12 @@
 #define K100D_ROM_SIZE    0x00800000u     /* window; the image is 0x440000 bytes */
 #define K100D_SDRAM_BASE  0x80000000u
 #define K100D_SDRAM_WIN   0x10000000u
-#define K100D_SDRAM_SIZE  0x04000000u     /* 64 MiB, aliased across the window */
+#define K100D_SDRAM_SIZE  0x04000000u     /* default 64 MiB (FRN_SDRAM_SIZE overrides), aliased across the window */
 #define K100D_LOW_SIZE    0x01000000u     /* on-chip block, as RAM */
 #define K100D_ENTRY       0x100F0000u     /* reset vector (image offset 0xFFFFC) */
 
 static uint8_t *k100d_host_low, *k100d_host_rom, *k100d_host_sdram;
+static uint32_t k100d_sdram_size = K100D_SDRAM_SIZE;
 
 /* ---- the unmodelled bus: read-your-writes, every address logged once (FRN_LOG_UNMAPPED) ---- */
 static GHashTable *bg_store;     /* addr + 1 -> byte + 1 */
@@ -105,7 +106,7 @@ static int k100d_frames(long ic, uint64_t *hash) { return -1; }
 static void k100d_dump_state(FILE *f)
 {
     fprintf(f, "low=%016llx\n", (unsigned long long)frn_hash_bytes(k100d_host_low, K100D_LOW_SIZE));
-    fprintf(f, "sdram=%016llx\n", (unsigned long long)frn_hash_bytes(k100d_host_sdram, K100D_SDRAM_SIZE));
+    fprintf(f, "sdram=%016llx\n", (unsigned long long)frn_hash_bytes(k100d_host_sdram, k100d_sdram_size));
     fprintf(f, "rom=%016llx\n", (unsigned long long)frn_hash_bytes(k100d_host_rom, K100D_ROM_SIZE));
 }
 
@@ -138,11 +139,15 @@ static void k100d_init(MachineState *machine)
     memory_region_add_subregion(sysmem, 0, low);
     memory_region_init_ram(rom, NULL, "k100d.rom", K100D_ROM_SIZE, &error_fatal);
     memory_region_add_subregion(sysmem, K100D_ROM_BASE, rom);
-    memory_region_init_ram(sdram, NULL, "k100d.sdram", K100D_SDRAM_SIZE, &error_fatal);
+    if (getenv("FRN_SDRAM_SIZE")) {     /* bytes, a power of two up to the window */
+        uint32_t v = (uint32_t)strtoul(getenv("FRN_SDRAM_SIZE"), NULL, 0);
+        if (v && !(v & (v - 1)) && v <= K100D_SDRAM_WIN) k100d_sdram_size = v;
+    }
+    memory_region_init_ram(sdram, NULL, "k100d.sdram", k100d_sdram_size, &error_fatal);
     memory_region_add_subregion(sysmem, K100D_SDRAM_BASE, sdram);
-    for (uint32_t off = K100D_SDRAM_SIZE; off < K100D_SDRAM_WIN; off += K100D_SDRAM_SIZE) {
+    for (uint32_t off = k100d_sdram_size; off < K100D_SDRAM_WIN; off += k100d_sdram_size) {
         MemoryRegion *al = g_new(MemoryRegion, 1);
-        memory_region_init_alias(al, NULL, "k100d.sdram.alias", sdram, 0, K100D_SDRAM_SIZE);
+        memory_region_init_alias(al, NULL, "k100d.sdram.alias", sdram, 0, k100d_sdram_size);
         memory_region_add_subregion(sysmem, K100D_SDRAM_BASE + off, al);
     }
     k100d_host_low = memory_region_get_ram_ptr(low);
@@ -166,7 +171,7 @@ static void k100d_init(MachineState *machine)
     env->code_lo = K100D_ROM_BASE;
     env->code_hi = K100D_ROM_BASE + K100D_ROM_SIZE;
     const FrnMemWindow win[] = {
-        { K100D_SDRAM_BASE, K100D_SDRAM_WIN, K100D_SDRAM_SIZE, k100d_host_sdram, NULL, 0 },
+        { K100D_SDRAM_BASE, K100D_SDRAM_WIN, k100d_sdram_size, k100d_host_sdram, NULL, 0 },
         { K100D_ROM_BASE, K100D_ROM_SIZE, K100D_ROM_SIZE, k100d_host_rom, NULL, 0 },
     };
     frn_set_windows(env, win, ARRAY_SIZE(win));
