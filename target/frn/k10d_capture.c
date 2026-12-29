@@ -317,6 +317,32 @@ static inline int b2y_g_at_g(const uint16_t *rm, const uint16_t *r0, const uint1
     return a < 0 ? 0 : a > 4095 ? 4095 : a;
 }
 
+/* Silicon B2Y red/blue demosaic, measured on Body #1 (d362) from a full-resolution 4:4:4 linear
+ * dump (0x40128202 = 2, 0x40100e00 = 0x0122, WB 1.0): per-phase 5x5 fits give R 1.97, B 1.56 LSB
+ * rms. R and B use the same kernels mirrored, pooled and symmetrised (x256, rows y-2..y+2):
+ * NATIVE at the channel's own sites, PAIR_H where the same colour sits left/right (its transpose
+ * where it sits above/below), DIAG where it sits on the diagonals. */
+static const int b2y_k_native[5][5] = {
+    {  7, -13,  24, -13,   7 }, { -13,   1,  25,   1, -13 }, {  24,  25, 132,  25,  24 },
+    { -13,   1,  25,   1, -13 }, {  7, -13,  24, -13,   7 } };
+static const int b2y_k_pair_h[5][5] = {
+    { -7,  20, -11,  20,  -7 }, { -9,  -1,  17,  -1,  -9 }, { -9,  88,  74,  88,  -9 },
+    { -9,  -1,  17,  -1,  -9 }, { -7,  20, -11,  20,  -7 } };
+static const int b2y_k_diag[5][5] = {
+    { -5, -12, -10, -12,  -5 }, { -12,  65,  26,  65, -12 }, { -10,  26,  48,  26, -10 },
+    { -12,  65,  26,  65, -12 }, { -5, -12, -10, -12,  -5 } };
+static inline int b2y_k5(const int k[5][5], int transpose, const uint16_t *rm, const uint16_t *r0,
+                         const uint16_t *r1, const uint16_t *r2, const uint16_t *rp, uint32_t c)
+{
+    const uint16_t *rows[5] = { rm, r0, r1, r2, rp };
+    int a = 0;
+    for (int i = 0; i < 5; i++)
+        for (int j = 0; j < 5; j++)
+            a += (transpose ? k[j][i] : k[i][j]) * rows[i][c + j - 2];
+    a >>= 8;
+    return a < 0 ? 0 : a > 4095 ? 4095 : a;
+}
+
 static void cap_b2y_exec(void)
 {
     cap_init_srgb_lut();
@@ -467,6 +493,7 @@ static void cap_b2y_exec(void)
     if (dstY && dstCb && dstCr) {
         uint32_t x0_par = x_start & 1u;
         uint32_t y0_par = y_org & 1u;
+        uint8_t *rcb = g_malloc(dev_w + 1u), *rcr = g_malloc(dev_w + 1u);   /* per-pixel Cb/Cr of a row */
         for (uint32_t y = 0; y < out_h; y++) {
             const uint16_t *rm = bayer + (size_t)y * bw;   /* row y-2 */
             const uint16_t *r0 = rm + bw;                  /* row y-1 */
@@ -477,7 +504,6 @@ static void cap_b2y_exec(void)
             uint8_t *pcb = dstCb + (size_t)y * c_str;
             uint8_t *pcr = dstCr + (size_t)y * c_str;
             int ypar = (int)((y + y0_par) & 1u);
-            int cb_acc = 0, cr_acc = 0;
 
             for (uint32_t x = 0; x < dev_w; x++) {
                 int xpar = (int)((x + x0_par) & 1u);
@@ -486,26 +512,26 @@ static void cap_b2y_exec(void)
                 if (ypar == 0) {
                     if (xpar == 0) {
                         /* R site */
-                        R = r1[c];
+                        R = b2y_k5(b2y_k_native, 0, rm, r0, r1, r2, rp, c);
                         G = b2y_g_at_rb(rm, r0, r1, r2, rp, c);
-                        B = (r0[c - 1] + r0[c + 1] + r2[c - 1] + r2[c + 1] + 2) >> 2;
+                        B = b2y_k5(b2y_k_diag, 0, rm, r0, r1, r2, rp, c);
                     } else {
                         /* Gr site */
-                        R = (r1[c - 1] + r1[c + 1] + 1) >> 1;
+                        R = b2y_k5(b2y_k_pair_h, 0, rm, r0, r1, r2, rp, c);   /* R left/right */
                         G = b2y_g_at_g(rm, r0, r1, r2, rp, c);
-                        B = (r0[c] + r2[c] + 1) >> 1;
+                        B = b2y_k5(b2y_k_pair_h, 1, rm, r0, r1, r2, rp, c);   /* B above/below */
                     }
                 } else {
                     if (xpar == 0) {
                         /* Gb site */
-                        R = (r0[c] + r2[c] + 1) >> 1;
+                        R = b2y_k5(b2y_k_pair_h, 1, rm, r0, r1, r2, rp, c);   /* R above/below */
                         G = b2y_g_at_g(rm, r0, r1, r2, rp, c);
-                        B = (r1[c - 1] + r1[c + 1] + 1) >> 1;
+                        B = b2y_k5(b2y_k_pair_h, 0, rm, r0, r1, r2, rp, c);   /* B left/right */
                     } else {
                         /* B site */
-                        R = (r0[c - 1] + r0[c + 1] + r2[c - 1] + r2[c + 1] + 2) >> 2;
+                        R = b2y_k5(b2y_k_diag, 0, rm, r0, r1, r2, rp, c);
                         G = b2y_g_at_rb(rm, r0, r1, r2, rp, c);
-                        B = r1[c];
+                        B = b2y_k5(b2y_k_native, 0, rm, r0, r1, r2, rp, c);
                     }
                 }
                 /* 3x3 Color Correction */
@@ -548,17 +574,26 @@ static void cap_b2y_exec(void)
                 /* 0x40100C00 bit11: uniform Cb/Cr ^0x80 (signed->unsigned), both paths */
                 if (cbcr_xor) { Cb ^= 0x80; Cr ^= 0x80; }
                 py[x] = (uint8_t)(Y < 0 ? 0 : Y > 255 ? 255 : Y);
-                Cb &= 0xff;
-                Cr &= 0xff;
-                if ((x & 1u) == 0) {
-                    cb_acc = Cb;
-                    cr_acc = Cr;
-                } else {
-                    pcb[x >> 1] = (uint8_t)((cb_acc + Cb + 1) >> 1);
-                    pcr[x >> 1] = (uint8_t)((cr_acc + Cr + 1) >> 1);
+                rcb[x] = (uint8_t)Cb;
+                rcr[x] = (uint8_t)Cr;
+            }
+            /* 4:2:2 decimation: Body #1 applies a 6-tap low-pass centred on each pixel pair,
+             * [3 8 21 21 8 3] / 64 (fitted from 4:2:2 Cb/Cr against the 4:4:4 R/B dump of the same
+             * frame, d362), not a plain pair average. Edges clamp. */
+            for (uint32_t cx = 0; cx < dev_w / 2u; cx++) {
+                static const int tap[6] = { 3, 8, 21, 21, 8, 3 };
+                int acb = 32, acr = 32;
+                for (int t = 0; t < 6; t++) {
+                    int xi = (int)(2u * cx) + t - 2;
+                    if (xi < 0) xi = 0; else if (xi >= (int)dev_w) xi = (int)dev_w - 1;
+                    acb += tap[t] * rcb[xi];
+                    acr += tap[t] * rcr[xi];
                 }
+                pcb[cx] = (uint8_t)(acb >> 6);
+                pcr[cx] = (uint8_t)(acr >> 6);
             }
         }
+        g_free(rcb); g_free(rcr);
     }
     g_free(bayer);
     if (cap_log) {
