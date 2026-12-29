@@ -884,15 +884,17 @@ void k10d_companion_tick_lean(void)
     if (dirty) sub_irq_update();
 }
 
-/* The e-dials: the program reads the FR60 up/down counters' count registers, channel 0 at 0xB3 (front
- * e-dial -> its switch report byte 7) and channel 1 at 0xB2 (rear e-dial -> byte 8), every switch scan
+/* The e-dials: the program reads the FR60 up/down counters' count registers, channel 0 at 0xB3 (REAR
+ * e-dial, under the thumb -> its switch report byte 7) and channel 1 at 0xB2 (FRONT e-dial, under the index
+ * finger -> byte 8), every switch scan
  * (update_two_counter_deltas, 0x3c043/0x3c044): the change since the last scan divided by 2 is the number of
  * detents turned (an odd count takes its resync path), so a detent is 2 counts here. The counters' quadrature
- * inputs are not modelled; k10d_companion_dial() turns a dial by whole detents. */
+ * inputs are not modelled; k10d_companion_dial() turns a dial by whole detents. Which dial is which was
+ * verified on Body #2 (Keel, d362); sub_udc[] is indexed by counter channel. */
 static uint8_t sub_udc[2];
-void k10d_companion_dial(int dial, int detents)
+void k10d_companion_dial(int dial, int detents)     /* dial 0 = front (channel 1), 1 = rear (channel 0) */
 {
-    if (dial == 0 || dial == 1) __atomic_add_fetch(&sub_udc[dial], (uint8_t)(2 * detents), __ATOMIC_RELAXED);
+    if (dial == 0 || dial == 1) __atomic_add_fetch(&sub_udc[!dial], (uint8_t)(2 * detents), __ATOMIC_RELAXED);
 }
 
 static uint8_t sub_rd8(uint32_t a)
