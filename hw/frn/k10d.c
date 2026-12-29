@@ -1537,7 +1537,7 @@ static void k10d_init(MachineState *machine)
             }
             sz = len;
             /* the companion MCU as a second FR CPU, its program from this image (FRN_COMPANION=0: off) */
-            k10d_companion_init(machine->cpu_type, (const uint8_t *)img, len);
+            k10d_companion_init(machine->cpu_type, (const uint8_t *)img, len, 0x00800000u);
             g_free(img);
         }
     }

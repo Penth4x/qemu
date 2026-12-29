@@ -79,7 +79,7 @@ static void frn_spi_init(void)
 static int64_t k10d_link_rd8_impl(CPUFRNState *e, uint32_t a)
 {
     if (a == 0x50000106u) { frn_spi_init();
-        if (k10d_companion_env) {
+        if (frn_mcu_env) {
             /* FRN_STRAP_BITS / FRN_RECOVERY_STRAPS containing 3: force bit 3 (the companion's P3.0)
              * high -- a test override for the boot block's recovery gate, which samples it at reset,
              * before the companion first drives it (when the main leaves reset after the companion
@@ -120,7 +120,7 @@ static int64_t k10d_link_rd8_impl(CPUFRNState *e, uint32_t a)
             static int use_model = -1;
             if (use_model < 0) use_model = k10d_cpucom_enabled() && !getenv("FRN_SPI_INJ")
                                            && !getenv("FRN_SPI_R01") && !getenv("FRN_SPI_REPLY");
-            if (k10d_companion_env) {
+            if (frn_mcu_env) {
                 b = k10d_companion_link_rx();
             } else if (use_model) {
                 b = k10d_cpucom_rx(frn_trace_out());
@@ -174,7 +174,7 @@ static int64_t k10d_link_rd16_impl(CPUFRNState *e, uint32_t a)
 {
     if (a == SPI_STATUS) { frn_spi_init();
         uint32_t r = cpu_lduw_be_data(e, a);
-        if (k10d_companion_env) return (r & ~0x0400u) | (k10d_companion_link_busy() ? 0x0400u : 0);   /* BUSY until the companion clocks */
+        if (frn_mcu_env) return (r & ~0x0400u) | (k10d_companion_link_busy() ? 0x0400u : 0);   /* BUSY until the companion clocks */
         if (frn_spi_on) r &= ~0x0400u;   /* black-box DSP: transfer completes instantly (busy clear) */
         /* Hold BUSY for N status reads after each start (FRN_SPI_BUSY=N, default 20;
          * 0 = instant completion). Real transfers take time; while BUSY the firmware
@@ -197,7 +197,7 @@ bool k10d_link_read16(CPUFRNState *e, uint32_t a, uint32_t *v)
 void k10d_link_write8(CPUFRNState *e, uint32_t a, uint32_t v)
 {
     if (a == 0x50000106u) {
-        if (k10d_companion_env) {
+        if (frn_mcu_env) {
             k10d_companion_link_main_write(v & 0xff);
         } else {
         /* DSP handshake: a req bit (0x20/0x40/0x80) rising schedules one ack pulse
@@ -217,7 +217,7 @@ void k10d_link_write8(CPUFRNState *e, uint32_t a, uint32_t v)
         /* CPUCOM TX byte: record it so the per-command responder can see which
          * command the firmware is sending. [0]=Cmd, [1]=OutSize, [2..]=data. */
         frn_spi_init();
-        if (k10d_companion_env) {
+        if (frn_mcu_env) {
             k10d_companion_link_tx(v & 0xff, e->pc, e->rp, e->icount);
         } else if (frn_spi_on && frn_spi_txlen < (int)sizeof frn_spi_tx) {
             frn_spi_tx[frn_spi_txlen++] = v & 0xff;
@@ -235,10 +235,10 @@ void k10d_link_write16(CPUFRNState *e, uint32_t a, uint32_t v)
         if (v & 0x200) { if (getenv("FRN_SPI_LOG")) fprintf(frn_trace_out(),
                 "[spi] txn start (status<-0x%04x) reset pos\n", v & 0xffff);
             frn_spi_pos = 0; frn_spi_txlen = 0;
-            if (k10d_companion_env) k10d_companion_link_txn_start();
+            if (frn_mcu_env) k10d_companion_link_txn_start();
             else k10d_cpucom_txn_start(frn_trace_out()); }
         if (v & 0x100) {
-            if (k10d_companion_env) k10d_companion_link_clock();
+            if (frn_mcu_env) k10d_companion_link_clock();
             else frn_spi_busy = 1;   /* bit8 start -> transfer in progress */
         }
     } }

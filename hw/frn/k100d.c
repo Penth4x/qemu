@@ -25,6 +25,7 @@
 #include "accel/tcg/cpu-ldst.h"
 #include "cpu.h"
 #include "target/frn/board.h"
+#include "hw/frn/frn_mcu.h"
 
 #define K100D_ROM_BASE    0x10000000u
 #define K100D_ROM_SIZE    0x00800000u     /* window; the image is 0x440000 bytes */
@@ -89,15 +90,49 @@ static void k100d_tick(CPUFRNState *env) { }
 static uint32_t k100d_irq_poll(CPUFRNState *env, int lean) { return 0; }
 static void k100d_irq_taken(CPUFRNState *env, int src) { }
 
+/*
+ * The main CPU's serial port at 0x60 (status SSR) / 0x61 (data), as a clock-synchronous slave of the companion's
+ * UART 0: the companion (master) clocks one byte each way per transfer -- its byte arrives in the main's receive
+ * register and sets RDRF (bit 4); the main's last written byte, or 0xff if none, goes back. Measured: the
+ * companion sends 0x80, then clocks 0xff every ~3070 of its instructions; the main polls RDRF and sends nothing
+ * first. (Status bits as on the FR UART: RDRF bit 4, TDRE bit 3; the Milbeaut's own layout is inferred from
+ * the firmware's use.)
+ */
+static uint8_t lk_rx, lk_tx;
+static bool lk_rdrf, lk_tx_full;
+
+static uint8_t k100d_link_xfer(void *opaque, uint8_t from_companion)
+{
+    uint8_t to_companion = lk_tx_full ? lk_tx : 0xff;
+    lk_tx_full = false;
+    lk_rx = from_companion;
+    lk_rdrf = true;
+    if (getenv("FRN_LINK_LOG"))
+        fprintf(stderr, "[link] companion 0x%02x -> main, main 0x%02x -> companion\n", from_companion, to_companion);
+    return to_companion;
+}
+
 static bool k100d_bus_read(CPUFRNState *e, uint32_t a, int size, uint32_t *v)
 {
+    if (size == 1 && a == 0x60u) {           /* link status: RDRF, TDRE; control bits as stored */
+        *v = (cpu_ldub_data(e, a) & 0x07u) | (lk_rdrf ? 0x10u : 0) | (lk_tx_full ? 0 : 0x08u);
+        return true;
+    }
+    if (size == 1 && a == 0x61u) {           /* link receive data: reading takes it */
+        *v = lk_rx;
+        lk_rdrf = false;
+        return true;
+    }
     if (size == 2 && a == 0x6c000060u) {     /* serial port control: transfer done (bit 2) at once */
         *v = cpu_lduw_be_data(e, a) | 0x0004u;
         return true;
     }
     return false;
 }
-static void k100d_bus_write(CPUFRNState *e, uint32_t a, int size, uint32_t v, int phase) { }
+static void k100d_bus_write(CPUFRNState *e, uint32_t a, int size, uint32_t v, int phase)
+{
+    if (size == 1 && a == 0x61u && phase == FRN_BUS_AFTER_STORE) { lk_tx = v; lk_tx_full = true; }   /* link send */
+}
 
 static bool k100d_key(const char *name, bool down) { return false; }
 static unsigned k100d_led_ons(void) { return 0; }
@@ -119,11 +154,21 @@ static const FrnBoard k100d_board = {
     .irq_taken = k100d_irq_taken,
     .bus_read = k100d_bus_read,
     .bus_write = k100d_bus_write,
+    .run_others = frn_mcu_run,   /* the companion CPU, when attached (FRN_COMPANION=1) */
     .key = k100d_key,
     .led_ons = k100d_led_ons,
     .frames_tick = k100d_frames,
     .frames_final = k100d_frames,
     .dump_state = k100d_dump_state,
+};
+
+/*
+ * The K100D body around the companion MCU: only the serial link to the main CPU is modelled. Assumptions, none
+ * yet measured on a K100D: the input pins that nothing drives read high (pulled up) -- the chip's default with
+ * no port_pins hook -- and the A/D inputs read full scale (0x3ff), the chip's default with no adc_in hook.
+ */
+static const FrnMcuBody k100d_body = {
+    .uart = { [0] = { .xfer = k100d_link_xfer } },
 };
 
 static void k100d_init(MachineState *machine)
@@ -164,6 +209,10 @@ static void k100d_init(MachineState *machine)
         error_report("k100d: %s: expected the 0x440000-byte update image, got %d bytes", machine->firmware, sz);
         exit(1);
     }
+
+    /* FRN_COMPANION=1: the companion MCU, its program at image offset 0x400000 (same MCU and layout as the
+     * K10D's) */
+    frn_mcu_init(machine->cpu_type, k100d_host_rom, sz, 0x00400000u, &k100d_body);
 
     CPUFRNState *env = &cpu->env;
     env->board_main = true;
