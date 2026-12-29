@@ -13,6 +13,7 @@
  */
 #include "qemu/osdep.h"
 #include "cpu.h"
+#include "board.h"
 #include "exec/helper-proto.h"
 #include "accel/tcg/cpu-ldst.h"
 #include "hw/frn/k10d_cpucom.h"
@@ -229,7 +230,7 @@ static int frn_hw_xfer;
 
 /* Called from the main CPU's data access functions (rd8/16/32_raw, wr8/16/32_raw) only. Not from
  * frn_host: that resolver also serves instruction fetch (I-cached) and the image-processor / capture
- * DMA engines (k10d_img_ld8), none of which pay the uncached CPU row cost. */
+ * DMA engines (frn_bus_ld8), none of which pay the uncached CPU row cost. */
 static inline void frn_sdram_cpu(uint32_t a, int wr, unsigned size, uint32_t pc)
 {
     if (a - 0x80000000u < 0x10000000u) {
@@ -284,11 +285,13 @@ void frn_etr_frame(int n, uint32_t h);               /* FRN_ETRACE FRAME record 
 int k10d_frames_tick(long ic, uint64_t *hash_out);   /* hw/frn/k10d_display.c (FRN_FRAMES) */
 int k10d_frames_final(long ic, uint64_t *hash_out);  /* hw/frn/k10d_display.c: the screen at exit */
 /* k10d_sd_* declarations come from hw/frn/k10d_sd.h */
-static CPUFRNState *k10d_img_env;
-static uint32_t k10d_img_ram16(uint32_t a) { return cpu_lduw_be_data(k10d_img_env, a); }
-static uint32_t k10d_img_ram32(uint32_t a) { return cpu_ldl_be_data(k10d_img_env, a); }
-static void k10d_img_st8(uint32_t a, uint8_t v) { cpu_stb_data(k10d_img_env, a, v); frn_etr_hw(1, a, v); }
-static uint8_t k10d_img_ld8(uint32_t a) { const uint8_t *h = frn_host(a, 1); return h ? *h : cpu_ldub_data(k10d_img_env, a); }
+/* board.h: device-model memory access through the main CPU's bus */
+static CPUFRNState *frn_bus_env;
+void frn_bus_set_env(CPUFRNState *env) { frn_bus_env = env; }
+uint32_t frn_bus_ld16(uint32_t a) { return cpu_lduw_be_data(frn_bus_env, a); }
+uint32_t frn_bus_ld32(uint32_t a) { return cpu_ldl_be_data(frn_bus_env, a); }
+void frn_bus_st8(uint32_t a, uint8_t v) { cpu_stb_data(frn_bus_env, a, v); frn_etr_hw(1, a, v); }
+uint8_t frn_bus_ld8(uint32_t a) { const uint8_t *h = frn_host(a, 1); return h ? *h : cpu_ldub_data(frn_bus_env, a); }
 
 #define M32 0xffffffffu
 #define FW_BASE 0x10000000u
@@ -2005,7 +2008,7 @@ static inline void wr8_raw(CPUFRNState *e, uint32_t a, uint32_t v)
 
     if ((a - 0x40020000u) < 0x2000u || (a - 0x400f0000u) < 0x2000u) k10d_img_write8(a, v);   /* converter LUT bytes */
     if (((a >> 20) == 0x400u || (a >> 20) == 0x401u) && k10d_cap_enabled()) {
-        k10d_img_env = e; k10d_cap_set_mem(k10d_img_ld8, k10d_img_st8);
+        frn_bus_set_env(e); k10d_cap_set_mem(frn_bus_ld8, frn_bus_st8);
         k10d_cap_write8(a, v & 0xffu, e->pc, frn_tr_out ? frn_tr_out : stderr);
     }
     frn_ft_mem('W', a, v, 1);
@@ -2253,10 +2256,10 @@ static inline void wr16_raw(CPUFRNState *e, uint32_t a, uint32_t v)
     if (a == 0xd64 && (v & 0x8000)) frn_dma_d60_start(e);
     else if ((a == 0xd04 || a == 0xd24 || a == 0xd44) && (v & 0x8000)) frn_gdma_start(e, (int)((a - 0xd04) >> 5), v & 0xffff);
     if ((a & 0xffff0000u) == 0x40060000u || (a - 0x40020000u) < 0x2000u || (a - 0x400f0000u) < 0x2000u) {   /* image-processor model */
-        k10d_img_env = e; k10d_img_set_store(k10d_img_st8); k10d_img_set_load(k10d_img_ld8);
-        k10d_img_write16(a, v & 0xffff, frn_tr_out ? frn_tr_out : stderr, k10d_img_ram16, k10d_img_ram32);
+        frn_bus_set_env(e); k10d_img_set_store(frn_bus_st8); k10d_img_set_load(frn_bus_ld8);
+        k10d_img_write16(a, v & 0xffff, frn_tr_out ? frn_tr_out : stderr, frn_bus_ld16, frn_bus_ld32);
     } else if (((a >> 20) == 0x400u || (a >> 20) == 0x401u) && k10d_cap_enabled()) {
-        k10d_img_env = e; k10d_cap_set_mem(k10d_img_ld8, k10d_img_st8);
+        frn_bus_set_env(e); k10d_cap_set_mem(frn_bus_ld8, frn_bus_st8);
         k10d_cap_write16(a, v & 0xffff, e->pc, frn_tr_out ? frn_tr_out : stderr);
     }
     { int ch = frn_tmr_ch(a); if (ch >= 0) frn_tmr_ctrl_written(e, ch, v & 0xffff); }
@@ -2290,11 +2293,11 @@ static inline void wr32_raw(CPUFRNState *e, uint32_t a, uint32_t v)
     frn_ft_mem('W', a, v, 4);
     frn_wr_hist(a); frn_wr_watch(e, a, v);
     if ((a & 0xffff0000u) == 0x40060000u || (a - 0x40020000u) < 0x2000u || (a - 0x400f0000u) < 0x2000u) {   /* image-processor model: two halfwords */
-        k10d_img_env = e; k10d_img_set_store(k10d_img_st8); k10d_img_set_load(k10d_img_ld8);
-        k10d_img_write16(a, v >> 16, frn_tr_out ? frn_tr_out : stderr, k10d_img_ram16, k10d_img_ram32);
-        k10d_img_write16(a + 2, v & 0xffff, frn_tr_out ? frn_tr_out : stderr, k10d_img_ram16, k10d_img_ram32);
+        frn_bus_set_env(e); k10d_img_set_store(frn_bus_st8); k10d_img_set_load(frn_bus_ld8);
+        k10d_img_write16(a, v >> 16, frn_tr_out ? frn_tr_out : stderr, frn_bus_ld16, frn_bus_ld32);
+        k10d_img_write16(a + 2, v & 0xffff, frn_tr_out ? frn_tr_out : stderr, frn_bus_ld16, frn_bus_ld32);
     } else if (((a >> 20) == 0x400u || (a >> 20) == 0x401u) && k10d_cap_enabled()) {
-        k10d_img_env = e; k10d_cap_set_mem(k10d_img_ld8, k10d_img_st8);
+        frn_bus_set_env(e); k10d_cap_set_mem(frn_bus_ld8, frn_bus_st8);
         k10d_cap_write32(a, v, e->pc, frn_tr_out ? frn_tr_out : stderr);
     }
     if (a >= 0x40100000 && a < 0x40101000) {
@@ -3104,29 +3107,14 @@ static inline __attribute__((always_inline)) void frn_input_step(CPUFRNState *en
 
 static void frn_exec_insn(CPUFRNState *env);
 static void frn_exec_insn_jit(CPUFRNState *env);
-/* one tick of device time: image-processor and capture engine countdowns, the timed companion-CPU messages */
-static void frn_dev_tick(CPUFRNState *env)
+/* one instruction of device time: the board's models (board.h) */
+static inline __attribute__((always_inline)) void frn_dev_tick(CPUFRNState *env)
 {
-    k10d_img_tick_fast();                             /* image-processor operation timing */
-    if (k10d_cap_enabled()) {
-        k10d_img_env = env; k10d_cap_set_mem(k10d_img_ld8, k10d_img_st8);
-        k10d_cap_tick();
-    }
-    k10d_cpucom_tick();                               /* timed companion-CPU messages */
-    if (unlikely(k10d_usb_active)) k10d_usb_tick();   /* opt-in MB86S02 USB socket poll */
-    if (unlikely(k10d_sd_eject_active)) k10d_sd_tick(); /* opt-in SDHCI card-eject poll */
+    if (env->board) env->board->tick(env);
 }
-/* FRN_JIT: frn_dev_tick with the capture model's no-op ticks skipped (k10d_cap_tick_lean) */
-static void frn_dev_tick_lean(CPUFRNState *env)
+static inline __attribute__((always_inline)) void frn_dev_tick_lean(CPUFRNState *env)
 {
-    k10d_img_tick_fast();
-    if (k10d_cap_enabled()) {
-        k10d_img_env = env; k10d_cap_set_mem(k10d_img_ld8, k10d_img_st8);
-        k10d_cap_tick_lean();
-    }
-    k10d_cpucom_tick();
-    if (unlikely(k10d_usb_active)) k10d_usb_tick();
-    if (unlikely(k10d_sd_eject_active)) k10d_sd_tick();
+    if (env->board) env->board->tick_lean(env);
 }
 
 /* FRN_ENDSTATE=path: at the FRN_MAXINSN stop, write both CPUs' registers and an FNV-1a hash of every

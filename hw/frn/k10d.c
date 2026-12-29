@@ -19,6 +19,7 @@
 #include "qemu/timer.h"
 #include "cpu.h"
 #include "k10d_display.h"
+#include "hw/frn/k10d_board.h"
 #include "k10d_rtc.h"
 #include "k10d_lcd.h"
 #include "k10d_usb.h"
@@ -1578,6 +1579,7 @@ static void k10d_init(MachineState *machine)
     cpu->env.regs[15] = K10D_SP;
     /* the main CPU runs the built-in main-board model; its handlers live in the ROM window */
     cpu->env.board_main = true;
+    cpu->env.board = &k10d_board;
     cpu->env.code_lo = K10D_ROM_BASE;
     cpu->env.code_hi = K10D_ROM_BASE + K10D_ROM_SIZE;
     

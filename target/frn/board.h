@@ -1,0 +1,36 @@
+/*
+ * The board an FR CPU sits on.
+ *
+ * The CPU core (target/frn) implements the FR instruction set and the FR60 on-chip peripherals. What lies
+ * outside the chip -- device models that advance with guest time, board interrupt sources, the board's
+ * memory map -- belongs to the machine (hw/frn) and reaches the core only through this table, so one CPU
+ * core serves several cameras. A CPU with no board (board == NULL) runs instructions only.
+ *
+ * Hooks marked "per instruction" are called once for every guest instruction of the main CPU: keep them
+ * cheap, and do the work in the device's own state.
+ */
+#ifndef FRN_BOARD_H
+#define FRN_BOARD_H
+
+#include "cpu.h"
+
+typedef struct FrnBoard {
+    const char *name;
+    /* per instruction: one instruction of device time (engines counting down, timed messages) */
+    void (*tick)(CPUFRNState *env);
+    /* per instruction, FRN_JIT=1: the same, allowed to skip ticks that cannot change device state */
+    void (*tick_lean)(CPUFRNState *env);
+} FrnBoard;
+
+/*
+ * Memory access for device models (DMA engines and the like) through the main CPU's view of the bus: the
+ * same bytes a CPU load returns, through the core's direct host windows where they apply. frn_bus_st8 is a
+ * hardware store: FRN_ETRACE records it as one. frn_bus_set_env selects the CPU whose bus is used.
+ */
+void frn_bus_set_env(CPUFRNState *env);
+uint8_t frn_bus_ld8(uint32_t a);
+uint32_t frn_bus_ld16(uint32_t a);
+uint32_t frn_bus_ld32(uint32_t a);
+void frn_bus_st8(uint32_t a, uint8_t v);
+
+#endif

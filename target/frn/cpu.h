@@ -81,6 +81,7 @@ typedef struct CPUArchState {
     /* Fields below survive CPU reset: set by the board when it creates the CPU. */
     struct {} end_reset_fields;
     bool board_main;             /* the K10D main CPU: runs the built-in main-board model */
+    const struct FrnBoard *board; /* the machine around this CPU (board.h); NULL: instructions only */
     uint32_t code_lo, code_hi;   /* valid interrupt / INT handler addresses [lo, hi) */
     bool reset_state_set;        /* CPU reset loads reset_pc / reset_tbr (else they stay 0) */
     uint32_t reset_pc, reset_tbr;
