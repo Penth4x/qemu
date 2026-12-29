@@ -280,6 +280,18 @@ static inline uint32_t frn_icr(CPUFRNState *e, uint32_t a)
 {
     return k10d_host_lowram ? k10d_host_lowram[a] : cpu_ldub_data(e, a);
 }
+uint32_t frn_irq_level(CPUFRNState *e, unsigned vec) { return frn_icr(e, 0x440 + (vec - 16)) & 0x1F; }
+/* FR60 on-chip interrupt lines that change only when their device does (event-driven, like the board's
+ * k10d_dev_irq_bits): frn_deliver tests this one word, and polls the device only when its bit is set */
+#define FRN_ONCHIP_IRQ_BTM0 (1u << 0)
+#define FRN_ONCHIP_IRQ_BTM1 (1u << 1)
+#define FRN_ONCHIP_IRQ_BTM_ANY (FRN_ONCHIP_IRQ_BTM0 | FRN_ONCHIP_IRQ_BTM1)
+#define FRN_ONCHIP_IRQ_GDMA (1u << 2)
+static uint32_t frn_onchip_irq_bits;
+static inline void frn_onchip_irq_set(uint32_t bit, int asserted)
+{
+    if (asserted) frn_onchip_irq_bits |= bit; else frn_onchip_irq_bits &= ~bit;
+}
 void frn_etr_hw(int w, uint32_t a, uint32_t v);      /* FRN_ETRACE hardware store (below) */
 void frn_etr_frame(int n, uint32_t h);               /* FRN_ETRACE FRAME record (below) */
 int k10d_frames_tick(long ic, uint64_t *hash_out);   /* hw/frn/k10d_display.c (FRN_FRAMES) */
@@ -1678,8 +1690,8 @@ static void frn_btm_csr_written(CPUFRNState *e, int ch, uint32_t v)
         frn_btm_run[ch] = 1;
     }
     cpu_stw_be_data(e, 0x56u + ch * 8, (v & ~0x5u) | (frn_btm_uf[ch] ? 0x4u : 0));   /* TRG reads 0 */
-    k10d_dev_irq_set(ch ? K10D_DEV_IRQ_BTM1 : K10D_DEV_IRQ_BTM0,
-                     (frn_btm_run[ch] || frn_btm_uf[ch]) && ((v & 0x8u) != 0));
+    frn_onchip_irq_set(ch ? FRN_ONCHIP_IRQ_BTM1 : FRN_ONCHIP_IRQ_BTM0,
+                       (frn_btm_run[ch] || frn_btm_uf[ch]) && ((v & 0x8u) != 0));
 }
 static uint32_t frn_btm_read(CPUFRNState *e, int ch, uint32_t off, uint32_t stored)
 {
@@ -2227,7 +2239,7 @@ static void frn_gdma_start(CPUFRNState *e, int ch, uint32_t c1)
     cpu_stw_be_data(e, b + 4, c1 & 0x7fff);        /* start bit reads back clear once the transfer is over */
     cpu_stw_be_data(e, b + 2, (cpu_lduw_be_data(e, b + 2) & 0x0080) | 0x0100); frn_etr_hw(2, b + 2, 0x0100);
     if (c1 & 0x4000) frn_gdma_irq_en |= 1u << ch; else frn_gdma_irq_en &= ~(1u << ch);
-    k10d_dev_irq_set(K10D_DEV_IRQ_GDMA, frn_gdma_irq_en != 0);
+    frn_onchip_irq_set(FRN_ONCHIP_IRQ_GDMA, frn_gdma_irq_en != 0);
 }
 static inline int frn_gdma_irq(CPUFRNState *e, int ch)
 {
@@ -2235,7 +2247,7 @@ static inline int frn_gdma_irq(CPUFRNState *e, int ch)
     uint32_t b = 0xd00u + ch * 0x20u;
     if ((cpu_lduw_be_data(e, b + 2) & 0x0100) && (cpu_lduw_be_data(e, b + 4) & 0x4000)) return 1;
     frn_gdma_irq_en &= ~(1u << ch);                /* acked or disabled: line drops */
-    k10d_dev_irq_set(K10D_DEV_IRQ_GDMA, frn_gdma_irq_en != 0);
+    frn_onchip_irq_set(FRN_ONCHIP_IRQ_GDMA, frn_gdma_irq_en != 0);
     return 0;
 }
 static inline void wr16_raw(CPUFRNState *e, uint32_t a, uint32_t v)
@@ -2635,15 +2647,11 @@ static inline __attribute__((always_inline)) void frn_fire_tick(CPUFRNState *e)
  * pending does frn_deliver_slow build the priority list and take the trap; it re-reads only pure state
  * (pending flags, ICR levels), which the source checks do not modify.  The common nothing-pending case used to
  * pay a large function's prologue/epilogue at every instruction. */
+/* the FR60's own sources; the board's come as a separate mask (board.h irq_poll) */
 enum {
-    DS_TIMER = 1u << 0, DS_DICR = 1u << 1, DS_FIRE = 1u << 3,
-    DS_TMR = 1u << 5, DS_CPUCOM = 1u << 6, DS_SUBCPU = 1u << 7, DS_IMG = 1u << 8, DS_RC0 = 1u << 9,
-    DS_RC1 = 1u << 10, DS_C34 = 1u << 11, DS_C36 = 1u << 12, DS_C37 = 1u << 13, DS_C38 = 1u << 14,
-    DS_C41 = 1u << 15, DS_C42 = 1u << 16, DS_C44 = 1u << 17, DS_C47 = 1u << 18,
-    DS_USB = 1u << 19, DS_SD = 1u << 20, DS_P43 = 1u << 21, DS_P50 = 1u << 22, DS_CSIO = 1u << 23,
+    DS_TIMER = 1u << 0, DS_DICR = 1u << 1, DS_FIRE = 1u << 3, DS_TMR = 1u << 5,
     DS_BTM = 1u << 24, DS_GDMA = 1u << 25, DS_VD = 1u << 26,
 };
-static int cpucom_attn = 0;      /* companion-CPU attention line (vector 31), latched until delivered */
 /* Sensor frame-done edge -> external interrupt bank 2 channel 2 (EIRR 0x38 / ENIR 0x39 bit 2, falling edge per
  * ELVR 0x3b = 0xfa; IRQ 0x10 = vector 32, ICR 0x450; no GPIO pin).  Stock enables it around each exposure
  * (capture_seq_ctrl via aeev_set_irq_enable_bit 0x104f9596 case -0x7fffffe6); its ISR posts AE event 0x8000001a ->
@@ -2679,14 +2687,12 @@ static inline __attribute__((always_inline)) int frn_vd_irq(void)
     } else frn_vd_next = 0;
     return (*eirr & enir & 0x04) != 0;
 }
-static int subcpu_rel_irq = 0;   /* companion capture sync line (vector 30), latched until delivered */
-
-static void __attribute__((noinline)) frn_deliver_slow(CPUFRNState *e, uint32_t m)
+static void __attribute__((noinline)) frn_deliver_slow(CPUFRNState *e, uint32_t m, uint32_t bm)
 {
     /* static: QEMU builds with -ftrivial-auto-var-init=zero, which zero-filled these locals on
      * every call. One vCPU thread uses them. */
-    static uint32_t lev[32 + FRN_FIRE_MAX], vec[32 + FRN_FIRE_MAX];   /* one entry per source and channel */
-    static int kind[32 + FRN_FIRE_MAX];
+    static uint32_t lev[64 + FRN_FIRE_MAX], vec[64 + FRN_FIRE_MAX];   /* one entry per source and channel */
+    static int kind[64 + FRN_FIRE_MAX];
     int n = 0;
     if (m & DS_TIMER) { lev[n] = e->pending_level; vec[n] = e->pending_vec; kind[n] = 0; n++; }
     if (m & DS_DICR)  { lev[n] = frn_icr(e, 0x46f) & 0x1F; vec[n] = DELAYED_VEC; kind[n] = 1; n++; }
@@ -2702,24 +2708,11 @@ static void __attribute__((noinline)) frn_deliver_slow(CPUFRNState *e, uint32_t 
     if (m & DS_VD)     { lev[n] = frn_icr(e, 0x450) & 0x1F; vec[n] = 32; kind[n] = 16; n++; }
     if (m & DS_GDMA)   for (int ch = 0; ch < 3; ch++) if (frn_gdma_irq(e, ch)) {
         lev[n] = frn_icr(e, 0x46a + ch) & 0x1F; vec[n] = 58 + ch; kind[n] = 15; n++; }
-    if (m & DS_CPUCOM) { lev[n] = frn_icr(e, 0x44f) & 0x1F; vec[n] = 31; kind[n] = 4; n++; }
-    if (m & DS_SUBCPU) { lev[n] = frn_icr(e, 0x44e) & 0x1F; vec[n] = 30; kind[n] = 7; n++; }
-    if (m & DS_IMG)    { lev[n] = frn_icr(e, 0x453) & 0x1F; vec[n] = 35; kind[n] = 5; n++; }
-    if (m & DS_RC0)    { lev[n] = frn_icr(e, 0x457) & 0x1F; vec[n] = 39; kind[n] = 6; n++; }
-    if (m & DS_RC1)    { lev[n] = frn_icr(e, 0x458) & 0x1F; vec[n] = 40; kind[n] = 6; n++; }
-    if (m & DS_C34)    { lev[n] = frn_icr(e, 0x452) & 0x1F; vec[n] = 34; kind[n] = 8; n++; }
-    if (m & DS_C36)    { lev[n] = frn_icr(e, 0x454) & 0x1F; vec[n] = 36; kind[n] = 8; n++; }
-    if (m & DS_C37)    { lev[n] = frn_icr(e, 0x455) & 0x1F; vec[n] = 37; kind[n] = 8; n++; }
-    if (m & DS_C38)    { lev[n] = frn_icr(e, 0x456) & 0x1F; vec[n] = 38; kind[n] = 8; n++; }
-    if (m & DS_C41)    { lev[n] = frn_icr(e, 0x459) & 0x1F; vec[n] = 41; kind[n] = 8; n++; }
-    if (m & DS_C42)    { lev[n] = frn_icr(e, 0x45a) & 0x1F; vec[n] = 42; kind[n] = 8; n++; }
-    if (m & DS_C44)    { lev[n] = frn_icr(e, 0x45c) & 0x1F; vec[n] = 44; kind[n] = 8; n++; }
-    if (m & DS_C47)    { lev[n] = frn_icr(e, 0x45f) & 0x1F; vec[n] = 47; kind[n] = 8; n++; }
-    if (m & DS_USB)    { lev[n] = frn_icr(e, 0x460) & 0x1F; vec[n] = 48; kind[n] = 9; n++; }
-    if (m & DS_SD)     { lev[n] = frn_icr(e, 0x461) & 0x1F; vec[n] = 49; kind[n] = 10; n++; }
-    if (m & DS_P43)    { lev[n] = frn_icr(e, 0x45b) & 0x1F; vec[n] = 43; kind[n] = 11; n++; }
-    if (m & DS_P50)    { lev[n] = frn_icr(e, 0x462) & 0x1F; vec[n] = 50; kind[n] = 12; n++; }
-    if (m & DS_CSIO)   { lev[n] = frn_icr(e, 0x465) & 0x1F; vec[n] = 53; kind[n] = 13; n++; }
+    /* the board's sources, in its order (kind 100 + board source index) */
+    for (int i = 0; bm && i < e->board->n_irq; i++)
+        if (bm & (1u << i)) {
+            vec[n] = e->board->irq_vec[i]; lev[n] = frn_irq_level(e, vec[n]); kind[n] = 100 + i; n++;
+        }
     if (n == 0) return;
     /* insertion sort ascending by level (highest priority = lowest number first) */
     for (int i = 1; i < n; i++) {
@@ -2739,8 +2732,7 @@ static void __attribute__((noinline)) frn_deliver_slow(CPUFRNState *e, uint32_t 
             continue;
         }
         if (kind[i] == 0) e->pending_valid = 0;  /* DICR stays until FW clears 0x44 */
-        if (kind[i] == 4) cpucom_attn = 0;
-        if (kind[i] == 7) subcpu_rel_irq = 0;
+        if (kind[i] >= 100) e->board->irq_taken(e, kind[i] - 100);
         if (kind[i] >= 40 && kind[i] < 40 + FRN_FIRE_MAX) frn_fire_pending[kind[i] - 40] = 0;
         uint32_t saved_ps = pack_ps(e);  /* FR: save pre-trap PS (user S=1) BEFORE entering system mode */
         set_sflag(e, 0);
@@ -2753,7 +2745,8 @@ static void __attribute__((noinline)) frn_deliver_slow(CPUFRNState *e, uint32_t 
         if (frn_tr_irq) {
             fprintf(frn_tr_out, "[irq] vec%-2u %-9s -> 0x%08x  ilm->%-2u  "
                     "from 0x%08x\n", vec[i],
-                    kind[i]==0?"timer":kind[i]==3?"tmrbank":kind[i]==1?"dicr":kind[i]==4?"cpucom":kind[i]==5?"imgproc":kind[i]==6?"rescon":kind[i]==7?"subcpu":kind[i]==8?"cap":kind[i]==9?"usb":kind[i]==10?"sdhc":kind[i]==11?"prime43":kind[i]==12?"prime50":kind[i]==13?"csio":kind[i]==14?"btimer":kind[i]==15?"dma":kind[i]==16?"vd":"fire",
+                    kind[i] >= 100 ? e->board->irq_name[kind[i] - 100] :
+                    kind[i]==0?"timer":kind[i]==3?"tmrbank":kind[i]==1?"dicr":kind[i]==14?"btimer":kind[i]==15?"dma":kind[i]==16?"vd":"fire",
                     handler, lev[i], rd32(e, e->regs[15]));
         }
         return;
@@ -2768,61 +2761,16 @@ static inline __attribute__((always_inline)) void frn_deliver_impl(CPUFRNState *
     if (e->dicr_pending)  m |= DS_DICR;
     for (int i = 0; i < frn_fire_n; i++) if (frn_fire_pending[i]) { m |= DS_FIRE; break; }
     if (frn_tmr_irq(e)) m |= DS_TMR;
-    /* Companion-CPU attention line (k10d_companion.c, or the k10d_cpucom.c message model): vector 31,
-     * level from ICR15. */
-    if (!cpucom_attn) {
-        if (k10d_companion_env) { if (k10d_companion_link_irq31()) cpucom_attn = 1; }
-        else if (k10d_cpucom_enabled() && k10d_cpucom_attention()) cpucom_attn = 1;
-    }
-    if (cpucom_attn) m |= DS_CPUCOM;
-    /* Companion-CPU capture sync line (P0A.7 -> 0x50000106 bit 0): vector 30, ICR14 (0x44e). */
-    if (k10d_companion_env) {
-        if (k10d_companion_link_irq30() && (frn_icr(e, 0x44e) & 0x1F) < 0x1F) subcpu_rel_irq = 1;
-        if (subcpu_rel_irq) m |= DS_SUBCPU;
-    }
-    /* Image-processor operation engine (k10d_imgproc.c): vector 35, level-triggered. */
-    if (lean ? k10d_img_irq_fast() : k10d_img_irq()) m |= DS_IMG;
-    /* Resolution converters (k10d_imgproc.c): vectors 39 / 40. */
-    if (k10d_rc_irq_fast(0)) m |= DS_RC0;
-    if (k10d_rc_irq_fast(1)) m |= DS_RC1;
-    /* Milbeaut M-4 capture/develop/codec blocks (k10d_capture.c): opt-in (FRN_CAP_MODEL=1). */
-    if (k10d_cap_enabled()) {
-        if (lean) {
-            /* FRN_JIT: the same eight pure bank reads in one call (k10d_cap_irq_mask bit order) */
-            uint32_t c = k10d_cap_irq_mask();
-            if (c & 0x01) m |= DS_C34;
-            if (c & 0x02) m |= DS_C36;
-            if (c & 0x04) m |= DS_C37;
-            if (c & 0x08) m |= DS_C38;
-            if (c & 0x10) m |= DS_C41;
-            if (c & 0x20) m |= DS_C42;
-            if (c & 0x40) m |= DS_C44;
-        } else {
-            if (k10d_cap_irq34()) m |= DS_C34;
-            if (k10d_cap_irq36()) m |= DS_C36;
-            if (k10d_cap_irq37()) m |= DS_C37;
-            if (k10d_cap_irq38()) m |= DS_C38;
-            if (k10d_cap_irq41()) m |= DS_C41;
-            if (k10d_cap_irq42()) m |= DS_C42;
-            if (k10d_cap_irq44()) m |= DS_C44;
-            if (k10d_cap_irq47()) m |= DS_C47;
-        }
-    }
-    /* Unified event-driven level-IRQ summary (USB vec48, SDHCI vec49, PRIME vec43/50,
-     * CSIO vec53, base timers vec25/26, DMA ch0-2 vec58-60): single global load on the
-     * hot path; zero out-of-line calls and zero per-channel checks when idle. */
-    uint32_t db = k10d_dev_irq_bits;
-    if (unlikely(db)) {
-        if (db & K10D_DEV_IRQ_USB)  m |= DS_USB;
-        if (db & K10D_DEV_IRQ_SD)   m |= DS_SD;
-        if (db & K10D_DEV_IRQ_P43)  m |= DS_P43;
-        if (db & K10D_DEV_IRQ_P50)  m |= DS_P50;
-        if ((db & K10D_DEV_IRQ_CSIO_ANY) && k10d_csio_irq53()) m |= DS_CSIO;
-        if ((db & K10D_DEV_IRQ_BTM_ANY) && (frn_btm_irq(e, 0) || frn_btm_irq(e, 1))) m |= DS_BTM;
-        if ((db & K10D_DEV_IRQ_GDMA) && (frn_gdma_irq(e, 0) || frn_gdma_irq(e, 1) || frn_gdma_irq(e, 2))) m |= DS_GDMA;
+    /* the board's devices (board.h irq_poll), evaluated here: their polls may latch */
+    uint32_t bm = e->board ? e->board->irq_poll(e, lean) : 0;
+    /* on-chip base timers and DMA: one word on the hot path, the channels polled only when it is set */
+    uint32_t ob = frn_onchip_irq_bits;
+    if (unlikely(ob)) {
+        if ((ob & FRN_ONCHIP_IRQ_BTM_ANY) && (frn_btm_irq(e, 0) || frn_btm_irq(e, 1))) m |= DS_BTM;
+        if ((ob & FRN_ONCHIP_IRQ_GDMA) && (frn_gdma_irq(e, 0) || frn_gdma_irq(e, 1) || frn_gdma_irq(e, 2))) m |= DS_GDMA;
     }
     if (unlikely(frn_vd_period != 0) && frn_vd_irq()) m |= DS_VD;
-    if (unlikely(m)) frn_deliver_slow(e, m);
+    if (unlikely(m | bm)) frn_deliver_slow(e, m, bm);
 }
 static inline __attribute__((always_inline)) void frn_deliver(CPUFRNState *e) { frn_deliver_impl(e, 0); }
 

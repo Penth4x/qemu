@@ -20,7 +20,23 @@ typedef struct FrnBoard {
     void (*tick)(CPUFRNState *env);
     /* per instruction, FRN_JIT=1: the same, allowed to skip ticks that cannot change device state */
     void (*tick_lean)(CPUFRNState *env);
+
+    /*
+     * Interrupt requests from the board's devices, as FR vectors: irq_vec[i] is board source i's vector (its
+     * level is the FR60's ICR for that vector, 0x440 + vector - 16), and the list order is the order in which
+     * requests of equal level are taken -- after the FR60's own sources. irq_name[i] labels it in FRN_TR_IRQ.
+     */
+    const uint8_t *irq_vec;
+    const char *const *irq_name;
+    int n_irq;
+    /* per instruction while I = 1: bit i set = board source i requests now (a poll may latch a request) */
+    uint32_t (*irq_poll)(CPUFRNState *env, int lean);
+    /* board source i's request was taken: clear whatever the board latched for it */
+    void (*irq_taken)(CPUFRNState *env, int src);
 } FrnBoard;
+
+/* The level (0-31) an FR interrupt vector is programmed to in the ICR; 31 = disabled. */
+uint32_t frn_irq_level(CPUFRNState *env, unsigned vec);
 
 /*
  * Memory access for device models (DMA engines and the like) through the main CPU's view of the bus: the

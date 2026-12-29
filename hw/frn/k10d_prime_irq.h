@@ -23,7 +23,7 @@
  *            CSIO ch0..2 control regs (0x5c004000/20/40 & 0x1800 == 0x1800).
  *
  * Event-driven fast path: each peripheral updates its bit in k10d_dev_irq_bits on
- * register writes / external events so target/frn/op_helper.c frn_deliver_impl()
+ * register writes / external events so the board's interrupt poll (hw/frn/k10d_board.c)
  * tests a single global word (zero out-of-line calls on the idle hot path).
  */
 #define K10D_DEV_IRQ_USB      (1u << 0)
@@ -34,10 +34,6 @@
 #define K10D_DEV_IRQ_CSIO1    (1u << 5)
 #define K10D_DEV_IRQ_CSIO2    (1u << 6)
 #define K10D_DEV_IRQ_CSIO_ANY (K10D_DEV_IRQ_CSIO0 | K10D_DEV_IRQ_CSIO1 | K10D_DEV_IRQ_CSIO2)
-#define K10D_DEV_IRQ_BTM0     (1u << 7)
-#define K10D_DEV_IRQ_BTM1     (1u << 8)
-#define K10D_DEV_IRQ_BTM_ANY  (K10D_DEV_IRQ_BTM0 | K10D_DEV_IRQ_BTM1)
-#define K10D_DEV_IRQ_GDMA     (1u << 9)
 
 extern uint32_t k10d_dev_irq_bits;
 

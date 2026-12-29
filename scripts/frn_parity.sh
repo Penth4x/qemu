@@ -19,16 +19,19 @@ FW=${FW:-dirty_stock_131.bin}
 OUT=$(mktemp -d "${TMPDIR:-/tmp}/frn_parity.XXXXXX")
 cd "$FW_DIR" || { echo "FAIL: no firmware dir $FW_DIR"; exit 2; }
 
-# name|FRN_MAXINSN|FRN_INPUT   (FRN_MAXINSN ends the run -- the only exit that writes FRN_ENDSTATE -- at the
+# name|FRN_MAXINSN|FRN_INPUT   (jit-*: the same with FRN_JIT=1, the lean interpreter path; FRN_MAXINSN ends the run -- the only exit that writes FRN_ENDSTATE -- at the
 # first 2^20-instruction boundary at or after it)
 SCEN='boot270M|270000000|
-keys|330000000|insns=120000000:key=down;insns=12000000:key=right;insns=12000000:key=ret;insns=40000000:key=m;insns=40000000:key=down;insns=20000000:key=dot;insns=20000000:key=bracket_right'
+keys|330000000|insns=120000000:key=down;insns=12000000:key=right;insns=12000000:key=ret;insns=40000000:key=m;insns=40000000:key=down;insns=20000000:key=dot;insns=20000000:key=bracket_right
+jit-boot270M|270000000|
+jit-keys|330000000|insns=120000000:key=down;insns=12000000:key=right;insns=12000000:key=ret;insns=40000000:key=m;insns=40000000:key=down;insns=20000000:key=dot;insns=20000000:key=bracket_right'
 
 fail=0
 echo "$SCEN" | while IFS='|' read -r name maxi input; do
     for side in ref cand; do
         bin=$REF; [ $side = cand ] && bin=$CAND
-        env FRN_ENTRY=0x100F0000 FRN_COMPANION=1 FRN_CAP_MODEL=1 ${input:+FRN_INPUT="$input"} FRN_MAXINSN="$maxi" \
+        jit=; case $name in jit-*) jit=1 ;; esac
+        env ${jit:+FRN_JIT=1} FRN_ENTRY=0x100F0000 FRN_COMPANION=1 FRN_CAP_MODEL=1 ${input:+FRN_INPUT="$input"} FRN_MAXINSN="$maxi" \
             FRN_ENDSTATE="$OUT/$name.$side.end" \
             timeout 900 "$bin" -M k10d -display none -audiodev none,id=nosnd -bios "$FW" \
             > "$OUT/$name.$side.log" 2>&1
