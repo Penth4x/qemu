@@ -358,6 +358,10 @@ static void cap_b2y_exec(void)
     uint32_t out_h = y_end - y_start;
     if (out_h > 8192) return;
     k10d_dma_account(K10D_DMA_B2Y, 16.0 * out_w * out_h);   /* Body #1: 16.0 ns per output pixel */
+    k10d_dma_touch(in_addr + 6u * in_str, (out_h + 4u) * in_str, 0, "B2Y raw read");   /* rows y_org-2.. */
+    k10d_dma_touch(out_y,  out_w * out_h, 1, "B2Y Y write");
+    k10d_dma_touch(out_cb, (out_w >> 1) * out_h, 1, "B2Y Cb write");
+    k10d_dma_touch(out_cr, (out_w >> 1) * out_h, 1, "B2Y Cr write");
     uint32_t in_w = (in_str * 2u) / 3u;             /* 3936 pixels */
     /* Raw origin: Body #1 maps output (x, y) to raw (x + 8, y + 8) from the input address, a fixed
      * demosaic border (d362, measured by correlating B2Y crops with the source DNG). Changing out_w
@@ -806,6 +810,9 @@ static int cap_jpg_encode(void)
 
     jpeg_start_compress(&c, TRUE);
     k10d_dma_account(K10D_DMA_JPEG, 16.4 * dma_w * dma_h);   /* Body #1: 16.4 ns per input pixel */
+    k10d_dma_touch(ya,  ystr * dma_h, 0, "JPEG Y read");
+    k10d_dma_touch(cba, cstr * dma_h, 0, "JPEG Cb read");
+    k10d_dma_touch(cra, cstr * dma_h, 0, "JPEG Cr read");
     uint8_t *row = g_malloc((size_t)ew * 3u);
     JSAMPROW rp = row;
     while (c.next_scanline < eh) {
@@ -835,6 +842,7 @@ static int cap_jpg_encode(void)
     uint32_t wlen = overflow ? lim : (uint32_t)n;
     uint8_t *dst = cap_sdram_ptr(sa, wlen);
     if (dst && wlen > 0) {
+        k10d_dma_touch(sa, wlen, 1, "JPEG stream write");
         memcpy(dst, out, wlen);
     }
     /* Report full encoded byte count in 24-bit big-endian 0x4003000b..0x4003000d */
@@ -1402,6 +1410,8 @@ static void cap_400a_exec(void)
     /* Body #1 ns per pixel: FDCT 11.3, IDCT 11.5, filter mode 0x0100 8.68 (the other filter modes are
      * unmeasured and billed like 0x0100). */
     k10d_dma_account(K10D_DMA_400A, (fwd ? 11.3 : inv ? 11.5 : 8.68) * sw * sh);
+    k10d_dma_touch(0x80000000u | src, sh * ss, 0, "0x400A read");
+    k10d_dma_touch(0x80000000u | dst, sh * ds, 1, "0x400A write");
     unsigned nbx = sw / 8, nby = sh / 8;
     for (unsigned by = 0; by < nby; by++)
         for (unsigned bx = 0; bx < nbx; bx++) {

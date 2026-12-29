@@ -150,6 +150,12 @@ static void rc_perform(int u)
                 if (7.8 * in_px > ns) ns = 7.8 * in_px;
             }
             k10d_dma_account(u ? K10D_DMA_RC1 : K10D_DMA_RC0, ns);
+            uint32_t in_rows = rows;
+            if (ctrl == 0x0002u) in_rows = ((rows * (rc_get(u, 0x000a) ?: 0x0100u)) >> 8) + 2u;
+            for (int k = 0; k < 4; k++) {
+                if (in_on[k]) k10d_dma_touch(in[k], in_rows * si, 0, u ? "RESCON1 read" : "RESCON0 read");
+                if (out_on[k]) k10d_dma_touch(outp[k], rows * so, 1, u ? "RESCON1 write" : "RESCON0 write");
+            }
         }
         if (ctrl == 0x0002u) {
             /* 2D resize (+000a = V-ratio, +000c = H-ratio, 8.8 fixed; +0002 = V, +0004 = H subpixel

@@ -25,6 +25,9 @@ void k10d_cap_set_mem(uint8_t (*ld8)(uint32_t), void (*st8)(uint32_t, uint8_t));
  * on K10D Body #1 for this operation's size. No-op unless the profiler is on. */
 enum { K10D_DMA_B2Y, K10D_DMA_400A, K10D_DMA_RC0, K10D_DMA_RC1, K10D_DMA_JPEG, K10D_DMA_N };
 void k10d_dma_account(int engine, double ns);
+/* [STRICT SDRAM-COHERENCY]: a hardware DMA operation reads (wr = 0) or writes (wr = 1) the SDRAM
+ * range [addr, addr + len); checked against the CPU's non-snooped write / read line buffers. */
+void k10d_dma_touch(uint32_t addr, uint32_t len, int wr, const char *who);
 void k10d_cap_tick_lean(void);      /* FRN_JIT lean loop: skips no-op ticks between countdown expiries */
 uint32_t k10d_cap_irq_mask(void);  /* FRN_JIT: k10d_cap_irq34..47 as bits 0..7 */
 

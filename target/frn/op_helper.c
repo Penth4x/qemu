@@ -79,6 +79,66 @@ static int frn_sdram_init(void)
     return frn_sdram_prof;
 }
 
+/* [STRICT SDRAM-COHERENCY]: on Body #1 the CPU reaches SDRAM through one 32-byte posted WRITE
+ * buffer and one 32-byte READ line buffer, and hardware DMA (0x400A, RESCON, B2Y, JPEG, the d60 /
+ * gdma movers) does NOT snoop either (Keel, d362: Slice #73 read back stale words until a 2-word
+ * SDRAM fence was added). The written line stays held until the CPU writes another line or reads
+ * that line; the read line stays until the CPU reads another line or writes into it (measured,
+ * POVL). qemu's memory is coherent, so firmware missing a fence used to pass here and fail on
+ * silicon. This tracks both buffers on every main-CPU SDRAM access and reports, without changing
+ * data: a DMA operation touching a line still held in the CPU write buffer (it would read stale
+ * memory, or have its output overwritten when the CPU line is committed), and a CPU read that
+ * hits a read line DMA has overwritten since the CPU fetched it. */
+static uint32_t frn_co_wline = ~0u, frn_co_rline = ~0u;
+static int frn_co_rstale;
+static const char *frn_co_rstale_by;
+static unsigned long frn_co_viol;
+static void frn_co_report(const char *what, const char *who, uint32_t line, uint32_t pc)
+{
+    if (++frn_co_viol <= 20)
+        fprintf(stderr, "[STRICT SDRAM-COHERENCY] %s: %s, SDRAM line 0x%08x (pc=%08x)\n",
+                what, who, 0x80000000u + (line << 5), pc);
+    else if (frn_co_viol == 21)
+        fprintf(stderr, "[STRICT SDRAM-COHERENCY] further violations not printed\n");
+}
+static inline void frn_co_cpu(uint32_t off, int wr, uint32_t pc)
+{
+    uint32_t line = off >> 5;
+    if (!wr) {
+        if (line == frn_co_wline) frn_co_wline = ~0u;               /* read of the held line commits it */
+        if (line == frn_co_rline) {
+            if (frn_co_rstale) {
+                frn_co_report("CPU read hit its read line after DMA overwrote it (stale data on silicon)",
+                              frn_co_rstale_by, line, pc);
+                frn_co_rstale = 0;                                    /* report once per line */
+            }
+        } else {
+            frn_co_rline = line; frn_co_rstale = 0;
+        }
+    } else {
+        frn_co_wline = line;                                          /* the previous held line is committed */
+        if (line == frn_co_rline) { frn_co_rline = ~0u; frn_co_rstale = 0; }
+    }
+}
+/* A DMA operation reads (wr = 0) or writes (wr = 1) [addr, addr + len) in SDRAM. addr is either a
+ * PRIME DMA register value (30-bit physical offset, 0x0xxxxxxx) or a CPU address (0x8xxxxxxx). */
+void k10d_dma_touch(uint32_t addr, uint32_t len, int wr, const char *who)
+{
+    uint32_t off = addr >= 0x80000000u ? addr - 0x80000000u : addr;
+    if (!len || off >= 0x10000000u) return;
+    if (off >= k10d_sdram_size) off &= (k10d_sdram_size - 1u);
+    uint32_t lo = off >> 5, hi = (off + len - 1u) >> 5;
+    if (frn_co_wline != ~0u && frn_co_wline >= lo && frn_co_wline <= hi) {
+        frn_co_report(wr ? "DMA writes a line the CPU still holds in its posted write buffer (CPU data will overwrite it)"
+                         : "DMA reads a line the CPU still holds in its posted write buffer (DMA sees stale memory)",
+                      who, frn_co_wline, 0);
+        frn_co_wline = ~0u;                                           /* report once */
+    }
+    if (wr && frn_co_rline != ~0u && frn_co_rline >= lo && frn_co_rline <= hi) {
+        frn_co_rstale = 1; frn_co_rstale_by = who;
+    }
+}
+
 /* Engine time per operation, billed by the device models with rates measured on Body #1 (Keel,
  * d362, PDMABW microbenchmark, not fitted to any recipe). The emulator completes DMA instantly, so
  * when the firmware really waited is unknown; the report gives a fully serial total and one with
@@ -164,9 +224,14 @@ static int frn_hw_xfer;
 /* Called from the main CPU's data access functions (rd8/16/32_raw, wr8/16/32_raw) only. Not from
  * frn_host: that resolver also serves instruction fetch (I-cached) and the image-processor / capture
  * DMA engines (k10d_img_ld8), none of which pay the uncached CPU row cost. */
-static inline void frn_sdram_cpu(uint32_t a, int wr, unsigned size)
+static inline void frn_sdram_cpu(uint32_t a, int wr, unsigned size, uint32_t pc)
 {
-    (void)size;   /* the Body #1 probe found no width dependence */
+    if (a - 0x80000000u < 0x10000000u) {
+        if (frn_hw_xfer) { k10d_dma_touch(a, size, wr, "d60/gdma DMA"); return; }
+        uint32_t o = a - 0x80000000u;
+        if (o >= k10d_sdram_size) o &= (k10d_sdram_size - 1u);
+        frn_co_cpu(o, wr, pc);
+    }
     if (likely(frn_sdram_prof == 0) || frn_hw_xfer) return;
     if (frn_sdram_prof < 0 && !frn_sdram_init()) return;
     uint32_t off = a - 0x80000000u;
@@ -1701,7 +1766,7 @@ static inline const uint8_t *frn_comp_host(uint32_t a, unsigned n)
 static inline uint32_t rd8_raw(CPUFRNState *e, uint32_t a)
 {
     ioc_note(e, a, 0, 8, 0);
-    if (e->board_main) frn_sdram_cpu(a, 0, 1);
+    if (e->board_main) frn_sdram_cpu(a, 0, 1, e->pc);
     if (!e->board_main) { const uint8_t *h = frn_comp_host(a, 1); return h ? h[0] : cpu_ldub_data(e, a); }
     if (a == 0x5c004023u || a == 0x5c004024u) return 0xffu;      /* serial channel 2 RX (idle bus) */
     /* 0x5c004000..0x5c004007 (CSIO ch0 rear LCD panel SPI) is modeled by hw/frn/k10d_lcd.c. */
@@ -1926,7 +1991,7 @@ static inline void mmioh_note(CPUFRNState *e, uint32_t a, uint32_t v)
 static inline void wr8_raw(CPUFRNState *e, uint32_t a, uint32_t v)
 {
     ioc_note(e, a, 1, 8, v);
-    if (e->board_main) frn_sdram_cpu(a, 1, 1);
+    if (e->board_main) frn_sdram_cpu(a, 1, 1, e->pc);
     mmioh_note(e, a, v);
     if (!e->board_main) { frn_wr_watch(e, a, v); cpu_stb_data(e, a, v); return; }
     if ((a == 0x5c004023u || a == 0x5c004024u)) { static int lg = -1, n; if (lg < 0) lg = getenv("FRN_CH2_LOG") ? 1 : 0;
@@ -1985,7 +2050,7 @@ static inline void wr8_raw(CPUFRNState *e, uint32_t a, uint32_t v)
 static inline uint32_t rd16_raw(CPUFRNState *e, uint32_t a)
 {
     ioc_note(e, a, 0, 16, 0);
-    if (e->board_main) frn_sdram_cpu(a, 0, 2);
+    if (e->board_main) frn_sdram_cpu(a, 0, 2, e->pc);
     if (!e->board_main) { const uint8_t *h = frn_comp_host(a, 2); return h ? (uint32_t)(h[0] << 8 | h[1]) : cpu_lduw_be_data(e, a); }
     /* Serial channel 2 at 0x5c004020 (same layout as the companion link at 0x5c004040:
      * +0 control/status, bit 0x100 start, bit 0x800 transfer done; data +3). The capture
@@ -2023,7 +2088,7 @@ static inline uint32_t rd16_raw(CPUFRNState *e, uint32_t a)
 static inline uint32_t rd32_raw(CPUFRNState *e, uint32_t a)
 {
     ioc_note(e, a, 0, 32, 0);
-    if (e->board_main) frn_sdram_cpu(a, 0, 4);
+    if (e->board_main) frn_sdram_cpu(a, 0, 4, e->pc);
     if (!e->board_main) { const uint8_t *h = frn_comp_host(a, 4); return h ? ((uint32_t)h[0] << 24 | h[1] << 16 | h[2] << 8 | h[3]) : cpu_ldl_be_data(e, a); }
     if (a < 0x50) return (rd8(e, a) << 24) | (rd8(e, a + 1) << 16)
                        | (rd8(e, a + 2) << 8) | rd8(e, a + 3);
@@ -2167,7 +2232,7 @@ static inline int frn_gdma_irq(CPUFRNState *e, int ch)
 static inline void wr16_raw(CPUFRNState *e, uint32_t a, uint32_t v)
 {
     ioc_note(e, a, 1, 16, v);
-    if (e->board_main) frn_sdram_cpu(a, 1, 2);
+    if (e->board_main) frn_sdram_cpu(a, 1, 2, e->pc);
     mmioh_note(e, a, v);
     if (unlikely(a - 0x10000000u < 0x00800000u) && e->board_main) {     /* FRN_FLASH_WRLOG: main flash writes */
         static int fl = -1; if (fl < 0) fl = getenv("FRN_FLASH_WRLOG") ? 1 : 0;
@@ -2209,7 +2274,7 @@ uint32_t frn_lcd_scanout;     /* debug: scanout base once programmed */
 static inline void wr32_raw(CPUFRNState *e, uint32_t a, uint32_t v)
 {
     ioc_note(e, a, 1, 32, v);
-    if (e->board_main) frn_sdram_cpu(a, 1, 4);
+    if (e->board_main) frn_sdram_cpu(a, 1, 4, e->pc);
     mmioh_note(e, a, v);
     if (!e->board_main) { frn_wr_watch(e, a, v); cpu_stl_be_data(e, a, v); return; }
     /* the main flash chip (hw/frn/k10d.c) has a 16-bit bus: a word store is two bus cycles */
