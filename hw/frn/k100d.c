@@ -90,7 +90,40 @@ static const MemoryRegionOps bg_ops = {
 /* ---- the board (target/frn/board.h) ---- */
 static void k100d_tick(CPUFRNState *env) { }
 
-static uint32_t k100d_irq_poll(CPUFRNState *env, int lean) { return 0; }
+/*
+ * Display frame interrupt. The display controller's interrupt enable (+0x10) and status (+0x12, write 1 to
+ * clear) registers: while enable bit 0x400 is set, status bit 0x400 rises once per frame. The SoC's interrupt
+ * summary at 0x70000012 shows it as bit 0x10, and the summary drives vector 18 (the firmware's dispatcher sends
+ * its source code 0x113 = vector 18 to the summary demux 0x10111022, which posts event 0x9020; the display
+ * driver then wakes the UI task). Frame rate 60 Hz on the emulated clock -- an assumption, not measured.
+ */
+#define K100D_FRAME_NS 16666667LL
+static uint16_t dc_ien, dc_ist;
+static int64_t dc_next_frame;
+
+static uint16_t dc_out;
+static void k100d_display_frames(void)
+{
+    if (!(dc_ien & 0x400) && !(dc_out & 0x8000)) { dc_next_frame = 0; return; }
+    int64_t now = frn_clock_ns();
+    if (!dc_next_frame) dc_next_frame = now + K100D_FRAME_NS;
+    if (now >= dc_next_frame) {
+        if (dc_ien & 0x400) dc_ist |= 0x400;
+        if (dc_out & 0x8000) dc_ist |= 0x0004;   /* hypothesis: end of frame, not gated by the enable register */
+        dc_next_frame += K100D_FRAME_NS;
+        if (dc_next_frame <= now) dc_next_frame = now + K100D_FRAME_NS;
+    }
+}
+static uint16_t k100d_irq_summary(void) { return (dc_ist & ((dc_ien & 0x400) | 0x0004)) ? 0x10 : 0; }
+
+/* board interrupt sources: 0 = the SoC interrupt summary on vector 18 */
+static const uint8_t k100d_irq_vec[1] = { 18 };
+static const char *const k100d_irq_name[1] = { "soc-summary" };
+static uint32_t k100d_irq_poll(CPUFRNState *env, int lean)
+{
+    k100d_display_frames();
+    return k100d_irq_summary() ? 1u : 0;
+}
 static void k100d_irq_taken(CPUFRNState *env, int src) { }
 
 /*
@@ -122,11 +155,13 @@ static uint8_t k100d_link_xfer(void *opaque, uint8_t from_companion)
  * (waits for & 0x3000 == 0x3000). The active bits follow the request bits; other bits read as written. Layer buffer
  * addresses are written to +0x8c/+0x90/+0x94 (SDRAM addresses, e.g. 0x801a5800 / 0x801c1a00).
  */
-static uint16_t dc_out;
 
 static bool k100d_bus_read(CPUFRNState *e, uint32_t a, int size, uint32_t *v)
 {
     if (a == 0x50060080u && size == 2) { *v = dc_out; return true; }
+    if (a == 0x50060010u && size == 2) { *v = dc_ien; return true; }        /* display interrupt enable */
+    if (a == 0x50060012u && size == 2) { *v = dc_ist; return true; }        /* display interrupt status */
+    if (a == 0x70000012u && size == 2) { *v = k100d_irq_summary(); return true; }   /* SoC interrupt summary */
     if (size == 1 && a == 0x60u) {           /* link status: RDRF, TDRE; control bits as stored */
         *v = (cpu_ldub_data(e, a) & 0x07u) | (lk_rdrf ? 0x10u : 0) | (lk_tx_full ? 0 : 0x08u);
         return true;
@@ -145,6 +180,11 @@ static bool k100d_bus_read(CPUFRNState *e, uint32_t a, int size, uint32_t *v)
 static void k100d_bus_write(CPUFRNState *e, uint32_t a, int size, uint32_t v, int phase)
 {
     if (size == 1 && a == 0x61u && phase == FRN_BUS_AFTER_STORE) { lk_tx = v; lk_tx_full = true; }   /* link send */
+    if (size == 2 && a == 0x50060010u && phase == FRN_BUS_AFTER_STORE) {
+        if (getenv("FRN_LCD_LOG") && v != dc_ien) fprintf(stderr, "[disp] interrupt enable 0x%04x\n", v & 0xffff);
+        dc_ien = v;
+    }
+    if (size == 2 && a == 0x50060012u && phase == FRN_BUS_AFTER_STORE) dc_ist &= ~v;   /* write 1 to clear */
     if (size == 2 && a == 0x50060080u && phase == FRN_BUS_AFTER_STORE) {                              /* display output */
         dc_out = (uint16_t)((v & ~0xa000u) | ((v & 0x4000u) << 1) | ((v & 0x1000u) << 1));
         if (getenv("FRN_LCD_LOG")) fprintf(stderr, "[disp] output control 0x%04x -> status 0x%04x\n", v & 0xffff, dc_out);
@@ -166,7 +206,9 @@ static const FrnBoard k100d_board = {
     .name = "k100d",
     .tick = k100d_tick,
     .tick_lean = k100d_tick,
-    .n_irq = 0,
+    .irq_vec = k100d_irq_vec,
+    .irq_name = k100d_irq_name,
+    .n_irq = 1,
     .irq_poll = k100d_irq_poll,
     .irq_taken = k100d_irq_taken,
     .bus_read = k100d_bus_read,
