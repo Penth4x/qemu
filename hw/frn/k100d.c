@@ -26,6 +26,9 @@
 #include "cpu.h"
 #include "target/frn/board.h"
 #include "hw/frn/frn_mcu.h"
+#include "hw/frn/k10d_companion.h"
+#include "hw/frn/frn_i2c_rtc.h"
+#include "hw/frn/k10d_lcd.h"
 
 #define K100D_ROM_BASE    0x10000000u
 #define K100D_ROM_SIZE    0x00800000u     /* window; the image is 0x440000 bytes */
@@ -112,8 +115,18 @@ static uint8_t k100d_link_xfer(void *opaque, uint8_t from_companion)
     return to_companion;
 }
 
+/*
+ * Display controller at 0x50060000 (located by its driver: the same enable handshake as the K10D's 0x40040004).
+ * +0x80 output control/status: two request/active pairs -- bit 14 (0x4000) requests and bit 15 reports active
+ * (driver waits for & 0xc000 == 0xc000, as the K10D's), bit 12 (0x1000) requests and bit 13 reports active
+ * (waits for & 0x3000 == 0x3000). The active bits follow the request bits; other bits read as written. Layer buffer
+ * addresses are written to +0x8c/+0x90/+0x94 (SDRAM addresses, e.g. 0x801a5800 / 0x801c1a00).
+ */
+static uint16_t dc_out;
+
 static bool k100d_bus_read(CPUFRNState *e, uint32_t a, int size, uint32_t *v)
 {
+    if (a == 0x50060080u && size == 2) { *v = dc_out; return true; }
     if (size == 1 && a == 0x60u) {           /* link status: RDRF, TDRE; control bits as stored */
         *v = (cpu_ldub_data(e, a) & 0x07u) | (lk_rdrf ? 0x10u : 0) | (lk_tx_full ? 0 : 0x08u);
         return true;
@@ -132,6 +145,10 @@ static bool k100d_bus_read(CPUFRNState *e, uint32_t a, int size, uint32_t *v)
 static void k100d_bus_write(CPUFRNState *e, uint32_t a, int size, uint32_t v, int phase)
 {
     if (size == 1 && a == 0x61u && phase == FRN_BUS_AFTER_STORE) { lk_tx = v; lk_tx_full = true; }   /* link send */
+    if (size == 2 && a == 0x50060080u && phase == FRN_BUS_AFTER_STORE) {                              /* display output */
+        dc_out = (uint16_t)((v & ~0xa000u) | ((v & 0x4000u) << 1) | ((v & 0x1000u) << 1));
+        if (getenv("FRN_LCD_LOG")) fprintf(stderr, "[disp] output control 0x%04x -> status 0x%04x\n", v & 0xffff, dc_out);
+    }
 }
 
 static bool k100d_key(const char *name, bool down) { return false; }
@@ -195,6 +212,10 @@ static void k100d_init(MachineState *machine)
         memory_region_init_alias(al, NULL, "k100d.sdram.alias", sdram, 0, k100d_sdram_size);
         memory_region_add_subregion(sysmem, K100D_SDRAM_BASE + off, al);
     }
+    frn_i2c_rtc_init(sysmem, 0x6c000120);   /* the RTC's I2C bus: same controller and RTC as the K10D's */
+    /* the rear TFT panel's CSIO channel (same layout, baud 0x88 and panel register 0x11 as the K10D's at
+     * 0x5c004000); its chip-select GPIO and interrupt line are not identified yet: always selected, no IRQ */
+    frn_lcd_panel_init(sysmem, 0x6c000100, 0, 0, NULL);
     k100d_host_low = memory_region_get_ram_ptr(low);
     k100d_host_rom = memory_region_get_ram_ptr(rom);
     k100d_host_sdram = memory_region_get_ram_ptr(sdram);
@@ -212,7 +233,20 @@ static void k100d_init(MachineState *machine)
 
     /* FRN_COMPANION=1: the companion MCU, its program at image offset 0x400000 (same MCU and layout as the
      * K10D's) */
-    frn_mcu_init(machine->cpu_type, k100d_host_rom, sz, 0x00400000u, &k100d_body);
+    /* The companion's body: the K10D body's inputs (switch matrix, slot and power pins, ADC values, EEPROM, AF
+     * module) as the working hypothesis -- the two cameras are expected to be very similar, and with them the
+     * K100D boots through the I2C RTC, the panel and display bring-up (with the bare body it stops at the first
+     * companion exchanges). UART 0 is the K100D's own link to the main CPU; the K10D's CSIO link (UART 3) does
+     * not exist here. FRN_K100D_BODY=minimal: the bare body (inputs pulled up, ADC full scale). */
+    static FrnMcuBody body_k10d_inputs;
+    const FrnMcuBody *body = &k100d_body;
+    if (!getenv("FRN_K100D_BODY") || strcmp(getenv("FRN_K100D_BODY"), "minimal")) {
+        body_k10d_inputs = *k10d_body_ops();
+        body_k10d_inputs.uart[0] = k100d_body.uart[0];
+        body_k10d_inputs.uart[3] = (FrnMcuUartPeer){ 0 };
+        body = &body_k10d_inputs;
+    }
+    frn_mcu_init(machine->cpu_type, k100d_host_rom, sz, 0x00400000u, body);
 
     CPUFRNState *env = &cpu->env;
     env->board_main = true;

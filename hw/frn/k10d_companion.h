@@ -9,6 +9,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "hw/frn/frn_mcu.h"
+const FrnMcuBody *k10d_body_ops(void);   /* the K10D body's hooks (hw/frn/k10d_body.c) */
 
 int k10d_companion_enabled(void);
 /* the companion program is the 256 KiB at prog_offset in the update image (K10D 0x800000) */

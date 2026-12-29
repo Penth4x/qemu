@@ -4,13 +4,18 @@ config FRN_K10D
     depends on FRN
     select PFLASH_CFI02
     select FRN_MCU
+    select FRN_I2C_RTC
 
 config FRN_K100D
     bool
     default y
     depends on FRN
     select FRN_MCU
+    select FRN_I2C_RTC
 
 config FRN_MCU
     bool
     depends on FRN
+
+config FRN_I2C_RTC
+    bool

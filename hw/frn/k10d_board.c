@@ -145,7 +145,7 @@ static bool k10d_bus_read(CPUFRNState *e, uint32_t a, int size, uint32_t *v)
         /* Black-box DSP GPIO handshake at 0x50000106: the firmware sets bit 0x40 ("byte
          * ready" req to DSP) and polls bit 0x01 ("DSP ready" ack). Model the DSP acking:
          * bit 0x01 mirrors bit 0x40 (ack follows req), so the per-byte handshake proceeds. */
-        /* 0x5c005000..0x5c00500f (Fujitsu I2C + Ricoh R2025S RTC) is modeled by hw/frn/k10d_rtc.c. */
+        /* 0x5c005000..0x5c00500f (Fujitsu I2C + Ricoh R2025S RTC) is modeled by hw/frn/frn_i2c_rtc.c. */
         /* FRN_GPIO107=hex: main-CPU input pins on port 0x50000107, ORed into reads. Bits 0x20 /
          * 0x80 / 0x40 are the active-low inputs the screen manager reports as status items
          * 0x2b / 0x2c / 0x2d (flag objects at screen manager +0x68/+0x6c/+0x70); the port is

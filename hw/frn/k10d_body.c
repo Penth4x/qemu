@@ -623,6 +623,8 @@ static const FrnMcuBody k10d_body = {
     },
 };
 
+const FrnMcuBody *k10d_body_ops(void) { return &k10d_body; }   /* hw/frn/k100d.c starts from it */
+
 void k10d_companion_init(const char *cpu_type, const uint8_t *image, size_t image_len, size_t prog_offset)
 {
     frn_mcu_init(cpu_type, image, image_len, prog_offset, &k10d_body);

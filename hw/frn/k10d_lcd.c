@@ -64,6 +64,12 @@ typedef struct K10DLcdState {
     bool     panel_on;
 
     int      log_enabled;
+
+    /* the panel's chip select: a GPIO byte and active-low bit mask (cs_addr 0: always selected) */
+    hwaddr   cs_addr;
+    uint8_t  cs_mask;
+    /* the CSIO channel's interrupt line (NULL: not wired) */
+    void   (*irq)(int level);
 } K10DLcdState;
 
 static K10DLcdState g_lcd;
@@ -157,9 +163,8 @@ static const MemoryRegionOps k10d_dispcfg_ops = {
 
 static void k10d_panel_spi_byte(uint8_t tx)
 {
-    /* CS pin is svc 0x2c = 0x50000103 bit 4 (0x10), active-low. */
-    uint8_t port3 = read_gpio_byte(0x50000103u);
-    if (port3 & 0x10u) {
+    /* chip select, active-low (K10D: svc 0x2c = 0x50000103 bit 4) */
+    if (g_lcd.cs_addr && (read_gpio_byte(g_lcd.cs_addr) & g_lcd.cs_mask)) {
         g_lcd.spi_phase = 0;
         return;
     }
@@ -218,7 +223,7 @@ static void k10d_csio0_write(void *opaque, hwaddr off, uint64_t val, unsigned si
         /* spi_port_driver_reset_regs @ 0x1044047e writes 0x0204: reset SPI framing */
         if (nv == 0x0204u) {
             g_lcd.spi_phase = 0;
-            k10d_dev_irq_set(K10D_DEV_IRQ_CSIO0, 0);
+            if (g_lcd.irq) g_lcd.irq(0);
             return;
         }
         /* spi_start_xfer @ 0x10440570 clears bit 9 (0x0200) and sets bit 8 (0x0100) */
@@ -227,7 +232,7 @@ static void k10d_csio0_write(void *opaque, hwaddr off, uint64_t val, unsigned si
             /* Transfer completes: set RX/xfer-done bit 11 (0x0800), clear start bit 8 */
             g_lcd.csio_ctrl = (uint16_t)((g_lcd.csio_ctrl & ~0x0100u) | 0x0800u);
         }
-        k10d_dev_irq_set(K10D_DEV_IRQ_CSIO0, (g_lcd.csio_ctrl & 0x1800u) == 0x1800u);
+        if (g_lcd.irq) g_lcd.irq((g_lcd.csio_ctrl & 0x1800u) == 0x1800u);
         return;
     }
     if (size == 1) {
@@ -295,12 +300,35 @@ bool k10d_lcd_csio0_irq(void)
     return (g_lcd.csio_ctrl & 0x1800u) == 0x1800u;
 }
 
-void k10d_lcd_init(MemoryRegion *sysmem)
+static void lcd_state_init(void)
 {
     memset(&g_lcd, 0, sizeof(g_lcd));
     g_lcd.log_enabled = -1;
     g_lcd.csio_ctrl = 0x0204u;
     g_lcd.csio_baud = 0x88u;
+}
+
+static void lcd_panel_map(MemoryRegion *sysmem, hwaddr base, hwaddr cs_addr, uint8_t cs_mask, void (*irq)(int))
+{
+    g_lcd.cs_addr = cs_addr;
+    g_lcd.cs_mask = cs_mask;
+    g_lcd.irq = irq;
+    MemoryRegion *csio0 = g_new(MemoryRegion, 1);
+    memory_region_init_io(csio0, NULL, &k10d_csio0_ops, &g_lcd, "frn.csio0-lcd", 8);
+    memory_region_add_subregion_overlap(sysmem, base, csio0, 1);
+}
+
+void frn_lcd_panel_init(MemoryRegion *sysmem, hwaddr base, hwaddr cs_addr, uint8_t cs_mask, void (*irq)(int))
+{
+    lcd_state_init();
+    lcd_panel_map(sysmem, base, cs_addr, cs_mask, irq);
+}
+
+static void k10d_csio0_irq_line(int level) { k10d_dev_irq_set(K10D_DEV_IRQ_CSIO0, level); }
+
+void k10d_lcd_init(MemoryRegion *sysmem)
+{
+    lcd_state_init();
 
     MemoryRegion *t04 = g_new(MemoryRegion, 1);
     memory_region_init_io(t04, NULL, &k10d_timing04_ops, &g_lcd, "frn.lcd-timing04", 2);
@@ -310,7 +338,5 @@ void k10d_lcd_init(MemoryRegion *sysmem)
     memory_region_init_io(cfg, NULL, &k10d_dispcfg_ops, &g_lcd, "frn.disp-cfg", 8);
     memory_region_add_subregion_overlap(sysmem, 0x40080000, cfg, 1);
 
-    MemoryRegion *csio0 = g_new(MemoryRegion, 1);
-    memory_region_init_io(csio0, NULL, &k10d_csio0_ops, &g_lcd, "frn.csio0-lcd", 8);
-    memory_region_add_subregion_overlap(sysmem, 0x5c004000, csio0, 1);
+    lcd_panel_map(sysmem, 0x5c004000, 0x50000103u, 0x10u, k10d_csio0_irq_line);
 }

@@ -17,6 +17,9 @@
  *      spi_reg_driver.c @ 0x10443458..0x10443ecc)
  */
 void k10d_lcd_init(MemoryRegion *sysmem);
+/* The CSIO channel + rear TFT panel SPI slave alone (the K100D's at 0x6c000100): 8 registers at base, the panel's
+ * active-low chip select at cs_addr & cs_mask (cs_addr 0: always selected), the channel's interrupt line (or NULL). */
+void frn_lcd_panel_init(MemoryRegion *sysmem, hwaddr base, hwaddr cs_addr, uint8_t cs_mask, void (*irq)(int level));
 
 /* Panel SPI state queried by hw/frn/k10d_display.c */
 bool k10d_lcd_panel_is_on(void);

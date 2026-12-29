@@ -20,7 +20,7 @@
 #include "cpu.h"
 #include "k10d_display.h"
 #include "hw/frn/k10d_board.h"
-#include "k10d_rtc.h"
+#include "frn_i2c_rtc.h"
 #include "k10d_lcd.h"
 #include "k10d_usb.h"
 #include "k10d_sd.h"
@@ -1470,7 +1470,7 @@ static void k10d_init(MachineState *machine)
         memory_region_init_io(csio2, NULL, &frn_csio12_ops, (void *)(uintptr_t)2, "frn.csio2", 8);
         memory_region_add_subregion_overlap(sysmem, 0x5c004040, csio2, 1);
     }
-    k10d_rtc_init(sysmem);
+    frn_i2c_rtc_init(sysmem, 0x5c005000);
     /* 0x5c002000-0x5c00203f is a bank of four reload timers (firmware timer class,
      * vtable 0x105a05a0), not OSDC status. Their behavior is modeled in
      * target/frn/op_helper.c (frn_tmr_*); here they are plain RAM in blk5c. */

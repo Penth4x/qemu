@@ -1,5 +1,6 @@
 /*
- * Pentax K10D Fujitsu FR I2C controller (0x5c005000..0x5c00500f) + Ricoh R2025S/D RTC.
+ * Fujitsu FR I2C controller (16 registers) + Ricoh R2025S/D RTC, as in the Pentax K10D (at 0x5c005000) and
+ * K100D (at 0x6c000120, the same register layout and RTC sub-address 0xe0 seen in its firmware).
  *
  * Derived directly from stock K10D 1.31 firmware drivers:
  *   - uart_bus_subsys_mgr_init_driver @ 0x10440196 (cpu/src/hardware/uart_bus_subsys_mgr.c):
@@ -31,7 +32,7 @@
 #include <string.h>
 #include <time.h>
 #include "cpu.h"
-#include "k10d_rtc.h"
+#include "frn_i2c_rtc.h"
 #include "hw/frn/frn_env.h"   /* last: caches every getenv */
 
 enum {
@@ -42,7 +43,7 @@ enum {
     I2C_NACKED,
 };
 
-static uint8_t i2c_regs[16];     /* 0x5c005000..0x5c00500f */
+static uint8_t i2c_regs[16];     /* the controller's 16 registers */
 static uint8_t rtc_regs[16];     /* R2025S internal registers 0x00..0x0f */
 static int i2c_state = I2C_IDLE;
 static uint8_t rtc_reg_ptr = 0;
@@ -345,9 +346,9 @@ static const MemoryRegionOps k10d_rtc_ops = {
     .valid = { .min_access_size = 1, .max_access_size = 4 },
 };
 
-void k10d_rtc_init(MemoryRegion *sysmem)
+void frn_i2c_rtc_init(MemoryRegion *sysmem, hwaddr base)
 {
     MemoryRegion *mr = g_new(MemoryRegion, 1);
-    memory_region_init_io(mr, NULL, &k10d_rtc_ops, NULL, "k10d.i2c_rtc", 0x10);
-    memory_region_add_subregion_overlap(sysmem, 0x5c005000, mr, 1);
+    memory_region_init_io(mr, NULL, &k10d_rtc_ops, NULL, "frn.i2c_rtc", 0x10);
+    memory_region_add_subregion_overlap(sysmem, base, mr, 1);
 }
