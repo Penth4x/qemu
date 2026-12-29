@@ -44,7 +44,10 @@ window.qemu = await Module({
   print: log, printErr: (s) => { if (!s.includes('unsupported syscall')) log(s); },
   preRun: [(M) => {
     M.FS.writeFile('/fw.bin', fw);
-    Object.assign(M.ENV, { FRN_ENTRY: '100F0000', FRN_COMPANION: '1', FRN_CAP_MODEL: '1' });
+    Object.assign(M.ENV, { FRN_ENTRY: '100F0000', FRN_COMPANION: '1', FRN_CAP_MODEL: '1',
+      /* SDL's software renderer (canvas putImageData). Where WebGL exists SDL otherwise picks its GL
+       * renderer, which fails on the emulator's worker thread: "GLctx is undefined" in createShader. */
+      SDL_RENDER_DRIVER: 'software' });
     /* ?env=K=V,K=V adds qemu-frn environment knobs (debug logs, FRN_INPUT scripts) */
     for (const kv of (new URLSearchParams(location.search).get('env') || '').split(',').filter(Boolean)) {
       const i = kv.indexOf('='); M.ENV[kv.slice(0, i)] = kv.slice(i + 1);
