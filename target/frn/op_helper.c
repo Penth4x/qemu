@@ -1896,6 +1896,21 @@ static inline uint32_t rd16_raw(CPUFRNState *e, uint32_t a)
     { int bc = frn_btm_ch(a); if (bc >= 0) return frn_btm_read(e, bc, a & 7, cpu_lduw_be_data(e, a)); }
     { uint32_t r = frn_ld16(e, a); frn_rbw_check(e, a, 2, r); return r; }
 }
+/*
+ * FR60 bit search module (FR60 hardware manual 11.2; REALOS's scheduler uses it to find the highest ready
+ * priority). 32-bit writes: 0x3F0 finds the first 0 from the MSB, 0x3F4 the first 1, 0x3F8 the first bit (from
+ * bit 30) that differs from the MSB. The result at 0x3FC counts from the MSB (bit 31 -> 0, bit 0 -> 31), 32 if
+ * none. Reading 0x3F4 returns the save word: written back to 0x3F4 it restores the same result, whatever register
+ * was written last (the manual's save/restore procedure).
+ */
+static void frn_bsm_write(CPUFRNState *e, uint32_t a, uint32_t v)
+{
+    uint32_t r = 32;
+    if (a == 0x3f0u) v = ~v;                                   /* first 0 = first 1 of the complement */
+    if (a == 0x3f8u) { v = (v ^ (uint32_t)((int32_t)v >> 31)) & 0x7fffffffu; }   /* bits differing from the MSB */
+    if (v) r = (uint32_t)__builtin_clz(v);
+    e->bsm_result = r;
+}
 static inline uint32_t rd32_raw(CPUFRNState *e, uint32_t a)
 {
     ioc_note(e, a, 0, 32, 0);
@@ -1909,6 +1924,8 @@ static inline uint32_t rd32_raw(CPUFRNState *e, uint32_t a)
     { uint32_t fv; if (frn_force_lookup(a, &fv)) {
         if (frn_ft_active) fprintf(frn_ft_fp, "  R4 @0x%08x =0x%08x\n", a, fv);
         return fv; } }
+    if (a == 0x3fcu) return e->bsm_result;                                          /* bit search: result */
+    if (a == 0x3f4u) return e->bsm_result < 32 ? 0x80000000u >> e->bsm_result : 0;  /* bit search: save word */
     { uint32_t bv; if (e->board && e->board->bus_read(e, a, 4, &bv)) return bv; }   /* board devices */
     { uint32_t r = frn_ld32(e, a); frn_rbw_check(e, a, 4, r);
       if (frn_ft_active) fprintf(frn_ft_fp, "  R4 @0x%08x =0x%08x\n", a, r);
@@ -1988,6 +2005,7 @@ static inline void wr32_raw(CPUFRNState *e, uint32_t a, uint32_t v)
                     wr8(e, a + 2, v >> 8); wr8(e, a + 3, v); return; }
     frn_ft_mem('W', a, v, 4);
     frn_wr_hist(a); frn_wr_watch(e, a, v);
+    if (a == 0x3f0u || a == 0x3f4u || a == 0x3f8u) frn_bsm_write(e, a, v);   /* bit search module */
     if (e->board) e->board->bus_write(e, a, 4, v, FRN_BUS_BEFORE_STORE);   /* board devices */
     cpu_stl_be_data(e, a, v); frn_rbw_mark(a, 4);
 }

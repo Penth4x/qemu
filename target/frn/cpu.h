@@ -98,6 +98,8 @@ typedef struct CPUArchState {
     uint32_t ext_irq_vec;
     uint32_t ext_irq_level;
 
+    uint32_t bsm_result;         /* FR60 bit search module: the detection result (0-32) */
+
     /* Fields below survive CPU reset: set by the board when it creates the CPU. */
     struct {} end_reset_fields;
     bool board_main;             /* the K10D main CPU: runs the built-in main-board model */
