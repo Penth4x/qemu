@@ -192,6 +192,7 @@ static void k10d_bus_write(CPUFRNState *e, uint32_t a, int size, uint32_t v, int
     } else if (size == 1 && phase == FRN_BUS_AFTER_STORE) {
         k10d_link_write8(e, a, v);
     } else if (size == 2 && phase == FRN_BUS_AFTER_STORE) {
+        if (a == 0xd64 && (v & 0x8000)) k10d_sddma_start(e);   /* the SD block mover (k10d_sddma.c) */
         if ((a & 0xffff0000u) == 0x40060000u || (a - 0x40020000u) < 0x2000u || (a - 0x400f0000u) < 0x2000u) {   /* image-processor model */
             frn_bus_set_env(e); k10d_img_set_store(frn_bus_st8); k10d_img_set_load(frn_bus_ld8);
             k10d_img_write16(a, v & 0xffff, frn_trace_out(), frn_bus_ld16, frn_bus_ld32);

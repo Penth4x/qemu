@@ -16,24 +16,28 @@ case $REF in /*) ;; *) REF=$(pwd)/$REF ;; esac
 case $CAND in /*) ;; *) CAND=$(pwd)/$CAND ;; esac
 FW_DIR=${FW_DIR:-/home/memorai/k10d-emu/nojig-ladder-v3}
 FW=${FW:-dirty_stock_131.bin}
+SD_IMG=${SD_IMG:-/home/memorai/qemu-frn-perf/frn-perf/inputs/card.img}
 OUT=$(mktemp -d "${TMPDIR:-/tmp}/frn_parity.XXXXXX")
 cd "$FW_DIR" || { echo "FAIL: no firmware dir $FW_DIR"; exit 2; }
 
 # name|FRN_MAXINSN|FRN_INPUT   (jit-*: the same with FRN_JIT=1, the lean interpreter path; nocomp-*: without the
-# companion CPU model (FRN_COMPANION=0: the black-box DSP message model answers the link); FRN_MAXINSN ends the run -- the only exit that writes FRN_ENDSTATE -- at the
+# companion CPU model (FRN_COMPANION=0: the black-box DSP message model answers the link); sd-*: with an SD
+# card inserted (a fresh copy of $SD_IMG per run; the card images must also end identical); FRN_MAXINSN ends the run -- the only exit that writes FRN_ENDSTATE -- at the
 # first 2^20-instruction boundary at or after it)
 SCEN='boot270M|270000000|
 keys|330000000|insns=120000000:key=down;insns=12000000:key=right;insns=12000000:key=ret;insns=40000000:key=m;insns=40000000:key=down;insns=20000000:key=dot;insns=20000000:key=bracket_right
 jit-boot270M|270000000|
 nocomp-boot200M|200000000|
+sd-boot330M|330000000|
 jit-keys|330000000|insns=120000000:key=down;insns=12000000:key=right;insns=12000000:key=ret;insns=40000000:key=m;insns=40000000:key=down;insns=20000000:key=dot;insns=20000000:key=bracket_right'
 
 fail=0
 echo "$SCEN" | while IFS='|' read -r name maxi input; do
     for side in ref cand; do
         bin=$REF; [ $side = cand ] && bin=$CAND
-        jit=; comp=1; case $name in jit-*) jit=1 ;; nocomp-*) comp=0 ;; esac
-        env ${jit:+FRN_JIT=1} FRN_ENTRY=0x100F0000 FRN_COMPANION=$comp FRN_CAP_MODEL=1 ${input:+FRN_INPUT="$input"} FRN_MAXINSN="$maxi" \
+        jit=; comp=1; sd=; case $name in jit-*) jit=1 ;; nocomp-*) comp=0 ;; sd-*) sd="$OUT/$name.$side.img" ;; esac
+        [ -n "$sd" ] && cp "$SD_IMG" "$sd"
+        env ${jit:+FRN_JIT=1} ${sd:+FRN_SD="$sd" FRN_CARD_SLOT=1} FRN_ENTRY=0x100F0000 FRN_COMPANION=$comp FRN_CAP_MODEL=1 ${input:+FRN_INPUT="$input"} FRN_MAXINSN="$maxi" \
             FRN_ENDSTATE="$OUT/$name.$side.end" \
             timeout 900 "$bin" -M k10d -display none -audiodev none,id=nosnd -bios "$FW" \
             > "$OUT/$name.$side.log" 2>&1
@@ -44,7 +48,8 @@ echo "$SCEN" | while IFS='|' read -r name maxi input; do
     cic=$(grep -ao 'FRN_MAXINSN reached at [0-9]*' "$OUT/$name.cand.log" | grep -ao '[0-9]*$')
     nk=$(grep -ac '\[input\] step' "$OUT/$name.ref.log")
     if [ "$r" != 0 ] || [ "$c" != 0 ] || [ -z "$ric" ] || [ "$ric" != "$cic" ] \
-       || [ ! -s "$OUT/$name.ref.end" ] || ! cmp -s "$OUT/$name.ref.end" "$OUT/$name.cand.end"; then
+       || [ ! -s "$OUT/$name.ref.end" ] || ! cmp -s "$OUT/$name.ref.end" "$OUT/$name.cand.end" \
+       || { [ -e "$OUT/$name.ref.img" ] && ! cmp -s "$OUT/$name.ref.img" "$OUT/$name.cand.img"; }; then
         echo "FAIL $name: rc ref=$r cand=$c, exit ref=${ric:-none} cand=${cic:-none}"
         diff "$OUT/$name.ref.end" "$OUT/$name.cand.end" | head -8
         echo fail > "$OUT/FAILED"

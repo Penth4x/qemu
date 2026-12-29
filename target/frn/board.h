@@ -75,6 +75,15 @@ FILE *frn_trace_out(void);
  * watch default to it. Set by the board before the CPU runs; FRN_INPUT_TASKVAR overrides. */
 void frn_set_rtos_taskvar(uint32_t a);
 
+/*
+ * A bus master's word access (a board DMA engine) through the main CPU's full path, devices included; the core's
+ * observers count it as hardware, not the running task (the SDRAM profiler skips it; FRN_ETRACE records the
+ * store as a hardware store). frn_etr_hw records any other hardware store (width in bytes).
+ */
+uint32_t frn_hw_ld32(CPUFRNState *env, uint32_t a);
+void frn_hw_st32(CPUFRNState *env, uint32_t a, uint32_t v);
+void frn_etr_hw(int w, uint32_t a, uint32_t v);
+
 /* One instruction on a CPU other than the main one: take its pending interrupt request (ext_irq_vec /
  * ext_irq_level, at an instruction boundary), then execute one instruction (lean: the FRN_JIT executor). */
 void frn_cpu_take_irq(CPUFRNState *c);

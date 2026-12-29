@@ -647,12 +647,12 @@ static void frn_p67_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         /* The command has now positioned the card (load_block for a read / xfer_addr+wr_active
          * for a write). Run any port DMA that was armed before this command, so it transfers
          * THIS command's data rather than the previous command's stale position (see
-         * frn_dma_d60_start). */
+         * k10d_sddma_start). */
         if (sd_r >= 0) { int ri = cmd >> 8;   /* [torture] no DMA flush on a CMD_TIMEOUT */
           if (current_cpu) {
               CPUFRNState *de = &FRN_CPU(current_cpu)->env;
-              if (ri == 17 || ri == 18) frn_dma_d60_flush_read(de);
-              if (ri == 24 || ri == 25) frn_dma_d60_flush_write(de);
+              if (ri == 17 || ri == 18) k10d_sddma_flush_read(de);
+              if (ri == 24 || ri == 25) k10d_sddma_flush_write(de);
           } }
         /* Latch real SDHCI command/transfer completion (and optional FRN_SD_ERR fault injection).
          * [torture] skipped entirely on a CMD_TIMEOUT (sd_r < 0): no CMD_COMPLETE bit0, only the
