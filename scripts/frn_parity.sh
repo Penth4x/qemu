@@ -1,0 +1,51 @@
+#!/bin/sh
+# Bit-exact parity check between two qemu-frn binaries (refactor gate).
+#
+# Runs the same K10D scenarios on a reference binary and a candidate, with FRN_ENDSTATE (main and companion
+# CPU registers plus FNV hashes of every RAM region at exit), and passes only if every end state is
+# identical and every run reached its exit step. The stock-neutral check only proves a run executes; this
+# proves it executes the same.
+#
+# Usage: frn_parity.sh <reference-binary> [candidate=build/qemu-system-frn]
+# Env:   FW_DIR (default /home/memorai/k10d-emu/nojig-ladder-v3), FW (default dirty_stock_131.bin)
+set -u
+REF=$1
+HERE=$(cd "$(dirname "$0")/.." && pwd)
+CAND=${2:-$HERE/build/qemu-system-frn}
+case $REF in /*) ;; *) REF=$(pwd)/$REF ;; esac
+case $CAND in /*) ;; *) CAND=$(pwd)/$CAND ;; esac
+FW_DIR=${FW_DIR:-/home/memorai/k10d-emu/nojig-ladder-v3}
+FW=${FW:-dirty_stock_131.bin}
+OUT=$(mktemp -d "${TMPDIR:-/tmp}/frn_parity.XXXXXX")
+cd "$FW_DIR" || { echo "FAIL: no firmware dir $FW_DIR"; exit 2; }
+
+# name|FRN_MAXINSN|FRN_INPUT   (FRN_MAXINSN ends the run -- the only exit that writes FRN_ENDSTATE -- at the
+# first 2^20-instruction boundary at or after it)
+SCEN='boot270M|270000000|
+keys|330000000|insns=120000000:key=down;insns=12000000:key=right;insns=12000000:key=ret;insns=40000000:key=m;insns=40000000:key=down;insns=20000000:key=dot;insns=20000000:key=bracket_right'
+
+fail=0
+echo "$SCEN" | while IFS='|' read -r name maxi input; do
+    for side in ref cand; do
+        bin=$REF; [ $side = cand ] && bin=$CAND
+        env FRN_ENTRY=0x100F0000 FRN_COMPANION=1 FRN_CAP_MODEL=1 ${input:+FRN_INPUT="$input"} FRN_MAXINSN="$maxi" \
+            FRN_ENDSTATE="$OUT/$name.$side.end" \
+            timeout 900 "$bin" -M k10d -display none -audiodev none,id=nosnd -bios "$FW" \
+            > "$OUT/$name.$side.log" 2>&1
+        echo "$?" > "$OUT/$name.$side.rc"
+    done
+    r=$(cat "$OUT/$name.ref.rc"); c=$(cat "$OUT/$name.cand.rc")
+    ric=$(grep -ao 'FRN_MAXINSN reached at [0-9]*' "$OUT/$name.ref.log" | grep -ao '[0-9]*$')
+    cic=$(grep -ao 'FRN_MAXINSN reached at [0-9]*' "$OUT/$name.cand.log" | grep -ao '[0-9]*$')
+    nk=$(grep -ac '\[input\] step' "$OUT/$name.ref.log")
+    if [ "$r" != 0 ] || [ "$c" != 0 ] || [ -z "$ric" ] || [ "$ric" != "$cic" ] \
+       || [ ! -s "$OUT/$name.ref.end" ] || ! cmp -s "$OUT/$name.ref.end" "$OUT/$name.cand.end"; then
+        echo "FAIL $name: rc ref=$r cand=$c, exit ref=${ric:-none} cand=${cic:-none}"
+        diff "$OUT/$name.ref.end" "$OUT/$name.cand.end" | head -8
+        echo fail > "$OUT/FAILED"
+    else
+        echo "ok   $name: stopped at $ric, $nk input steps, end state identical ($(wc -l < "$OUT/$name.ref.end") lines)"
+    fi
+done
+if [ -e "$OUT/FAILED" ]; then echo "PARITY FAIL (logs in $OUT)"; exit 1; fi
+echo "PARITY OK (logs in $OUT)"
