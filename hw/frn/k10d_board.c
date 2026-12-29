@@ -219,6 +219,58 @@ static void k10d_bus_write(CPUFRNState *e, uint32_t a, int size, uint32_t v, int
     }
 }
 
+/*
+ * The companion MCU (hw/frn/k10d_companion.c) as the board's second CPU: the main CPU runs only once the
+ * companion has powered it (port D bit 0), and the companion runs one instruction per FRN_COMPANION_RATIO
+ * (default 4) main ones, stepped after each main batch so both stay on the instruction time base
+ * (deterministic).
+ */
+static bool k10d_main_powered(void)
+{
+    return !k10d_companion_env || k10d_companion_main_power();
+}
+
+static inline __attribute__((always_inline)) void k10d_companion_step(CPUFRNState *c, long *pclog_p, const int lean)
+{
+    long pclog = *pclog_p;
+    c->icount++;
+    frn_cpu_take_irq(c);
+    static long long pcfrom = -1;   /* FRN_COMPANION_PCLOG_FROM=n: start at its instruction n */
+    if (pcfrom < 0) { const char *f = getenv("FRN_COMPANION_PCLOG_FROM"); pcfrom = f ? atoll(f) : 0; }
+    if (unlikely(pclog > 0) && (long long)c->icount >= pcfrom) {
+        pclog--; *pclog_p = pclog;
+        fprintf(stderr, "[companion] #%llu pc 0x%05x sp 0x%05x r4 %08x r12 %08x ilm %u i %u\n",
+                (unsigned long long)c->icount, c->pc, c->regs[15], c->regs[4], c->regs[12],
+                c->ilm, c->i_flag);
+    }
+    /* the recompiled companion (FRN_COMPANION_XROM) runs only from its extra ROM: an instruction
+     * fetched below it is stock code -- a hybrid. Halt, loudly. */
+    if (unlikely(k10d_companion_xrom_base && c->pc < k10d_companion_xrom_base)
+        && !k10d_companion_ours_in_ram(c->pc)) {
+        fprintf(stderr, "\n[companion] *** STOCK CODE EXECUTED at 0x%05x (rp 0x%05x, ic %llu): the "
+                "recompiled companion must not run stock code ***\n", c->pc, c->rp,
+                (unsigned long long)c->icount);
+        exit(3);
+    }
+    frn_cpu_exec(c, lean);
+    if (lean) k10d_companion_tick_lean(); else k10d_companion_tick();
+}
+
+static void k10d_run_others(CPUFRNState *main, int insns, int lean)
+{
+    if (!k10d_companion_env) return;
+    static int owed;
+    CPUFRNState *c = k10d_companion_env;
+    static long pclog = -1;   /* FRN_COMPANION_PCLOG=n: log its first n instructions */
+    if (pclog < 0) { const char *pl = getenv("FRN_COMPANION_PCLOG"); pclog = pl ? strtol(pl, NULL, 0) : 0; }
+    static int ratio = -1;    /* FRN_COMPANION_RATIO: main instructions per companion one */
+    if (ratio < 0) { const char *rr = getenv("FRN_COMPANION_RATIO"); ratio = rr && atoi(rr) > 0 ? atoi(rr) : 4; }
+    if (lean)
+        for (owed += insns; owed >= ratio; owed -= ratio) k10d_companion_step(c, &pclog, 1);
+    else
+        for (owed += insns; owed >= ratio; owed -= ratio) k10d_companion_step(c, &pclog, 0);
+}
+
 /* FRN_ENDSTATE: the companion CPU and every host-backed memory, in the order the dump has always used */
 extern uint8_t *k10d_host_lowram, *k10d_host_rom, *k10d_host_rom_hi, *k10d_host_sdram, *k10d_host_wram;
 extern uint32_t k10d_sdram_size;
@@ -242,6 +294,8 @@ const FrnBoard k10d_board = {
     .irq_poll = k10d_irq_poll,
     .irq_taken = k10d_irq_taken,
     .bus_read = k10d_bus_read,
+    .main_powered = k10d_main_powered,
+    .run_others = k10d_run_others,
     .bus_write = k10d_bus_write,
     .dump_state = k10d_dump_state,
 };

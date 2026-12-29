@@ -2879,14 +2879,6 @@ static inline __attribute__((always_inline)) void frn_frames_step(void)
 static void frn_interp_one(CPUFRNState *env)
 {
     uint32_t *r = env->regs;
-    /* A recompiled companion (FRN_COMPANION_XROM) runs only from its extra ROM: fetching an instruction from
-     * the stock companion flash below it means stock code is running -- a hybrid. Halt, loudly. */
-    if (unlikely(!env->board_main && k10d_companion_xrom_base && env->pc < k10d_companion_xrom_base
-                 && !k10d_companion_ours_in_ram(env->pc))) {
-        fprintf(stderr, "\n[companion] *** STOCK CODE EXECUTED at 0x%05x (rp 0x%05x, ic %llu): the recompiled "
-                "companion must not run stock code ***\n", env->pc, env->rp, (unsigned long long)env->icount);
-        exit(3);
-    }
     if (unlikely(etr_on != 0)) {
         if (etr_on == -2) { if (frn_ic >= etr_from) etr_on = 1; }
         else if (etr_on < 0) etr_init();
@@ -3506,12 +3498,6 @@ static int frn_lean_ok(void)
 
 static void frn_interp_lean(CPUFRNState *env)
 {
-    if (unlikely(!env->board_main && k10d_companion_xrom_base && env->pc < k10d_companion_xrom_base
-                 && !k10d_companion_ours_in_ram(env->pc))) {
-        fprintf(stderr, "\n[companion] *** STOCK CODE EXECUTED at 0x%05x (rp 0x%05x, ic %llu): the recompiled "
-                "companion must not run stock code ***\n", env->pc, env->rp, (unsigned long long)env->icount);
-        exit(3);
-    }
     if (unlikely(etr_on != 0)) {
         if (etr_on == -2) { if (frn_ic >= etr_from) etr_on = 1; }
         else if (etr_on < 0) etr_init();
@@ -3652,33 +3638,11 @@ static void frn_take_ext_irq(CPUFRNState *e)
     e->pc = handler;
 }
 
-/* One companion instruction (see HELPER(frn_interp)).  always_inline with a constant `lean`, so the default
- * loop compiles exactly as before and FRN_JIT=1 gets k10d_companion_tick_lean without a per-step test. */
-static inline __attribute__((always_inline)) void frn_companion_step(CPUFRNState *c, long *pclog_p, const int lean)
+/* board.h: one instruction on a CPU other than the main one -- its interrupt request, then the instruction */
+void frn_cpu_take_irq(CPUFRNState *c) { frn_take_ext_irq(c); }
+void frn_cpu_exec(CPUFRNState *c, int lean)
 {
-    long pclog = *pclog_p;
-    c->icount++;
-    frn_take_ext_irq(c);
-    static long long pcfrom = -1;   /* FRN_COMPANION_PCLOG_FROM=n: start at its instruction n */
-    if (pcfrom < 0) { const char *f = getenv("FRN_COMPANION_PCLOG_FROM"); pcfrom = f ? atoll(f) : 0; }
-    if (unlikely(pclog > 0) && (long long)c->icount >= pcfrom) {
-        pclog--; *pclog_p = pclog;
-        fprintf(stderr, "[companion] #%llu pc 0x%05x sp 0x%05x r4 %08x r12 %08x ilm %u i %u\n",
-                (unsigned long long)c->icount, c->pc, c->regs[15], c->regs[4], c->regs[12],
-                c->ilm, c->i_flag);
-    }
-    /* the recompiled companion (FRN_COMPANION_XROM) runs only from its extra ROM: an instruction
-     * fetched below it is stock code -- a hybrid. This loop calls frn_exec_insn directly, so the
-     * check in frn_interp_one never saw the companion; it must be here. */
-    if (unlikely(k10d_companion_xrom_base && c->pc < k10d_companion_xrom_base)
-        && !k10d_companion_ours_in_ram(c->pc)) {
-        fprintf(stderr, "\n[companion] *** STOCK CODE EXECUTED at 0x%05x (rp 0x%05x, ic %llu): the "
-                "recompiled companion must not run stock code ***\n", c->pc, c->rp,
-                (unsigned long long)c->icount);
-        exit(3);
-    }
     if (lean) frn_exec_insn_jit(c); else frn_exec_insn(c);   /* one executor copy per mode: chain statics stay shared */
-    if (lean) k10d_companion_tick_lean(); else k10d_companion_tick();
 }
 
 void HELPER(frn_interp)(CPUFRNState *env)
@@ -3688,29 +3652,19 @@ void HELPER(frn_interp)(CPUFRNState *env)
     if (env->board_main) {
         frn_main_active = 1;
         frn_main_env_p = env;
-        /* with the companion MCU modelled, the main CPU only runs once the companion has powered it
-         * (port D bit 0); until then only the companion's time passes */
-        if (!k10d_companion_env || k10d_companion_main_power())
+        /* the board may hold the main CPU off (the K10D: until its companion powers it); its other CPUs'
+         * time still passes */
+        if (!env->board || !env->board->main_powered || env->board->main_powered())
         {
             if (frn_lean_ok())
                 for (int i = 0; i < batch; i++) { env->icount++; frn_interp_lean(env); }
             else
                 for (int i = 0; i < batch; i++) { env->icount++; frn_interp_one(env); }
         }
-        if (k10d_companion_env) {
-            /* the companion MCU (hw/frn/k10d_companion.c): one instruction per four main ones,
-             * stepped here so both stay on the instruction time base (deterministic) */
-            static int owed;
-            CPUFRNState *c = k10d_companion_env;
+        if (env->board && env->board->run_others) {
+            /* the board's other CPUs, stepped here so all stay on the main CPU's instruction time base */
             frn_main_active = 0;
-            static long pclog = -1;   /* FRN_COMPANION_PCLOG=n: log its first n instructions */
-            if (pclog < 0) { const char *pl = getenv("FRN_COMPANION_PCLOG"); pclog = pl ? strtol(pl, NULL, 0) : 0; }
-            static int ratio = -1;    /* FRN_COMPANION_RATIO: main instructions per companion one */
-            if (ratio < 0) { const char *rr = getenv("FRN_COMPANION_RATIO"); ratio = rr && atoi(rr) > 0 ? atoi(rr) : 4; }
-            if (frn_lean_ok())
-                for (owed += batch; owed >= ratio; owed -= ratio) frn_companion_step(c, &pclog, 1);
-            else
-                for (owed += batch; owed >= ratio; owed -= ratio) frn_companion_step(c, &pclog, 0);
+            env->board->run_others(env, batch, frn_lean_ok());
             frn_main_active = 1;
         }
         {   /* FRN_PC_SAMPLE=n: print the main CPU's pc every n of its instructions */

@@ -44,6 +44,12 @@ typedef struct FrnBoard {
     bool (*bus_read)(CPUFRNState *env, uint32_t a, int size, uint32_t *v);
     void (*bus_write)(CPUFRNState *env, uint32_t a, int size, uint32_t v, int phase);
 
+    /* The main CPU runs only while this returns true (NULL: always) -- e.g. until a companion CPU powers it. */
+    bool (*main_powered)(void);
+    /* after each batch of insns main-CPU instructions (run or held off): run the board's other CPUs for that
+     * much time, one instruction at a time with frn_cpu_take_irq + frn_cpu_exec (lean: FRN_JIT=1) */
+    void (*run_others)(CPUFRNState *main, int insns, int lean);
+
     /* FRN_ENDSTATE, after the main CPU: the board's other CPUs (frn_dump_cpu) and a hash of each of its
      * memories (frn_hash_bytes), one "name=hash" line each, so two runs can be compared */
     void (*dump_state)(FILE *f);
@@ -56,6 +62,11 @@ void frn_set_windows(CPUFRNState *env, const FrnMemWindow *w, int n);
 
 /* Where diagnostic device output goes: the FRN_TRACE file if one is open, else stderr. */
 FILE *frn_trace_out(void);
+
+/* One instruction on a CPU other than the main one: take its pending interrupt request (ext_irq_vec /
+ * ext_irq_level, at an instruction boundary), then execute one instruction (lean: the FRN_JIT executor). */
+void frn_cpu_take_irq(CPUFRNState *c);
+void frn_cpu_exec(CPUFRNState *c, int lean);
 
 /* FRN_ENDSTATE helpers: a CPU's registers as "<tag> name=value" lines, and the FNV-1a hash of n bytes
  * (0 for NULL). */
