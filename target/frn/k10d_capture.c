@@ -286,6 +286,37 @@ static void cap_deint_exec(void)
 }
 
 /* ---- 0x40100000 / 0x40128000: B2Y Bayer -> Planar YCbCr 4:2:2 Develop ---- */
+/* Silicon B2Y green demosaic, measured on Body #1 (d362): fitting the linear-bypass G output against
+ * the WB-scaled source DNG with symmetric 5x5 kernels gives 1.5 LSB rms at R/B sites and 2.1 at G
+ * sites (bilinear: 2-3.8). Weights x256, rows y-2..y+2. At G sites the native green is NOT passed
+ * through: it is low-passed with its diagonal greens (the main reason silicon is less noisy). */
+static inline int b2y_g_at_rb(const uint16_t *rm, const uint16_t *r0, const uint16_t *r1,
+                              const uint16_t *r2, const uint16_t *rp, uint32_t c)
+{
+    int a = 44 * r1[c]
+          + 58 * (r0[c] + r2[c] + r1[c - 1] + r1[c + 1])                       /* greens */
+          +  2 * (r0[c - 1] + r0[c + 1] + r2[c - 1] + r2[c + 1])               /* other colour */
+          -  8 * (rm[c] + rp[c] + r1[c - 2] + r1[c + 2])                       /* same colour, d=2 */
+          +  1 * (rm[c - 1] + rm[c + 1] + rp[c - 1] + rp[c + 1]
+                  + r0[c - 2] + r0[c + 2] + r2[c - 2] + r2[c + 2])             /* knight */
+          -  1 * (rm[c - 2] + rm[c + 2] + rp[c - 2] + rp[c + 2]);              /* corners */
+    a >>= 8;
+    return a < 0 ? 0 : a > 4095 ? 4095 : a;
+}
+static inline int b2y_g_at_g(const uint16_t *rm, const uint16_t *r0, const uint16_t *r1,
+                             const uint16_t *r2, const uint16_t *rp, uint32_t c)
+{
+    int a = 120 * r1[c]
+          +  25 * (r0[c - 1] + r0[c + 1] + r2[c - 1] + r2[c + 1])              /* diagonal greens */
+          +  17 * (r0[c] + r2[c] + r1[c - 1] + r1[c + 1])                      /* R / B neighbours */
+          +   3 * (rm[c] + rp[c] + r1[c - 2] + r1[c + 2])                      /* greens, d=2 */
+          -   5 * (rm[c - 1] + rm[c + 1] + rp[c - 1] + rp[c + 1]
+                   + r0[c - 2] + r0[c + 2] + r2[c - 2] + r2[c + 2])            /* knight */
+          -   1 * (rm[c - 2] + rm[c + 2] + rp[c - 2] + rp[c + 2]);             /* corners */
+    a >>= 8;
+    return a < 0 ? 0 : a > 4095 ? 4095 : a;
+}
+
 static void cap_b2y_exec(void)
 {
     cap_init_srgb_lut();
@@ -389,12 +420,13 @@ static void cap_b2y_exec(void)
      * both Stock sRGB and Film Lab custom tone curves bit-for-bit; else the computed sRGB fallback. */
     const uint8_t *gamma_lut = wr_4010[0xc000u] ? &bank_4010[0xc000u] : srgb_lut;
 
-    /* Unpack (out_w + 2) x (out_h + 2) 12-bit Bayer window with WB applied */
-    uint32_t bw = out_w + 2u;
-    uint32_t bh = out_h + 2u;
+    /* Unpack (out_w + 4) x (out_h + 4) 12-bit Bayer window with WB applied (2-pixel border for the
+     * 5x5 silicon green demosaic) */
+    uint32_t bw = out_w + 4u;
+    uint32_t bh = out_h + 4u;
     uint16_t *bayer = g_malloc((size_t)bw * bh * sizeof(uint16_t));
     for (uint32_t ry = 0; ry < bh; ry++) {
-        uint32_t sy = (y_org + ry > 0) ? (y_org + ry - 1u) : 0u;
+        uint32_t sy = (y_org + ry >= 2u) ? (y_org + ry - 2u) : 0u;
         const uint8_t *srow = cap_sdram_ptr(in_addr + sy * in_str, in_str);
         uint16_t *drow = bayer + (size_t)ry * bw;
         if (!srow) {
@@ -405,7 +437,7 @@ static void cap_b2y_exec(void)
          * when x_start==0 (every DNG develop, in_w==out_w), shifting the Bayer phase one column ->
          * R<->Gr and B<->Gb swapped -> the WB R/B boost landed on the wrong sites -> green/magenta cast. */
         for (uint32_t rx = 0; rx < bw; rx++) {
-            uint32_t sx = (x_start + rx > 0) ? (x_start + rx - 1u) : 0u;
+            uint32_t sx = (x_start + rx >= 2u) ? (x_start + rx - 2u) : 0u;
             if (sx >= in_w) sx = in_w - 1u;
             uint32_t o = (sx >> 1) * 3u;
             uint16_t v = (sx & 1u) == 0
@@ -436,9 +468,11 @@ static void cap_b2y_exec(void)
         uint32_t x0_par = x_start & 1u;
         uint32_t y0_par = y_org & 1u;
         for (uint32_t y = 0; y < out_h; y++) {
-            const uint16_t *r0 = bayer + (size_t)y * bw;
-            const uint16_t *r1 = r0 + bw;
-            const uint16_t *r2 = r1 + bw;
+            const uint16_t *rm = bayer + (size_t)y * bw;   /* row y-2 */
+            const uint16_t *r0 = rm + bw;                  /* row y-1 */
+            const uint16_t *r1 = r0 + bw;                  /* row y (centre) */
+            const uint16_t *r2 = r1 + bw;                  /* row y+1 */
+            const uint16_t *rp = r2 + bw;                  /* row y+2 */
             uint8_t *py  = dstY  + (size_t)y * out_w;
             uint8_t *pcb = dstCb + (size_t)y * c_str;
             uint8_t *pcr = dstCr + (size_t)y * c_str;
@@ -448,29 +482,29 @@ static void cap_b2y_exec(void)
             for (uint32_t x = 0; x < dev_w; x++) {
                 int xpar = (int)((x + x0_par) & 1u);
                 int R, G, B;
-                uint32_t c = x + 1u;
+                uint32_t c = x + 2u;
                 if (ypar == 0) {
                     if (xpar == 0) {
                         /* R site */
                         R = r1[c];
-                        G = (r0[c] + r2[c] + r1[c - 1] + r1[c + 1] + 2) >> 2;
+                        G = b2y_g_at_rb(rm, r0, r1, r2, rp, c);
                         B = (r0[c - 1] + r0[c + 1] + r2[c - 1] + r2[c + 1] + 2) >> 2;
                     } else {
                         /* Gr site */
                         R = (r1[c - 1] + r1[c + 1] + 1) >> 1;
-                        G = r1[c];
+                        G = b2y_g_at_g(rm, r0, r1, r2, rp, c);
                         B = (r0[c] + r2[c] + 1) >> 1;
                     }
                 } else {
                     if (xpar == 0) {
                         /* Gb site */
                         R = (r0[c] + r2[c] + 1) >> 1;
-                        G = r1[c];
+                        G = b2y_g_at_g(rm, r0, r1, r2, rp, c);
                         B = (r1[c - 1] + r1[c + 1] + 1) >> 1;
                     } else {
                         /* B site */
                         R = (r0[c - 1] + r0[c + 1] + r2[c - 1] + r2[c + 1] + 2) >> 2;
-                        G = (r0[c] + r2[c] + r1[c - 1] + r1[c + 1] + 2) >> 2;
+                        G = b2y_g_at_rb(rm, r0, r1, r2, rp, c);
                         B = r1[c];
                     }
                 }
@@ -492,10 +526,11 @@ static void cap_b2y_exec(void)
                     gg = (gg * g) >> 7; if (gg > 4095) gg = 4095;
                     bb = (bb * g) >> 7; if (bb > 4095) bb = 4095;
                 }
-                /* sRGB gamma 12 -> 8 bit (0x40100A00 bit11), else linear */
-                int sr = gamma_en ? gamma_lut[rr] : (rr >> 4);
-                int sg = gamma_en ? gamma_lut[gg] : (gg >> 4);
-                int sb = gamma_en ? gamma_lut[bb] : (bb >> 4);
+                /* sRGB gamma 12 -> 8 bit (0x40100A00 bit11). With gamma off, Body #1 outputs the LOW 8 bits
+                 * of the 12-bit value (it wraps, it does not scale; Keel d362). */
+                int sr = gamma_en ? gamma_lut[rr] : (rr & 0xff);
+                int sg = gamma_en ? gamma_lut[gg] : (gg & 0xff);
+                int sb = gamma_en ? gamma_lut[bb] : (bb & 0xff);
                 int Y, Cb, Cr;
                 if (ycbcr_en) {
                     /* RGB -> YCbCr matrix */
