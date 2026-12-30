@@ -8,7 +8,7 @@
  *           --export=run, then print run(7, part) for part = 4, 0, 1, 2, 3, 5 (B2Y+MCAS, DCT, matrix, resize, 3x3, YNR+EE).
  * Expected (both): 4:78b75f00 0:3326cbeb 1:2a681105 2:407c5ab2 3:d57cf365 5:a06443e0
  *
- * SPDX-License-Identifier: LGPL-2.0-or-later
+ * SPDX-License-Identifier: MIT
  */
 #include "prime_kernels.h"
 static uint8_t bank[0x10000], src[8][16], dstb[8][16], pa[4][64 * 64], pb[4][64 * 64], tmp[64 * 64];

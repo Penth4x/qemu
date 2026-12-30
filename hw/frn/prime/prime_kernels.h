@@ -9,7 +9,7 @@
  * & 0xffff). Results must be identical on every target: floating point appears only in the DCT, which is
  * compiled with -ffp-contract=off and rounds with an explicit round-half-even.
  *
- * SPDX-License-Identifier: LGPL-2.0-or-later
+ * SPDX-License-Identifier: MIT
  */
 #ifndef PRIME_KERNELS_H
 #define PRIME_KERNELS_H

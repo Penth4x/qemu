@@ -4,7 +4,7 @@
  * The silicon measurements behind each constant are described where the models use them
  * (hw/frn/k10d_capture.c, hw/frn/k10d_imgproc.c).
  *
- * SPDX-License-Identifier: LGPL-2.0-or-later
+ * SPDX-License-Identifier: MIT
  */
 #include "prime_kernels.h"
 

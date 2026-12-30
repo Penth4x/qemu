@@ -8,7 +8,7 @@
  * nothing, so MemorySanitizer must flag it, which shows the check works). CMODE=<hex> fixes the Engine C mode;
  * unimplemented C modes (0x04, 0x07, 0x80) are flagged the same way. Clean run: "fuzz done".
  *
- * SPDX-License-Identifier: LGPL-2.0-or-later
+ * SPDX-License-Identifier: MIT
  */
 #include <stdint.h>
 #include <stdio.h>

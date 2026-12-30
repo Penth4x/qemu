@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /* Generated once from the libm expressions hw/frn/k10d_capture.c used at runtime (glibc pow / cos / lrint,
  * printed exactly), so the shared kernels need no libm. */
 static const uint8_t prime_srgb_lut_tab[4096] = {
