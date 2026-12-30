@@ -900,3 +900,146 @@ void prime_imgp_b_xform(uint16_t mode, const uint8_t *src, uint8_t *dst,
                 dst[oy * so + ox] = src[(h - 1u - oy) * si + ox];
     }
 }
+
+/* ---- IMGP Engine C (0x400600C0): 12-bit BE packed Bayer arithmetic & spatial filter ---- */
+
+static inline uint16_t raw12_rd(const uint8_t *row, uint32_t x)
+{
+    uint32_t o = (x >> 1) * 3u;
+    return (x & 1u) == 0u
+        ? (uint16_t)(((uint16_t)row[o] << 4) | (row[o + 1u] >> 4))
+        : (uint16_t)(((uint16_t)(row[o + 1u] & 0x0fu) << 8) | row[o + 2u]);
+}
+
+static inline void raw12_wr_pair(uint8_t *row, uint32_t x, uint16_t a, uint16_t b)
+{
+    uint32_t o = (x >> 1) * 3u;
+    row[o]      = (uint8_t)(a >> 4);
+    row[o + 1u] = (uint8_t)(((a & 0x0fu) << 4) | (b >> 8));
+    row[o + 2u] = (uint8_t)(b & 0xffu);
+}
+
+uint16_t prime_imgp_c_raw12(uint16_t mode, uint16_t phase_d8,
+                            const uint8_t *src0, const uint8_t *src1, uint8_t *dst,
+                            uint32_t w, uint32_t h, uint32_t s0_px, uint32_t s1_px, uint32_t dst_px,
+                            const uint16_t da[4], const uint16_t e2[4], uint16_t clip_max,
+                            uint16_t *scratch)
+{
+    if (!w || !h || !src0) return 0u;
+    uint32_t sb0 = (s0_px * 3u) >> 1;
+    uint32_t sb1 = (s1_px * 3u) >> 1;
+    uint32_t sbd = (dst_px * 3u) >> 1;
+    int lim = (clip_max & 0x0fffu) ? (int)(clip_max & 0x0fffu) : 4095;
+    unsigned m = mode & 0xffu;
+    /* 0x400600D8 Bayer phase mapping (0=RGGB, 2=GRBG, 3=GBRG, 1=BGGR) */
+    unsigned pxor = (phase_d8 == 2u) ? 1u : (phase_d8 == 3u) ? 2u : (phase_d8 == 1u) ? 3u : 0u;
+
+    if (m == 0x00u || m == 0x01u) {
+        /* Per-Bayer-channel Q7 weighted blend / dark-frame subtract (silicon Body #2 d364):
+         * out = clamp((sxt12(da[site]) * src0 + sxt12(e2[site]) * src1) >> 7, 0, lim) */
+        if (!dst) return 0u;
+        int w0[4], w1[4];
+        for (int s = 0; s < 4; s++) { w0[s] = sxt(da[s], 12); w1[s] = sxt(e2[s], 12); }
+        for (uint32_t y = 0; y < h; y++) {
+            const uint8_t *r0 = src0 + y * sb0;
+            const uint8_t *r1 = src1 ? (src1 + y * sb1) : (const uint8_t *)0;
+            uint8_t *rd = dst + y * sbd;
+            for (uint32_t x = 0; x + 1u < w; x += 2u) {
+                uint16_t pair[2];
+                for (uint32_t k = 0; k < 2u; k++) {
+                    uint32_t xx = x + k;
+                    unsigned site = (((y & 1u) << 1) | (xx & 1u)) ^ pxor;
+                    int p0 = (int)raw12_rd(r0, xx);
+                    int p1 = r1 ? (int)raw12_rd(r1, xx) : 0;
+                    int v = (w0[site] * p0 + w1[site] * p1) >> 7;
+                    if (v < 0) v = 0; else if (v > lim) v = lim;
+                    pair[k] = (uint16_t)v;
+                }
+                raw12_wr_pair(rd, x, pair[0], pair[1]);
+            }
+        }
+        return 0u;
+    }
+
+    if (m == 0x03u || m == 0x83u) {
+        /* Hot-pixel / threshold counter (returns saturated 16-bit count for 0x400600F4; dst untouched) */
+        uint32_t cnt = 0;
+        int thr = (int)(da[0] & 0x0fffu);
+        for (uint32_t y = 0; y < h; y++) {
+            const uint8_t *r0 = src0 + y * sb0;
+            for (uint32_t x = 0; x < w; x++) {
+                if ((int)raw12_rd(r0, x) >= thr) {
+                    if (cnt < 0xffffu) cnt++;
+                }
+            }
+        }
+        return (uint16_t)cnt;
+    }
+
+    if ((m == 0x02u || m == 0x05u || m == 0x06u) && dst && scratch) {
+        /* Spatial same-color Bayer filters (silicon Body #2 d364):
+         * m=0x02: 3x3 same-color blur (8*c + 7*sum_8_nb) >> 6 (bit-exact: 3000 on 1000 -> 1250 / 1218)
+         * m=0x05: same-color hot-pixel suppression (replaces single-pixel outliers with neighbor mean)
+         * m=0x06: 5x5 same-color blur (8*c + 7*sum_8_nb2 + 4*sum_16_nb4) >> 7 (bit-exact: 1125 / 1109) */
+        for (uint32_t y = 0; y < h; y++) {
+            const uint8_t *r0 = src0 + y * sb0;
+            uint16_t *u = scratch + y * w;
+            for (uint32_t x = 0; x < w; x++) u[x] = raw12_rd(r0, x);
+        }
+        for (uint32_t y = 0; y < h; y++) {
+            uint8_t *rd = dst + y * sbd;
+            for (uint32_t x = 0; x + 1u < w; x += 2u) {
+                uint16_t pair[2];
+                for (uint32_t k = 0; k < 2u; k++) {
+                    int xx = (int)(x + k), yy = (int)y;
+                    int c = (int)scratch[y * w + (uint32_t)xx];
+                    int sum8 = 0, mx = 0, mn = 4095;
+                    for (int dy = -2; dy <= 2; dy += 2) {
+                        int sy = yy + dy;
+                        if (sy < 0) sy = (yy & 1);
+                        else if (sy >= (int)h) sy = (int)h - 2 + (yy & 1);
+                        for (int dx = -2; dx <= 2; dx += 2) {
+                            if (dy == 0 && dx == 0) continue;
+                            int sx = xx + dx;
+                            if (sx < 0) sx = (xx & 1);
+                            else if (sx >= (int)w) sx = (int)w - 2 + (xx & 1);
+                            int nv = (int)scratch[(uint32_t)sy * w + (uint32_t)sx];
+                            sum8 += nv;
+                            if (nv > mx) mx = nv;
+                            if (nv < mn) mn = nv;
+                        }
+                    }
+                    int v;
+                    if (m == 0x02u) {
+                        v = (8 * c + 7 * sum8) >> 6;
+                    } else if (m == 0x05u) {
+                        int mean = (sum8 + 4) >> 3;
+                        int spread = mx - mn;
+                        int d = c - mean;
+                        if (d < 0) d = -d;
+                        v = (d > spread + 64) ? mean : c;
+                    } else {
+                        int sum16 = 0;
+                        for (int dy = -4; dy <= 4; dy += 2) {
+                            int sy = yy + dy;
+                            if (sy < 0) sy = (yy & 1);
+                            else if (sy >= (int)h) sy = (int)h - 2 + (yy & 1);
+                            for (int dx = -4; dx <= 4; dx += 2) {
+                                if (dy >= -2 && dy <= 2 && dx >= -2 && dx <= 2) continue;
+                                int sx = xx + dx;
+                                if (sx < 0) sx = (xx & 1);
+                                else if (sx >= (int)w) sx = (int)w - 2 + (xx & 1);
+                                sum16 += (int)scratch[(uint32_t)sy * w + (uint32_t)sx];
+                            }
+                        }
+                        v = (8 * c + 7 * sum8 + 4 * sum16) >> 7;
+                    }
+                    if (v < 0) v = 0; else if (v > lim) v = lim;
+                    pair[k] = (uint16_t)v;
+                }
+                raw12_wr_pair(rd, x, pair[0], pair[1]);
+            }
+        }
+    }
+    return 0u;
+}

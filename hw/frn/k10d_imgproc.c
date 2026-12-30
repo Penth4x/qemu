@@ -408,6 +408,42 @@ int k10d_img_write16(uint32_t a, uint32_t v, FILE *log, uint32_t (*ram16)(uint32
                 g_free(ib); g_free(ob);
             }
         }
+        if (k10d_cap_enabled() && k == 2 && st8 && ld8) {
+            /* Engine C (0x400600C0..00FE): 12-bit BE packed Bayer arithmetic/filter (Body #2 d364). */
+            uint16_t mode = (uint16_t)(v & 0x00ffu);
+            uint32_t w  = r16(IMG_BASE + 0xc2) & 0x1ff8u;
+            uint32_t h  = r16(IMG_BASE + 0xc4) & 0x0ffeu;
+            uint32_t s0 = r16(IMG_BASE + 0xc6) & 0x1ff0u;
+            uint32_t s1 = r16(IMG_BASE + 0xc8) & 0x1ff0u;
+            uint32_t sd = r16(IMG_BASE + 0xca) & 0x1ff0u;
+            uint32_t a0 = r32(IMG_BASE + 0xcc) & 0x3ffffff0u;
+            uint32_t a1 = r32(IMG_BASE + 0xd0) & 0x3ffffff0u;
+            uint32_t ad = r32(IMG_BASE + 0xd4) & 0x3ffffff0u;
+            uint16_t d8 = r16(IMG_BASE + 0xd8) & 0x0003u;
+            uint16_t da[4] = { r16(IMG_BASE + 0xda), r16(IMG_BASE + 0xdc), r16(IMG_BASE + 0xde), r16(IMG_BASE + 0xe0) };
+            uint16_t e2[4] = { r16(IMG_BASE + 0xe2), r16(IMG_BASE + 0xe4), r16(IMG_BASE + 0xe6), r16(IMG_BASE + 0xe8) };
+            uint16_t ea = r16(IMG_BASE + 0xea) & 0x0fffu;
+            if (!s0) s0 = w;
+            if (!s1) s1 = w;
+            if (!sd) sd = w;
+            if (w && h && a0 && w <= 4096u && h <= 4096u && w <= s0 && w <= sd) {
+                uint32_t bw = (w * 3u) >> 1;
+                uint32_t sb0 = (s0 * 3u) >> 1, sb1 = (s1 * 3u) >> 1, sbd = (sd * 3u) >> 1;
+                uint8_t *ib0 = g_malloc(rc_span(h, bw, sb0));
+                uint8_t *ib1 = (a1 && w <= s1) ? g_malloc(rc_span(h, bw, sb1)) : NULL;
+                uint8_t *ob  = ad ? g_malloc(rc_span(h, bw, sbd)) : NULL;
+                uint16_t *scr = (mode == 2u || mode == 5u || mode == 6u) ? g_malloc((size_t)w * h * 2u) : NULL;
+                rc_load(ib0, 0x80000000u | a0, h, bw, sb0);
+                if (ib1) rc_load(ib1, 0x80000000u | a1, h, bw, sb1);
+                uint16_t cnt = prime_imgp_c_raw12(mode, d8, ib0, ib1, ob, w, h, s0, s1, sd, da, e2, ea, scr);
+                if (mode == 0x03u || mode == 0x83u) {
+                    regs[0xf4u >> 1] = cnt; written[0xf4u >> 1] = 1;
+                } else if (ob) {
+                    rc_store(0x80000000u | ad, ob, h, bw, sbd);
+                }
+                g_free(ib0); g_free(ib1); g_free(ob); g_free(scr);
+            }
+        }
         if (log_on && k == 0)
             fprintf(out, "[img] start A ctrl=%04x f82=%04x w84=%08x w88=%08x stride %04x/%04x "
                          "size %04x/%04x addr %08x -> %08x opt=%04x ien=%04x\n",

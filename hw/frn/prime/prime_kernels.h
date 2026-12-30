@@ -161,4 +161,16 @@ void prime_rc_interleave(const uint8_t *const in[4], uint8_t *out, uint32_t w, u
 void prime_imgp_b_xform(uint16_t mode, const uint8_t *src, uint8_t *dst,
                         uint32_t w, uint32_t h, uint32_t si, uint32_t so);
 
+/* ---- IMGP Engine C (0x400600C0): 12-bit BE packed Bayer RAW arithmetic / filter ---- */
+/* Operates on 12-bit big-endian packed Bayer frames (w x h pixels, strides in pixels; byte stride = px*3/2).
+ * mode = 0x400600C0 & 0xff: 0x00/0x01 per-Bayer-channel Q7 weighted blend (src0*da + src1*e2)>>7,
+ * 0x02 3x3 same-color blur, 0x03/0x83 hot-pixel counter (returns count, dst untouched),
+ * 0x05 same-color hot-pixel suppression, 0x06 5x5 same-color blur.
+ * scratch: if non-NULL, must hold w * h uint16_t (used for spatial modes 0x02/0x05/0x06). */
+uint16_t prime_imgp_c_raw12(uint16_t mode, uint16_t phase_d8,
+                            const uint8_t *src0, const uint8_t *src1, uint8_t *dst,
+                            uint32_t w, uint32_t h, uint32_t s0_px, uint32_t s1_px, uint32_t dst_px,
+                            const uint16_t da[4], const uint16_t e2[4], uint16_t clip_max,
+                            uint16_t *scratch);
+
 #endif
