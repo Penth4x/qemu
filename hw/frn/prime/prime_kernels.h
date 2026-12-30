@@ -153,4 +153,12 @@ void prime_rc_conv3x3(const uint8_t *in, uint8_t *out, uint32_t w, uint32_t rows
 void prime_rc_interleave(const uint8_t *const in[4], uint8_t *out, uint32_t w, uint32_t rows,
                          uint32_t si, uint32_t so);
 
+/* ---- IMGP Engine B (0x40060100): 2D hardware rotation / mirror / chroma resample ---- */
+/* Transforms an 8-bit w x h plane (stride si) into dst (stride so).
+ * mode = 0x40060100 & 0x1f: bits 4:2 select the dihedral transform (0=90CW, 1=90CCW,
+ * 2=anti-transpose, 3=transpose, 4=180, 5=H-flip, 6=V-flip); bits 1:0 = chroma mode
+ * (0=1:1, 1=2:1 vertical average on rotate, 2=2x vertical row doubling on rotate). */
+void prime_imgp_b_xform(uint16_t mode, const uint8_t *src, uint8_t *dst,
+                        uint32_t w, uint32_t h, uint32_t si, uint32_t so);
+
 #endif

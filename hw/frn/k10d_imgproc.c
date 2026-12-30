@@ -383,6 +383,31 @@ int k10d_img_write16(uint32_t a, uint32_t v, FILE *log, uint32_t (*ram16)(uint32
                 for (uint32_t y = 0; y < h; y++)
                     for (uint32_t x = 0; x < w; x++) st8(dst + y * stride + x, v & 0xff);
         }
+        if (k10d_cap_enabled() && k == 1 && st8 && ld8) {
+            /* Engine B (0x40060100..0112): hardware 2D dihedral rotation/mirror (Body #2 d364).
+             * imgp_sched_b_start sets addr0 to bottom row for op=1/3 and addr1 to bottom row
+             * for op=1/2/4/6; reconstruct top-row pointers before transforming via prime_imgp_b_xform. */
+            uint16_t mode = (uint16_t)(v & 0x001fu);
+            unsigned op = (mode >> 2) & 7u, sub = mode & 3u;
+            uint32_t a0 = 0x80000000u | (r32(IMG_BASE + 0x104) & 0x3ffffff0u);
+            uint32_t a1 = 0x80000000u | (r32(IMG_BASE + 0x108) & 0x3ffffff0u);
+            uint32_t s0 = r16(IMG_BASE + 0x10c) & 0x1ff0u;
+            uint32_t s1 = r16(IMG_BASE + 0x10e) & 0x1ff0u;
+            uint32_t w  = r16(IMG_BASE + 0x110) & 0x1ff0u;
+            uint32_t h  = r16(IMG_BASE + 0x112) & 0x1ff0u;
+            uint32_t ow = (op < 4u) ? h : w;
+            uint32_t oh = (op < 4u) ? ((sub == 1u) ? (w >> 1) : w) : h;
+            if (w && h && s0 && s1 && ow && oh && w <= s0 && ow <= s1 && w <= 4096u && h <= 4096u) {
+                uint32_t src_top = (op == 1u || op == 3u) ? (a0 - (h - 1u) * s0) : a0;
+                uint32_t dst_top = (op == 1u || op == 2u || op == 4u || op == 6u) ? (a1 - (oh - 1u) * s1) : a1;
+                uint8_t *ib = g_malloc(rc_span(h, w, s0));
+                uint8_t *ob = g_malloc(rc_span(oh, ow, s1));
+                rc_load(ib, src_top, h, w, s0);
+                prime_imgp_b_xform(mode, ib, ob, w, h, s0, s1);
+                rc_store(dst_top, ob, oh, ow, s1);
+                g_free(ib); g_free(ob);
+            }
+        }
         if (log_on && k == 0)
             fprintf(out, "[img] start A ctrl=%04x f82=%04x w84=%08x w88=%08x stride %04x/%04x "
                          "size %04x/%04x addr %08x -> %08x opt=%04x ien=%04x\n",

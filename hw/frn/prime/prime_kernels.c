@@ -849,3 +849,54 @@ void prime_rc_interleave(const uint8_t *const in[4], uint8_t *out, uint32_t w, u
             for (int k = 0; k < 4; k++)
                 out[y * so + 4 * x + k] = in[k] ? in[k][y * si + x] : 0;
 }
+
+/* ---- IMGP Engine B (0x40060100): hardware 2D dihedral rotation / mirror ---- */
+
+void prime_imgp_b_xform(uint16_t mode, const uint8_t *src, uint8_t *dst,
+                        uint32_t w, uint32_t h, uint32_t si, uint32_t so)
+{
+    unsigned op = (mode >> 2) & 7u;
+    unsigned sub = mode & 3u;
+    if (!w || !h) return;
+    if (op < 4u) {
+        /* 90-degree dihedral transforms (silicon Body #2 d364):
+         * op=0: 90 CW  dst[oy,ox] = src[h-1-ox, oy]
+         * op=1: 90 CCW dst[oy,ox] = src[ox,     w-1-oy]
+         * op=2: anti-T dst[oy,ox] = src[h-1-ox, w-1-oy]
+         * op=3: trans  dst[oy,ox] = src[ox,     oy]
+         * sub=2: 2x vertical row doubling (oy -> oy >> 1) for 4:2:2 chroma rotation.
+         * sub=1: 2:1 vertical pair average (out_h = w / 2) for 4:2:2 -> 4:2:0 rotation. */
+        if (sub == 1u) {
+            uint32_t oh = w >> 1;
+            for (uint32_t oy = 0; oy < oh; oy++) {
+                uint32_t c0 = oy * 2u, c1 = c0 + 1u;
+                if (op == 1u || op == 2u) { c0 = w - 1u - c0; c1 = w - 1u - c1; }
+                for (uint32_t ox = 0; ox < h; ox++) {
+                    uint32_t sr = (op == 0u || op == 2u) ? (h - 1u - ox) : ox;
+                    dst[oy * so + ox] = (uint8_t)(((int)src[sr * si + c0] + (int)src[sr * si + c1] + 1) >> 1);
+                }
+            }
+            return;
+        }
+        for (uint32_t oy = 0; oy < w; oy++) {
+            uint32_t sy_in = (sub == 2u) ? (oy >> 1) : oy;
+            uint32_t sc = (op == 1u || op == 2u) ? (w - 1u - sy_in) : sy_in;
+            for (uint32_t ox = 0; ox < h; ox++) {
+                uint32_t sr = (op == 0u || op == 2u) ? (h - 1u - ox) : ox;
+                dst[oy * so + ox] = src[sr * si + sc];
+            }
+        }
+    } else if (op == 4u) {         /* 180 deg rotation */
+        for (uint32_t oy = 0; oy < h; oy++)
+            for (uint32_t ox = 0; ox < w; ox++)
+                dst[oy * so + ox] = src[(h - 1u - oy) * si + (w - 1u - ox)];
+    } else if (op == 5u) {         /* horizontal flip */
+        for (uint32_t oy = 0; oy < h; oy++)
+            for (uint32_t ox = 0; ox < w; ox++)
+                dst[oy * so + ox] = src[oy * si + (w - 1u - ox)];
+    } else if (op == 6u) {         /* vertical flip */
+        for (uint32_t oy = 0; oy < h; oy++)
+            for (uint32_t ox = 0; ox < w; ox++)
+                dst[oy * so + ox] = src[(h - 1u - oy) * si + ox];
+    }
+}

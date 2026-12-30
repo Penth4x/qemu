@@ -6,7 +6,7 @@
  *   native: cc -O2 -DNATIVE -I hw/frn/prime hw/frn/prime/prime_xcheck.c hw/frn/prime/prime_kernels.c && ./a.out
  *   wasm:   clang --target=wasm32 -O3 -ffreestanding -nostdlib -c (both files), link with wasm-ld --no-entry
  *           --export=run, then print run(7, part) for part = 4, 0, 1, 2, 3, 5 (B2Y+MCAS, DCT, matrix, resize, 3x3, YNR+EE).
- * Expected (both): 4:78b75f00 0:3326cbeb 1:2a681105 2:407c5ab2 3:d57cf365 5:9710e7af
+ * Expected (both): 4:78b75f00 0:3326cbeb 1:2a681105 2:407c5ab2 3:d57cf365 5:979ad0ad
  *
  * SPDX-License-Identifier: LGPL-2.0-or-later
  */
@@ -89,6 +89,12 @@ uint32_t run(uint32_t seed, uint32_t part)
         for (int j = 0; j < 64 * 64; j++) pa[0][j] = rnd();
         prime_b2y_downscale_plane(&p, pa[0], 60, 60, 64, tmp);
         if (part == 5) mix(pa[0], 64 * 30);
+    }
+    for (int i = 0; i < 64; i++) {     /* IMGP Engine B (rotation/mirror) */
+        for (int j = 0; j < 32 * 32; j++) { pa[0][j] = rnd(); }
+        uint16_t bmodes[9] = { 0x00, 0x04, 0x08, 0x0c, 0x10, 0x14, 0x18, 0x01, 0x02 };
+        prime_imgp_b_xform(bmodes[i % 9], pa[0], pb[0], 16, 16, 16, 16);
+        if (part == 5) mix(pb[0], 16 * 16);
     }
     return h;
 }
