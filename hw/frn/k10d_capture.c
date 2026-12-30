@@ -1409,6 +1409,9 @@ static void cap_400a_exec(void)
     uint32_t sh  = b_rd16(bank_400a, 0x0006u) & 0x0ff8u;
     uint32_t ds  = b_rd16(bank_400a, 0x0012u) & 0x1ff0u;
     int fwd = (ms == 0x0800u), inv = (ms == 0x0400u);
+    /* Mode bits 13:12 select one of four LUT banks (channels), each 0x200 apart: LUT_A @ +0x100, LUT_B @ +0x180,
+     * LUT_C @ +0x200 (stock prime_resize_dma_write_lut_a/b/c, 0x400a0100/0300/0500/0700 for LUT_A). */
+    uint32_t lut_bank = ((mode >> 12) & 3u) * 0x200u;
     /* Filter modes (silicon s47): FDCT -> LUT_C (modes 0x8000/0x0200) -> LUT_A (0x8000/0x0100) -> IDCT.
      * CRITICAL: LUT_C runs BEFORE LUT_A (C-after-A mis-fits by ~10 LSB). LUT_C 64x10b signed @ +0x200,
      * LUT_A 64x10b Q8 gain @ +0x100 (LUT_B @ +0x180 not yet modelled). */
@@ -1460,12 +1463,12 @@ static void cap_400a_exec(void)
                 for (int i = 0; i < 64; i++) {
                     int F = f[i];
                     if (use_c) {   /* LUT_C: F_c = (F<0) ? min(0, F+C) : (F+C) */
-                        int C = b_rd16(bank_400a, 0x0200u + (uint32_t)i * 2u) & 0x3ff;
+                        int C = b_rd16(bank_400a, lut_bank + 0x0200u + (uint32_t)i * 2u) & 0x3ff;
                         if (C & 0x200) C -= 0x400;                 /* 10-bit signed */
                         F = (F < 0) ? (F + C < 0 ? F + C : 0) : (F + C);
                     }
                     if (use_a) {   /* LUT_A: F_a = trunc(F_c * A / 256), Q8 gain */
-                        int A = b_rd16(bank_400a, 0x0100u + (uint32_t)i * 2u) & 0x3ff;
+                        int A = b_rd16(bank_400a, lut_bank + 0x0100u + (uint32_t)i * 2u) & 0x3ff;
                         F = (F * A) / 256;                          /* C division truncates toward zero */
                     }
                     f[i] = F;
