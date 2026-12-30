@@ -23,7 +23,7 @@ echo "== zlib"; [ -f $S/zlib.tar.xz ] || curl -Lfs -o $S/zlib.tar.xz https://git
 mkdir -p $S/zlib && tar xJf $S/zlib.tar.xz -C $S/zlib --strip-components=1
 ( cd $S/zlib && emconfigure ./configure --prefix=$TARGET --static && emmake make install -j$N )
 echo "== libffi"; [ -d $S/libffi ] || git clone -q https://github.com/libffi/libffi $S/libffi
-( cd $S/libffi && git checkout -q v3.5.2 && autoreconf -fi >/dev/null 2>&1 && emconfigure ./configure --host=wasm64-unknown-linux --prefix=$TARGET \
+( cd $S/libffi && git checkout -q v3.5.2 && { autoreconf -fi > $S/libffi-autoreconf.log 2>&1 || { cat $S/libffi-autoreconf.log; exit 1; }; } && emconfigure ./configure --host=wasm64-unknown-linux --prefix=$TARGET \
     --enable-static --disable-shared --disable-dependency-tracking --disable-builddir --disable-multi-os-directory --disable-raw-api --disable-docs \
   && emmake make install SUBDIRS='include' -j$N )
 echo "== pixman"; [ -d $S/pixman ] || git clone -q https://gitlab.freedesktop.org/pixman/pixman $S/pixman
