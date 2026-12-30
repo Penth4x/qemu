@@ -403,6 +403,9 @@ int k10d_img_write16(uint32_t a, uint32_t v, FILE *log, uint32_t (*ram16)(uint32
                 uint8_t *ib = g_malloc(rc_span(h, w, s0));
                 uint8_t *ob = g_malloc(rc_span(oh, ow, s1));
                 rc_load(ib, src_top, h, w, s0);
+                /* Preload the destination: a transform the kernel does not implement (op 7) writes nothing,
+                 * and those bytes must stay as they are in memory, not become uninitialised heap. */
+                rc_load(ob, dst_top, oh, ow, s1);
                 prime_imgp_b_xform(mode, ib, ob, w, h, s0, s1);
                 rc_store(dst_top, ob, oh, ow, s1);
                 g_free(ib); g_free(ob);
@@ -435,6 +438,9 @@ int k10d_img_write16(uint32_t a, uint32_t v, FILE *log, uint32_t (*ram16)(uint32
                 uint16_t *scr = (mode == 2u || mode == 5u || mode == 6u) ? g_malloc((size_t)w * h * 2u) : NULL;
                 rc_load(ib0, 0x80000000u | a0, h, bw, sb0);
                 if (ib1) rc_load(ib1, 0x80000000u | a1, h, bw, sb1);
+                /* Preload the destination: modes the kernel does not implement (0x04, 0x07, 0x80, ...) write
+                 * nothing, and those bytes must stay as they are in memory, not become uninitialised heap. */
+                if (ob) rc_load(ob, 0x80000000u | ad, h, bw, sbd);
                 uint16_t cnt = prime_imgp_c_raw12(mode, d8, ib0, ib1, ob, w, h, s0, s1, sd, da, e2, ea, scr);
                 if (mode == 0x03u || mode == 0x83u) {
                     regs[0xf4u >> 1] = cnt; written[0xf4u >> 1] = 1;
