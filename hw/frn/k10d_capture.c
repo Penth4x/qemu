@@ -285,22 +285,38 @@ static void cap_b2y_exec(void)
     if (!in_str || !out_w || y_end <= y_start || out_w > 8192) return;
     uint32_t out_h = y_end - y_start;
     if (out_h > 8192) return;
-    k10d_dma_account(K10D_DMA_B2Y, 16.0 * out_w * out_h);   /* Body #1: 16.0 ns per output pixel */
-    k10d_dma_touch(in_addr + 6u * in_str, (out_h + 4u) * in_str, 0, "B2Y raw read");   /* rows y_org-2.. */
-    k10d_dma_touch(out_y,  out_w * out_h, 1, "B2Y Y write");
-    k10d_dma_touch(out_cb, (out_w >> 1) * out_h, 1, "B2Y Cb write");
-    k10d_dma_touch(out_cr, (out_w >> 1) * out_h, 1, "B2Y Cr write");
     uint32_t in_w = (in_str * 2u) / 3u;             /* 3936 pixels */
     /* Raw origin: Body #1 maps output (x, y) to raw (x + 8, y + 8) from the input address, a fixed
      * demosaic border (d362, measured by correlating B2Y crops with the source DNG). Changing out_w
      * (0x40128210) or the vertical start 0x4012810e does not move it; 0x4012810e / 0x40128110 only
      * give the line count. Centring ((in_w - out_w) / 2 = 32) and y_start = 16 shifted every frame. */
     const uint32_t x_start = 8u, y_org = 8u;
-    uint32_t c_str = (b_rd16(bank_4012, 0x8202u) == 2u) ? out_w : (out_w >> 1);
 
     PrimeB2y p;
     prime_b2y_from_regs(&p, bank_4010, wr_4010, b_rd16(bank_4012, 0x8108u));
     int wb_r = p.gain[0], wb_gr = p.gain[1], wb_gb = p.gain[2], wb_b = p.gain[3];
+    /* Output chroma stride: 4:4:4 (chroma_mode==1, 0x40128202==0) uses out_w; 4:2:2 & 4:2:0 use out_w/2 */
+    uint32_t c_str = (p.chroma_mode == 1) ? out_w : (out_w >> 1);
+    /* When hardware downscaler (0x40100D00 bit 15) is active, input strip width comes from
+     * 0x4012810C (full 1024px strips + 64px last-strip blocks, per stock ae_spi_transfer.c:293)
+     * while 0x40128210 holds the post-downscale DMA stride (e.g. 640 for 3840x2400 -> 640x480). */
+    int ds_active = p.ds_en && (p.ds_hdiv > 1 || p.ds_vdiv > 1);
+    uint32_t r810c = b_rd16(bank_4012, 0x810cu);
+    uint32_t dev_w = out_w;
+    if (ds_active && r810c != 0u) {
+        uint32_t n_full = (r810c >> 12) & 7u;
+        uint32_t last_blk = (r810c >> 6) & 0x3fu;
+        uint32_t cand = n_full * 1024u + (last_blk ? last_blk * 64u : 1024u);
+        if (cand > dev_w && cand <= in_w && cand <= 8192u) dev_w = cand;
+    }
+    uint32_t dst_h = ds_active ? (out_h / (uint32_t)p.ds_vdiv) : out_h;
+    if (!dst_h) dst_h = 1u;
+    k10d_dma_account(K10D_DMA_B2Y, 16.0 * dev_w * out_h);   /* Body #1: 16.0 ns per developed pixel */
+    k10d_dma_touch(in_addr + 6u * in_str, (out_h + 4u) * in_str, 0, "B2Y raw read");   /* rows y_org-2.. */
+    k10d_dma_touch(out_y,  out_w * dst_h, 1, "B2Y Y write");
+    uint32_t dst_c_rows = (p.chroma_mode == 2) ? ((dst_h + 1u) >> 1) : dst_h;
+    k10d_dma_touch(out_cb, c_str * dst_c_rows, 1, "B2Y Cb write");
+    k10d_dma_touch(out_cr, c_str * dst_c_rows, 1, "B2Y Cr write");
     if (p.ynr_nondef_cfg) {
         static int yl = 0;
         if (!yl++) fprintf(stderr, "[STRICT B2Y-YNR] 0x40100700 thr=%d with non-default 0x40100702=0x%04x "
@@ -337,9 +353,9 @@ static void cap_b2y_exec(void)
             "not applied (raw/wrong color); stock writes 0x0100.\n");
     }
 
-    /* Unpack (out_w + 4) x (out_h + 4) 12-bit Bayer window with WB applied (2-pixel border for the
+    /* Unpack (dev_w + 4) x (out_h + 4) 12-bit Bayer window with WB applied (2-pixel border for the
      * 5x5 silicon demosaic) */
-    uint32_t bw = out_w + 4u;
+    uint32_t bw = dev_w + 4u;
     uint32_t bh = out_h + 4u;
     uint16_t *bayer = g_malloc((size_t)bw * bh * sizeof(uint16_t));
     for (uint32_t ry = 0; ry < bh; ry++) {
@@ -357,46 +373,51 @@ static void cap_b2y_exec(void)
      * line buffer. Without the strip config (0x4012810c = 0x3340 = 4 strips x 1024, plus 0x40128212 /
      * 0x40128214), real silicon develops ONLY x=0..1023 and leaves x=1024..out_w-1 untouched in SDRAM
      * (the Slice #48 partial-width bug). Model that faithfully + log. */
-    uint32_t dev_w = out_w;
-    if (b_rd16(bank_4012, 0x810cu) == 0 && dev_w > 1024u) {
+    if (r810c == 0 && dev_w > 1024u) {
         dev_w = 1024u;
         static int sl = 0;
         if (!sl++) fprintf(stderr, "[STRICT B2Y-STRIP] 0x4012810c unset -> B2Y develops only x=0..1023 "
             "of %u (x>=1024 left untouched); stock writes 0x3340 (4 strips x 1024px).\n", out_w);
     }
     uint32_t c_rows = (p.chroma_mode == 2) ? ((out_h + 1u) >> 1) : out_h;
-    uint8_t *dstY  = cap_sdram_ptr(out_y,  out_w * out_h);
-    uint8_t *dstCb = cap_sdram_ptr(out_cb, c_str * c_rows);
-    uint8_t *dstCr = cap_sdram_ptr(out_cr, c_str * c_rows);
+    uint8_t *dstY  = cap_sdram_ptr(out_y,  out_w * dst_h);
+    uint8_t *dstCb = cap_sdram_ptr(out_cb, c_str * dst_c_rows);
+    uint8_t *dstCr = cap_sdram_ptr(out_cr, c_str * dst_c_rows);
     if (dstY && dstCb && dstCr) {
-        uint8_t *rcb = g_malloc(dev_w + 1u), *rcr = g_malloc(dev_w + 1u);   /* per-pixel Cb/Cr of a row */
         uint32_t c_row_w = (p.chroma_mode == 1) ? dev_w : (dev_w >> 1);
-        uint32_t c_copy = c_row_w < c_str ? c_row_w : c_str;
+        /* When downscaling, develop full dev_w x out_h into temp planes, downscale, then copy to dst */
+        uint8_t *workY  = ds_active ? g_malloc((size_t)dev_w * out_h)     : dstY;
+        uint8_t *workCb = ds_active ? g_malloc((size_t)c_row_w * c_rows)  : dstCb;
+        uint8_t *workCr = ds_active ? g_malloc((size_t)c_row_w * c_rows)  : dstCr;
+        uint32_t wy_str = ds_active ? dev_w   : out_w;
+        uint32_t wc_str = ds_active ? c_row_w : c_str;
+        uint32_t c_copy = c_row_w < wc_str ? c_row_w : wc_str;
+        uint8_t *rcb = g_malloc(dev_w + 1u), *rcr = g_malloc(dev_w + 1u);   /* per-pixel Cb/Cr of a row */
         uint8_t *cb_row = g_malloc(c_row_w + 1u), *cr_row = g_malloc(c_row_w + 1u);
         uint8_t *cb_prev = (p.chroma_mode == 2) ? g_malloc(c_row_w + 1u) : NULL;
         uint8_t *cr_prev = (p.chroma_mode == 2) ? g_malloc(c_row_w + 1u) : NULL;
         if (!p.ynr_en && !p.ee_en) {
             for (uint32_t y = 0; y < out_h; y++) {
                 prime_b2y_develop_row(&p, bayer, bw, y, x_start & 1u, y_org & 1u, dev_w,
-                                      dstY + (size_t)y * out_w, cb_row, cr_row, rcb, rcr);
+                                      workY + (size_t)y * wy_str, cb_row, cr_row, rcb, rcr);
                 if (p.chroma_mode == 2) {
                     if ((y & 1u) == 0) {
                         memcpy(cb_prev, cb_row, c_copy); memcpy(cr_prev, cr_row, c_copy);
                         if (y + 1u == out_h) {
-                            memcpy(dstCb + (size_t)(y >> 1) * c_str, cb_row, c_copy);
-                            memcpy(dstCr + (size_t)(y >> 1) * c_str, cr_row, c_copy);
+                            memcpy(workCb + (size_t)(y >> 1) * wc_str, cb_row, c_copy);
+                            memcpy(workCr + (size_t)(y >> 1) * wc_str, cr_row, c_copy);
                         }
                     } else {
-                        uint8_t *dcb = dstCb + (size_t)(y >> 1) * c_str;
-                        uint8_t *dcr = dstCr + (size_t)(y >> 1) * c_str;
+                        uint8_t *dcb = workCb + (size_t)(y >> 1) * wc_str;
+                        uint8_t *dcr = workCr + (size_t)(y >> 1) * wc_str;
                         for (uint32_t cx = 0; cx < c_copy; cx++) {
                             dcb[cx] = (uint8_t)(((int)cb_prev[cx] + (int)cb_row[cx] + 1) >> 1);
                             dcr[cx] = (uint8_t)(((int)cr_prev[cx] + (int)cr_row[cx] + 1) >> 1);
                         }
                     }
                 } else {
-                    memcpy(dstCb + (size_t)y * c_str, cb_row, c_copy);
-                    memcpy(dstCr + (size_t)y * c_str, cr_row, c_copy);
+                    memcpy(workCb + (size_t)y * wc_str, cb_row, c_copy);
+                    memcpy(workCr + (size_t)y * wc_str, cr_row, c_copy);
                 }
             }
         } else {
@@ -460,26 +481,26 @@ static void cap_b2y_exec(void)
                     if (p.ynr_en) prime_b2y_ynr_row(&p, wr, wg, wb, dev_w, out_r, out_g, out_b);
                     else          prime_b2y_ee5x5_row(&p, wr, wg, wb, dev_w, out_r, out_g, out_b);
                 }
-                prime_b2y_finish_row(&p, out_r, out_g, out_b, dev_w, dstY + (size_t)y * out_w,
+                prime_b2y_finish_row(&p, out_r, out_g, out_b, dev_w, workY + (size_t)y * wy_str,
                                      cb_row, cr_row, rcb, rcr);
                 if (p.chroma_mode == 2) {
                     if ((y & 1u) == 0) {
                         memcpy(cb_prev, cb_row, c_copy); memcpy(cr_prev, cr_row, c_copy);
                         if (y + 1u == out_h) {
-                            memcpy(dstCb + (size_t)(y >> 1) * c_str, cb_row, c_copy);
-                            memcpy(dstCr + (size_t)(y >> 1) * c_str, cr_row, c_copy);
+                            memcpy(workCb + (size_t)(y >> 1) * wc_str, cb_row, c_copy);
+                            memcpy(workCr + (size_t)(y >> 1) * wc_str, cr_row, c_copy);
                         }
                     } else {
-                        uint8_t *dcb = dstCb + (size_t)(y >> 1) * c_str;
-                        uint8_t *dcr = dstCr + (size_t)(y >> 1) * c_str;
+                        uint8_t *dcb = workCb + (size_t)(y >> 1) * wc_str;
+                        uint8_t *dcr = workCr + (size_t)(y >> 1) * wc_str;
                         for (uint32_t cx = 0; cx < c_copy; cx++) {
                             dcb[cx] = (uint8_t)(((int)cb_prev[cx] + (int)cb_row[cx] + 1) >> 1);
                             dcr[cx] = (uint8_t)(((int)cr_prev[cx] + (int)cr_row[cx] + 1) >> 1);
                         }
                     }
                 } else {
-                    memcpy(dstCb + (size_t)y * c_str, cb_row, c_copy);
-                    memcpy(dstCr + (size_t)y * c_str, cr_row, c_copy);
+                    memcpy(workCb + (size_t)y * wc_str, cb_row, c_copy);
+                    memcpy(workCr + (size_t)y * wc_str, cr_row, c_copy);
                 }
             }
             for (int k = 0; k < 5; k++) {
@@ -490,12 +511,28 @@ static void cap_b2y_exec(void)
         }
         g_free(cb_row); g_free(cr_row); g_free(cb_prev); g_free(cr_prev);
         g_free(rcb); g_free(rcr);
-        if (p.ds_en && (p.ds_hdiv > 1 || p.ds_vdiv > 1)) {
+        if (ds_active) {
             uint8_t *dtmp = g_malloc((size_t)dev_w * out_h);
-            prime_b2y_downscale_plane(&p, dstY, dev_w, out_h, out_w, dtmp);
-            prime_b2y_downscale_plane(&p, dstCb, c_copy, c_rows, c_str, dtmp);
-            prime_b2y_downscale_plane(&p, dstCr, c_copy, c_rows, c_str, dtmp);
+            prime_b2y_downscale_plane(&p, workY,  dev_w,   out_h,  wy_str, dtmp);
+            prime_b2y_downscale_plane(&p, workCb, c_row_w, c_rows, wc_str, dtmp);
+            prime_b2y_downscale_plane(&p, workCr, c_row_w, c_rows, wc_str, dtmp);
             g_free(dtmp);
+            uint32_t dw = dev_w / (uint32_t)p.ds_hdiv;
+            uint32_t dh = out_h / (uint32_t)p.ds_vdiv;
+            if (dw > out_w) dw = out_w;
+            if (dh > dst_h) dh = dst_h;
+            for (uint32_t y = 0; y < dh; y++) {
+                memcpy(dstY + (size_t)y * out_w, workY + (size_t)y * wy_str, dw);
+            }
+            uint32_t dcw = c_row_w / (uint32_t)p.ds_hdiv;
+            uint32_t dch = c_rows  / (uint32_t)p.ds_vdiv;
+            if (dcw > c_str) dcw = c_str;
+            if (dch > dst_c_rows) dch = dst_c_rows;
+            for (uint32_t y = 0; y < dch; y++) {
+                memcpy(dstCb + (size_t)y * c_str, workCb + (size_t)y * wc_str, dcw);
+                memcpy(dstCr + (size_t)y * c_str, workCr + (size_t)y * wc_str, dcw);
+            }
+            g_free(workY); g_free(workCb); g_free(workCr);
         }
     }
     g_free(bayer);
