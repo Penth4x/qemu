@@ -23,12 +23,17 @@ cd "$FW_DIR" || { echo "FAIL: no firmware dir $FW_DIR"; exit 2; }
 # name|FRN_MAXINSN|FRN_INPUT   (jit-*: the same with FRN_JIT=1, the lean interpreter path; nocomp-*: without the
 # companion CPU model (FRN_COMPANION=0: the black-box DSP message model answers the link); sd-*: with an SD
 # card inserted (a fresh copy of $SD_IMG per run; the card images must also end identical); FRN_MAXINSN ends the run -- the only exit that writes FRN_ENDSTATE -- at the
-# first 2^20-instruction boundary at or after it)
+# first 2^20-instruction boundary at or after it). sd-shot900M takes a photo: past the first-boot screens, shutter
+# half then full press through the companion CPU, so the capture path (CCD readout, B2Y develop, JPEG encode, the
+# file written to the card) is compared too. The reference must be a build that already develops photos the
+# way the candidate should: when the capture model changes on purpose, review the change, then move the
+# reference.
 SCEN='boot270M|270000000|
 keys|330000000|insns=120000000:key=down;insns=12000000:key=right;insns=12000000:key=ret;insns=40000000:key=m;insns=40000000:key=down;insns=20000000:key=dot;insns=20000000:key=bracket_right
 jit-boot270M|270000000|
 nocomp-boot200M|200000000|
 sd-boot330M|330000000|
+sd-shot900M|900000000|insns=270000000:key=ret;insns=40000000:key=ret;insns=40000000:key=ret;insns=60000000:down=s;insns=20000000:down=spc;insns=40000000:up=spc;insns=5000000:up=s
 jit-keys|330000000|insns=120000000:key=down;insns=12000000:key=right;insns=12000000:key=ret;insns=40000000:key=m;insns=40000000:key=down;insns=20000000:key=dot;insns=20000000:key=bracket_right'
 
 fail=0
