@@ -6,7 +6,11 @@
  #status{margin:8px 0;color:#9c9} kbd{background:#333;border-radius:3px;padding:1px 5px}
  #pad{margin:8px 0} #pad button{background:#333;color:#ddd;border:1px solid #555;border-radius:4px;padding:4px 9px;margin:1px}
  #log{white-space:pre-wrap;font:12px monospace;color:#888;max-height:12em;overflow:auto}
-</style></head>
+</style>
+<!-- Static hosts that cannot send COOP/COEP (GitHub Pages) add coi-serviceworker.js next to this page: it
+     re-serves the page with those headers after one reload. Absent (server.py sends the headers), it is a 404. -->
+<script src="coi-serviceworker.js"></script>
+</head>
 <body>
 <h3>Pentax K10D — qemu-frn (WebAssembly)</h3>
 <canvas id="canvas" width="640" height="552" tabindex="0"></canvas>
@@ -25,7 +29,14 @@
 import Module from './qemu-system-frn.js';
 const status = document.getElementById('status'), logEl = document.getElementById('log');
 const log = (s) => { logEl.textContent += s + '\n'; logEl.scrollTop = logEl.scrollHeight; };
-if (!crossOriginIsolated) status.textContent = 'not cross-origin isolated: serve with COOP/COEP headers (server.py)';
+/* Without cross-origin isolation there is no SharedArrayBuffer and the emulator cannot start. Stop before asking
+ * for firmware: when coi-serviceworker is present it reloads the page once, and a file picked before that is lost. */
+if (!crossOriginIsolated) {
+  status.textContent = navigator.serviceWorker && isSecureContext
+    ? 'enabling cross-origin isolation (the page reloads once)…'
+    : 'not cross-origin isolated: serve with COOP/COEP headers (server.py) from a secure context (HTTPS or localhost)';
+  throw new Error('not cross-origin isolated');
+}
 /* Firmware: ?fw=<url> (default fw.bin next to the page); if that is missing, ask for a file. Pentax firmware
  * is not redistributable, so a public deployment serves the page without it. */
 async function firmware() {
