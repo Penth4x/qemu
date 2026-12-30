@@ -30,6 +30,24 @@ typedef struct PrimeB2y {
     int b000_en;                /* 0x40100A00 bit 15: luma-indexed gain table 0x4010B000 */
     const uint8_t *gamma_lut;   /* 4096 entries: uploaded 0x4010C000, else the sRGB fallback */
     const uint8_t *b000_lut;    /* 4096 entries at 0x4010B000 */
+    /* 12-sector MCAS (0x40100500..0510 hue matrix, 0x0520..054C boundaries/IDs, 0x0560..06DF matrices) */
+    int mcas_en;                /* non-zero when any sector has non-zero off-diagonals (& 0x3ffc) */
+    int mcas_yc[6];             /* Cb/Cr rows of 0x40100506..0510 (9-bit signed), fallback BT.601 */
+    uint16_t mcas_thr[4][4];    /* 0x40100520..053E (& 0x0fff): 4 quadrant hue ratio thresholds */
+    uint8_t mcas_id[4][5];      /* 0x40100540..054C (bits 31:12): 4x5 sector IDs (0..11) */
+    int16_t mcas[12][9];        /* 12x9 signed 14-bit Q10 (& 0x3ffc); diag auto-normalized to 1024-off1-off2 */
+    /* B2Y YNR (0x40100700 / 0702 / 0704): 5x5 edge-preserving luma coring filter */
+    int ynr_en;                 /* active when thr > 0 and 0702/0704 match hardware defaults (0x100/0x40) */
+    int ynr_thr;                /* 0x40100700 bits 7:0 (10-bit luma units: 4 * |dY|) */
+    int ynr_hi_en;              /* 0x40100700 bit 14: suppress positive bright peaks */
+    /* B2Y 5x5 Edge Enhancement (0x40100800..080E + 0x40103000/4000/5000 LUTs) */
+    int ee_en;                  /* 0x40100800 bit 15, non-zero FIR weights, and ee_gain > 0 */
+    int ee_k[6];                /* [center, card1, card2, diag1, knight, diag2] from 0x40100802..080C */
+    int ee_gain;                /* 0x4010080E bits 4:0 (Q4: 16 = 1.0x; 17..31 wraps to 1..15) */
+    int ee_core;                /* 0x4010080E bits 12:8 (Q4: 16 = 1.0x; 17..31 wraps to 1..15) */
+    const uint8_t *ee_lut3000;  /* 2048 x u16 BE @ 0x40103000 (coring attenuation by 4*Y, 8-bit), or NULL */
+    const uint8_t *ee_lut4000;  /* 2048 x u16 BE @ 0x40104000 (gain attenuation by 4*Y, 8-bit), or NULL */
+    const uint8_t *ee_lut5000;  /* 2048 x u16 BE @ 0x40105000 (10-bit shaping LUT >> 4), or NULL */
 } PrimeB2y;
 
 /* Decode the develop settings from the 0x4010xxxx bank (bank_4010 = values, wr_4010 = written flags) and
@@ -47,6 +65,14 @@ void prime_b2y_unpack_row(const PrimeB2y *p, const uint8_t *srow, uint32_t in_w,
 void prime_b2y_develop_row(const PrimeB2y *p, const uint16_t *bayer, uint32_t bw, uint32_t y,
                            uint32_t x0_par, uint32_t y0_par, uint32_t dev_w,
                            uint8_t *py, uint8_t *pcb, uint8_t *pcr, uint8_t *rcb, uint8_t *rcr);
+
+/* Post-develop Y-plane B2Y YNR (0x40100700): 5x5 edge-preserving bilateral luma filter in place.
+ * tmp must hold w * h bytes. No-op when !p->ynr_en. */
+void prime_b2y_ynr(const PrimeB2y *p, uint8_t *py, uint32_t w, uint32_t h, uint32_t stride, uint8_t *tmp);
+
+/* Post-develop Y-plane B2Y 5x5 Edge Enhancement (0x40100800..080E + 0x40103000/4000/5000) in place.
+ * tmp must hold w * h bytes. No-op when !p->ee_en. */
+void prime_b2y_ee5x5(const PrimeB2y *p, uint8_t *py, uint32_t w, uint32_t h, uint32_t stride, uint8_t *tmp);
 
 /* The sRGB 12 -> 8 bit table the model uses when no gamma table was uploaded. */
 const uint8_t *prime_srgb_lut(void);

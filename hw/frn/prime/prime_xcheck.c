@@ -5,8 +5,8 @@
  * Lab compute what the emulator computes.
  *   native: cc -O2 -DNATIVE -I hw/frn/prime hw/frn/prime/prime_xcheck.c hw/frn/prime/prime_kernels.c && ./a.out
  *   wasm:   clang --target=wasm32 -O3 -ffreestanding -nostdlib -c (both files), link with wasm-ld --no-entry
- *           --export=run, then print run(7, part) for part = 4, 0, 1, 2, 3 (B2Y, DCT, matrix, resize, 3x3).
- * Expected (both): 4:d6fcdf31 0:3326cbeb 1:2a681105 2:407c5ab2 3:d57cf365
+ *           --export=run, then print run(7, part) for part = 4, 0, 1, 2, 3, 5 (B2Y+MCAS, DCT, matrix, resize, 3x3, YNR+EE).
+ * Expected (both): 4:67af08bd 0:3326cbeb 1:2a681105 2:407c5ab2 3:d57cf365 5:0a693fbb
  *
  * SPDX-License-Identifier: LGPL-2.0-or-later
  */
@@ -43,9 +43,10 @@ uint32_t run(uint32_t seed, uint32_t part)
         int16_t k3[9]; for (int k = 0; k < 9; k++) k3[k] = (int16_t)(rnd() % 129) - 32;
         prime_rc_conv3x3(pa[2], pb[2], 60, 60, 64, 64, k3, tmp); if (part == 3) mix(pb[2], 64 * 60);
     }
-    for (int i = 0; i < 3000; i++) {   /* B2Y: random registers and raw rows */
+    for (int i = 0; i < 3000; i++) {   /* B2Y: random registers (incl. MCAS) and raw rows */
         if (i % 50 == 0) { for (int o = 0; o < 0x10000; o++) b4010[o] = rnd(); for (int o = 0; o < 0x10000; o += 997) wr4010[o] = rnd() & 1; wr4010[0xc000] = rnd() & 1; }
-        PrimeB2y p; prime_b2y_from_regs(&p, b4010, wr4010, rnd() & 0xffff);
+        uint16_t r8108 = (uint16_t)(rnd() & 0xffff);
+        PrimeB2y p; prime_b2y_from_regs(&p, b4010, wr4010, r8108);
         for (int r = 0; r < 6; r++) {
             for (int k = 0; k < (int)sizeof raw; k++) raw[k] = rnd();
             prime_b2y_unpack_row(&p, raw, 140, 8, r, bay + r * 68, 68);
@@ -53,9 +54,24 @@ uint32_t run(uint32_t seed, uint32_t part)
         prime_b2y_develop_row(&p, bay, 68, 0, i & 1, (i >> 1) & 1, 64, py, pcb, pcr, rcb, rcr);
         if (part == 4) { mix(py, 64); mix(pcb, 32); mix(pcr, 32); }
     }
+    for (int i = 0; i < 200; i++) {    /* B2Y post-Y: YNR (0x40100700) + 5x5 EE (0x40100800..080E) */
+        if (i % 20 == 0) {
+            for (int o = 0; o < 0x10000; o++) b4010[o] = rnd();
+            wr4010[0x0702] = wr4010[0x0704] = 0;
+            wr4010[0x3000] = rnd() & 1; wr4010[0x4000] = rnd() & 1; wr4010[0x5000] = rnd() & 1;
+        }
+        b4010[0x0700] = (uint8_t)((rnd() & 0x70) | 0x30); b4010[0x0701] = (uint8_t)(1 + (rnd() & 0x7f));
+        b4010[0x0800] = 0x80; b4010[0x0801] = 0x03;
+        b4010[0x080e] = (uint8_t)(rnd() & 0x1f); b4010[0x080f] = (uint8_t)(1 + (rnd() & 0x1e));
+        PrimeB2y p; prime_b2y_from_regs(&p, b4010, wr4010, 7);
+        for (int j = 0; j < 64 * 64; j++) pa[0][j] = rnd();
+        prime_b2y_ynr(&p, pa[0], 60, 60, 64, tmp);
+        prime_b2y_ee5x5(&p, pa[0], 60, 60, 64, tmp);
+        if (part == 5) mix(pa[0], 64 * 60);
+    }
     return h;
 }
 #ifdef NATIVE
 #include <stdio.h>
-int main(void) { unsigned p[] = {4,0,1,2,3}; for (int i = 0; i < 5; i++) printf("%u:%08x ", p[i], run(7, p[i])); printf("\n"); return 0; }
+int main(void) { unsigned p[] = {4,0,1,2,3,5}; for (int i = 0; i < 6; i++) printf("%u:%08x ", p[i], run(7, p[i])); printf("\n"); return 0; }
 #endif

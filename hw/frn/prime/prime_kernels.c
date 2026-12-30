@@ -19,6 +19,10 @@
 #include "prime_tables.inc"
 
 static inline uint16_t rd16(const uint8_t *b, uint32_t o) { return (uint16_t)(((uint16_t)b[o] << 8) | b[o + 1]); }
+static inline uint32_t rd32(const uint8_t *b, uint32_t o)
+{
+    return ((uint32_t)b[o] << 24) | ((uint32_t)b[o + 1] << 16) | ((uint32_t)b[o + 2] << 8) | b[o + 3];
+}
 static inline int sxt(uint32_t v, int bits)
 {
     uint32_t sign = 1u << (bits - 1), mask = (1u << bits) - 1u;
@@ -71,6 +75,72 @@ void prime_b2y_from_regs(PrimeB2y *p, const uint8_t *bank_4010, const uint8_t *w
     p->b000_en = (rd16(bank_4010, 0x0a00u) & 0x8000u) != 0;
     p->gamma_lut = wr_4010[0xc000u] ? &bank_4010[0xc000u] : prime_srgb_lut_tab;
     p->b000_lut = &bank_4010[0xb000u];
+
+    /* 12-sector MCAS (silicon Body #1 d361 + Body #2 d364): 0x40100506..0510 computes (Cb, Cr) for
+     * quadrant + ratio classification against 0x40100520..053E (& 0x0fff, strict '>') selecting a
+     * sector ID from 0x40100540..054C (left-aligned 5x4-bit nibbles, mask 0xfffff000; all-zero maps
+     * every pixel to sector 0). Each sector matrix at 0x40100560 + s*0x20 is 9 x signed 14-bit Q10
+     * (& 0x3ffc) with silicon row auto-normalization diag_eff = 1024 - off1 - off2. */
+    int myc_nz = 0;
+    for (int k = 0; k < 6; k++) {
+        p->mcas_yc[k] = sxt(rd16(bank_4010, 0x0506u + (uint32_t)k * 2u), 9);
+        if (p->mcas_yc[k]) myc_nz = 1;
+    }
+    if (!myc_nz) {
+        static const int bt601_c[6] = { -43, -85, 128, 128, -107, -21 };
+        for (int k = 0; k < 6; k++) p->mcas_yc[k] = bt601_c[k];
+    }
+    for (int q = 0; q < 4; q++) {
+        for (int b = 0; b < 4; b++) {
+            p->mcas_thr[q][b] = rd16(bank_4010, 0x0520u + (uint32_t)(q * 4 + b) * 2u) & 0x0fffu;
+        }
+        uint32_t ids = rd32(bank_4010, 0x0540u + (uint32_t)q * 4u);
+        for (int b = 0; b < 5; b++) {
+            uint8_t sid = (uint8_t)((ids >> (28 - b * 4)) & 0x0fu);
+            p->mcas_id[q][b] = sid < 12u ? sid : 0u;
+        }
+    }
+    p->mcas_en = 0;
+    for (int s = 0; s < 12; s++) {
+        uint32_t base = 0x0560u + (uint32_t)s * 0x20u;
+        for (int k = 0; k < 9; k++) {
+            int16_t v = (int16_t)sxt(rd16(bank_4010, base + (uint32_t)k * 2u) & 0x3ffcu, 14);
+            p->mcas[s][k] = v;
+            if ((k % 4 != 0) && v != 0) p->mcas_en = 1;
+        }
+    }
+
+    /* B2Y YNR (0x40100700 / 0702 / 0704, silicon Body #2 d364): bits 7:0 = threshold in 10-bit luma
+     * units (0 = off); bit 14 enables bright-peak suppression; 0702/0704 must match 0x0100/0x0040
+     * when written (other values bypass YNR on silicon). */
+    uint16_t r0700 = rd16(bank_4010, 0x0700u);
+    uint16_t r0702 = rd16(bank_4010, 0x0702u) & 0x03f0u;
+    uint16_t r0704 = rd16(bank_4010, 0x0704u) & 0x007cu;
+    int ynr_cfg_ok = (!wr_4010[0x0702u] || r0702 == 0x0100u) && (!wr_4010[0x0704u] || r0704 == 0x0040u);
+    p->ynr_thr = (int)(r0700 & 0x00ffu);
+    p->ynr_hi_en = (r0700 & 0x4000u) != 0;
+    p->ynr_en = (p->ynr_thr > 0) && ynr_cfg_ok;
+
+    /* B2Y 5x5 Edge Enhancement (0x40100800..080E + 0x40103000/4000/5000, silicon Body #2 d364):
+     * 0800 bit 15 enables EE; 0802..080C hold [center, card1, card2, diag1, knight, diag2] (note
+     * 0806 = cardinal-2 and 0808 = diagonal-1, verified by 2D impulse sweep); 080E bits 12:8 = coring
+     * scale and bits 4:0 = edge gain (both Q4 where 16 = 1.0x and 17..31 wraps to 1..15). */
+    uint16_t r0800 = rd16(bank_4010, 0x0800u);
+    uint16_t r080e = rd16(bank_4010, 0x080eu);
+    int g_raw = (int)(r080e & 0x001fu);
+    int c_raw = (int)((r080e >> 8) & 0x001fu);
+    p->ee_gain = (g_raw == 16) ? 16 : (g_raw & 0x0f);
+    p->ee_core = (c_raw == 16) ? 16 : (c_raw & 0x0f);
+    p->ee_k[0] = sxt(rd16(bank_4010, 0x0802u) & 0x0ffcu, 12) >> 2;
+    int ee_knz = p->ee_k[0] != 0;
+    for (int k = 1; k < 6; k++) {
+        p->ee_k[k] = sxt(rd16(bank_4010, 0x0802u + (uint32_t)k * 2u) & 0x03fcu, 10) >> 2;
+        if (p->ee_k[k] != 0) ee_knz = 1;
+    }
+    p->ee_lut3000 = wr_4010[0x3000u] ? &bank_4010[0x3000u] : (const uint8_t *)0;
+    p->ee_lut4000 = wr_4010[0x4000u] ? &bank_4010[0x4000u] : (const uint8_t *)0;
+    p->ee_lut5000 = wr_4010[0x5000u] ? &bank_4010[0x5000u] : (const uint8_t *)0;
+    p->ee_en = ((r0800 & 0x8000u) != 0) && ee_knz && (p->ee_gain > 0);
 }
 
 void prime_b2y_unpack_row(const PrimeB2y *p, const uint8_t *srow, uint32_t in_w, uint32_t x_start,
@@ -180,6 +250,42 @@ void prime_b2y_develop_row(const PrimeB2y *p, const uint16_t *bayer, uint32_t bw
         int rr = clamp12((cc[0] * R + cc[1] * G + cc[2] * B) >> 8);
         int gg = clamp12((cc[3] * R + cc[4] * G + cc[5] * B) >> 8);
         int bb = clamp12((cc[6] * R + cc[7] * G + cc[8] * B) >> 8);
+        if (p->mcas_en) {
+            /* 12-sector MCAS (silicon Body #1 d361 + Body #2 d364): classify linear RGB into
+             * quadrant + hue ratio against 0x40100520..053E (strict '>'), look up sector ID in
+             * 0x40100540..054C, apply row-normalized 3x3 Q10 matrix (diag = 1024 - off1 - off2). */
+            const int *myc = p->mcas_yc;
+            int64_t mcb = (int64_t)myc[0] * rr + (int64_t)myc[1] * gg + (int64_t)myc[2] * bb;
+            int64_t mcr = (int64_t)myc[3] * rr + (int64_t)myc[4] * gg + (int64_t)myc[5] * bb;
+            int64_t acb = mcb < 0 ? -mcb : mcb;
+            int64_t acr = mcr < 0 ? -mcr : mcr;
+            int64_t denom = acb + acr;
+            int sec = 0;
+            if (denom != 0) {
+                int q;
+                int64_t num;
+                if (mcb >= 0 && mcr >= 0)      { q = 0; num = acb; }
+                else if (mcb < 0 && mcr >= 0)  { q = 1; num = acr; }
+                else if (mcb < 0 && mcr < 0)   { q = 2; num = acb; }
+                else                           { q = 3; num = acr; }
+                int64_t lhs = num * 0x0800;
+                int bin = 4;
+                for (int b = 0; b < 4; b++) {
+                    if (lhs > denom * (int64_t)p->mcas_thr[q][b]) { bin = b; break; }
+                }
+                sec = (int)p->mcas_id[q][bin];
+            }
+            const int16_t *m = p->mcas[sec];
+            int d0 = 1024 - (int)m[1] - (int)m[2];
+            int d1 = 1024 - (int)m[3] - (int)m[5];
+            int d2 = 1024 - (int)m[6] - (int)m[7];
+            int mr = (d0 * rr + (int)m[1] * gg + (int)m[2] * bb + 512) >> 10;
+            int mg = ((int)m[3] * rr + d1 * gg + (int)m[5] * bb + 512) >> 10;
+            int mb = ((int)m[6] * rr + (int)m[7] * gg + d2 * bb + 512) >> 10;
+            rr = clamp12(mr);
+            gg = clamp12(mg);
+            bb = clamp12(mb);
+        }
         if (p->b000_en) {
             /* 0x4010B000 luma-indexed gain: g = B000[Y_lin]/128, RGB *= g (clamp 4095), before gamma: a 0 ms
              * hardware filmic tone-mapper (silicon s47). Y_lin uses BT.601 luma; the exact coefficients are
@@ -227,6 +333,123 @@ void prime_b2y_develop_row(const PrimeB2y *p, const uint16_t *bayer, uint32_t bw
         pcb[cx] = (uint8_t)(acb >> 6);
         pcr[cx] = (uint8_t)(acr >> 6);
     }
+}
+
+void prime_b2y_ynr(const PrimeB2y *p, uint8_t *py, uint32_t w, uint32_t h, uint32_t stride, uint8_t *tmp)
+{
+    if (!p->ynr_en || w < 5u || h < 5u) return;
+    /* 5x5 edge-preserving bilateral luma coring (0x40100700, Body #2 silicon d364): threshold in
+     * 10-bit luma units (4 * |v - c| <= ynr_thr), bit 14 gates bright-peak pull-down, Gaussian
+     * spatial weights with center weight 48 (~0.96 LSB RMS on 2D silicon impulse sweep). */
+    static const int w5[5][5] = {
+        { 1, 2, 3, 2, 1 },
+        { 2, 4, 6, 4, 2 },
+        { 3, 6, 48, 6, 3 },
+        { 2, 4, 6, 4, 2 },
+        { 1, 2, 3, 2, 1 },
+    };
+    int thr = p->ynr_thr;
+    int hi_en = p->ynr_hi_en;
+    for (uint32_t y = 0; y < h; y++) {
+        for (uint32_t x = 0; x < w; x++) {
+            int c = (int)py[y * stride + x];
+            int acc = c * 48, wsum = 48;
+            for (int dy = -2; dy <= 2; dy++) {
+                int sy = (int)y + dy;
+                if (sy < 0) sy = 0; else if (sy >= (int)h) sy = (int)h - 1;
+                const uint8_t *row = py + (uint32_t)sy * stride;
+                for (int dx = -2; dx <= 2; dx++) {
+                    if (dy == 0 && dx == 0) continue;
+                    int sx = (int)x + dx;
+                    if (sx < 0) sx = 0; else if (sx >= (int)w) sx = (int)w - 1;
+                    int v = (int)row[sx];
+                    int diff = v - c;
+                    if (!hi_en && diff < 0) continue;
+                    int ad = diff < 0 ? -diff : diff;
+                    if ((ad << 2) <= thr) {
+                        int wt = w5[dy + 2][dx + 2];
+                        acc += v * wt;
+                        wsum += wt;
+                    }
+                }
+            }
+            tmp[y * w + x] = (uint8_t)((acc + (wsum >> 1)) / wsum);
+        }
+    }
+    for (uint32_t y = 0; y < h; y++)
+        for (uint32_t x = 0; x < w; x++) py[y * stride + x] = tmp[y * w + x];
+}
+
+/* Soft-knee shaping fallback when 0x40105000 has not been uploaded (stock K10D Normal shape:
+ * quiet <=4 coring, linear slope ~3/8, smooth saturation around 192 -> max 256 = 16 LSB). */
+static inline int ee_default_shape5000(int idx)
+{
+    if (idx <= 4) return 0;
+    int m = idx - 4;
+    int s = (m * 3) >> 3;
+    if (s > 192) s = 192 + ((s - 192) >> 1);
+    return s > 256 ? 256 : s;
+}
+
+void prime_b2y_ee5x5(const PrimeB2y *p, uint8_t *py, uint32_t w, uint32_t h, uint32_t stride, uint8_t *tmp)
+{
+    if (!p->ee_en || w < 5u || h < 5u) return;
+    /* 5x5 Edge Enhancement (0x40100800..080E + 0x40103000/4000/5000, silicon Body #2 d364):
+     *   - FIR taps: k0=center, k1=card1, k2=card2, k3=diag1, k4=knight, k5=diag2
+     *   - hp = FIR(Y) >> 2  (10-bit signed edge magnitude)
+     *   - mag = (|hp| * ee_gain * T4000[yidx]) >> 12
+     *   - core = (ee_core * T3000[yidx]) >> 6
+     *   - idx = clamp(mag - core, 0, 1023)
+     *   - delta = (T5000[pos ? idx : 1024 + idx] + 8) >> 4 */
+    int k0 = p->ee_k[0], k1 = p->ee_k[1], k2 = p->ee_k[2];
+    int k3 = p->ee_k[3], k4 = p->ee_k[4], k5 = p->ee_k[5];
+    uint32_t gain = (uint32_t)p->ee_gain;
+    int core_g = p->ee_core;
+    const uint8_t *l3 = p->ee_lut3000, *l4 = p->ee_lut4000, *l5 = p->ee_lut5000;
+    for (uint32_t y = 0; y < h; y++) {
+        int ym2 = (int)y - 2; if (ym2 < 0) ym2 = 0;
+        int ym1 = (int)y - 1; if (ym1 < 0) ym1 = 0;
+        int yp1 = (int)y + 1; if (yp1 >= (int)h) yp1 = (int)h - 1;
+        int yp2 = (int)y + 2; if (yp2 >= (int)h) yp2 = (int)h - 1;
+        const uint8_t *rm2 = py + (uint32_t)ym2 * stride;
+        const uint8_t *rm1 = py + (uint32_t)ym1 * stride;
+        const uint8_t *r0  = py + y * stride;
+        const uint8_t *rp1 = py + (uint32_t)yp1 * stride;
+        const uint8_t *rp2 = py + (uint32_t)yp2 * stride;
+        uint8_t *dst = tmp + y * w;
+        for (uint32_t x = 0; x < w; x++) {
+            int xm2 = (int)x - 2; if (xm2 < 0) xm2 = 0;
+            int xm1 = (int)x - 1; if (xm1 < 0) xm1 = 0;
+            int xp1 = (int)x + 1; if (xp1 >= (int)w) xp1 = (int)w - 1;
+            int xp2 = (int)x + 2; if (xp2 >= (int)w) xp2 = (int)w - 1;
+            int c = (int)r0[x];
+            int sc1 = (int)rm1[x] + (int)rp1[x] + (int)r0[xm1] + (int)r0[xp1];
+            int sc2 = (int)rm2[x] + (int)rp2[x] + (int)r0[xm2] + (int)r0[xp2];
+            int sd1 = (int)rm1[xm1] + (int)rm1[xp1] + (int)rp1[xm1] + (int)rp1[xp1];
+            int skn = (int)rm2[xm1] + (int)rm2[xp1] + (int)rp2[xm1] + (int)rp2[xp1]
+                    + (int)rm1[xm2] + (int)rm1[xp2] + (int)rp1[xm2] + (int)rp1[xp2];
+            int sd2 = (int)rm2[xm2] + (int)rm2[xp2] + (int)rp2[xm2] + (int)rp2[xp2];
+            int hp = (k0 * c + k1 * sc1 + k2 * sc2 + k3 * sd1 + k4 * skn + k5 * sd2) >> 2;
+            if (!hp) { dst[x] = (uint8_t)c; continue; }
+            int pos = hp > 0;
+            uint32_t ahp = (uint32_t)(pos ? hp : -hp);
+            uint32_t yidx = (uint32_t)(pos ? (c << 2) : (1024 + (c << 2)));
+            uint32_t t4 = l4 ? (uint32_t)(rd16(l4, yidx * 2u) & 0x00ffu) : 255u;
+            int t3 = l3 ? (int)(rd16(l3, yidx * 2u) & 0x00ffu) : 0;
+            int mag = (int)((ahp * gain * t4) >> 12);
+            int core = (core_g * t3) >> 6;
+            int idx = mag - core;
+            if (idx <= 0) { dst[x] = (uint8_t)c; continue; }
+            if (idx > 1023) idx = 1023;
+            uint32_t eidx = (uint32_t)(pos ? idx : (1024 + idx));
+            int shaped = l5 ? (int)(rd16(l5, eidx * 2u) & 0x03ffu) : ee_default_shape5000(idx);
+            int delta = (shaped + 8) >> 4;
+            int outv = pos ? (c + delta) : (c - delta);
+            dst[x] = (uint8_t)(outv < 0 ? 0 : outv > 255 ? 255 : outv);
+        }
+    }
+    for (uint32_t y = 0; y < h; y++)
+        for (uint32_t x = 0; x < w; x++) py[y * stride + x] = tmp[y * w + x];
 }
 
 /* ---- 0x400A DCT ---- */

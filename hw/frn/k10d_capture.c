@@ -368,6 +368,12 @@ static void cap_b2y_exec(void)
                                   dstY + (size_t)y * out_w, dstCb + (size_t)y * c_str, dstCr + (size_t)y * c_str,
                                   rcb, rcr);
         g_free(rcb); g_free(rcr);
+        if (p.ynr_en || p.ee_en) {
+            uint8_t *ytmp = g_malloc((size_t)dev_w * out_h);
+            if (p.ynr_en) prime_b2y_ynr(&p, dstY, dev_w, out_h, out_w, ytmp);
+            if (p.ee_en)  prime_b2y_ee5x5(&p, dstY, dev_w, out_h, out_w, ytmp);
+            g_free(ytmp);
+        }
     }
     g_free(bayer);
     if (cap_log) {
@@ -852,10 +858,18 @@ int k10d_cap_read16(uint32_t a, uint32_t *v)
     if (!b || off + 1 >= CAP_BANK_SIZE) return 0;
     if (!wr[off] && !wr[off + 1] && !cap_is_status_reg(a)) return 0;
     *v = b_rd16(b, off);
-    /* B2Y register readback bit-widths measured live on silicon (Slice #49): only the implemented
-     * bits read back (e.g. write 0xFFFF to 0x40100400 reads 0x0300). */
+    /* B2Y register readback bit-widths measured live on silicon (Slice #49 + Body #2 d364): only
+     * the implemented bits read back (e.g. write 0xFFFF to 0x40100400 reads 0x0300). */
     if (a == 0x40100400u) *v &= 0x0300u;                           /* CCM enable/ctrl: bits 8-9 */
     else if (a >= 0x40100402u && a <= 0x40100412u) *v &= 0x0fffu;  /* 9 CCM coeffs: 12-bit */
+    else if (a >= 0x40100520u && a <= 0x4010053eu) *v &= 0x0fffu;  /* MCAS hue thresholds: 12-bit */
+    else if (a == 0x40100542u || a == 0x40100546u ||
+             a == 0x4010054au || a == 0x4010054eu) *v &= 0xf000u;  /* MCAS ID low half: bits 15-12 */
+    else if (a == 0x40100700u) *v &= 0x70ffu;                      /* YNR ctrl/thr */
+    else if (a == 0x40100702u) *v &= 0x03f0u;                      /* YNR center weight */
+    else if (a == 0x40100704u) *v &= 0x007cu;                      /* YNR norm */
+    else if (a == 0x40100800u) *v &= 0x800fu;                      /* 5x5 EE enable/mode */
+    else if (a == 0x4010080eu) *v &= 0x1f1fu;                      /* 5x5 EE coring/gain (Q4) */
     else if (a >= 0x40100b02u && a <= 0x40100b12u) *v &= 0x01ffu;  /* 9 chroma coeffs: 9-bit */
     return 1;
 }
@@ -869,6 +883,8 @@ int k10d_cap_read32(uint32_t a, uint32_t *v)
     if (!b || off + 3 >= CAP_BANK_SIZE) return 0;
     if (!wr[off] && !wr[off + 1] && !wr[off + 2] && !wr[off + 3]) return 0;
     *v = b_rd32(b, off);
+    if (a == 0x40100540u || a == 0x40100544u || a == 0x40100548u || a == 0x4010054cu)
+        *v &= 0xfffff000u;                                         /* MCAS 5x4-bit IDs (Body #2) */
     return 1;
 }
 
