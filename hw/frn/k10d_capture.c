@@ -517,8 +517,61 @@ static void cap_raw_exec(void)
     uint16_t ctrl = b_rd16(bank_4009, 0x0002u);
     if (!w || !h || w > 8192 || h > 8192) return;
     if (ctrl & 0x0001u) {
-        /* Decode mode (bit 0 = 1): complete cleanly */
-        if (cap_log) fprintf(stderr, "[cap] RAW decode %ux%u (stub)\n", w, h);
+        /* Decode mode (bit 0 = 1): inverse 13-category Pentax Huffman-DPCM -> 12-bit BE packed RAW */
+        uint32_t stride = (w * 3u) / 2u;
+        if (!clmt || clmt > 32u * 1024u * 1024u) clmt = 16u * 1024u * 1024u;
+        const uint8_t *in = cap_sdram_ptr(msa, clmt);
+        uint8_t *out = cap_sdram_ptr(mda, stride * h);
+        if (!in || !out) return;
+        uint32_t hcode[13], hlen[13];
+        for (int c = 0; c < 13; c++) {
+            uint16_t e = b_rd16(bank_4009, 0x0016u + (uint32_t)c * 2u);
+            hlen[c] = e & 0x0fu;
+            hcode[c] = (hlen[c] > 0 && hlen[c] <= 12) ? ((uint32_t)(e >> 4) >> (12u - hlen[c])) : 0u;
+        }
+        uint16_t vp[2][2] = { { init, init }, { init, init } };
+        uint16_t hp[2] = { init, init };
+        uint64_t acc = 0;
+        int nb = 0;
+        uint32_t ip = 0;
+        for (uint32_t y = 0; y < h; y++) {
+            uint8_t *row = out + (size_t)y * stride;
+            for (uint32_t x = 0; x < w; x += 2u) {
+                uint16_t pair[2] = { 0, 0 };
+                for (uint32_t k = 0; k < 2u && (x + k) < w; k++) {
+                    uint32_t xx = x + k;
+                    while (nb < 24 && ip < clmt) { acc = (acc << 8) | in[ip++]; nb += 8; }
+                    int cat = 0;
+                    for (int c = 0; c < 13; c++) {
+                        uint32_t len = hlen[c];
+                        if (len == 0 || (int)len > nb) continue;
+                        uint32_t bits = (uint32_t)((acc >> (nb - (int)len)) & ((1ull << len) - 1ull));
+                        if (bits == hcode[c]) { cat = c; nb -= (int)len; break; }
+                    }
+                    int d = 0;
+                    if (cat > 0) {
+                        while (nb < cat && ip < clmt) { acc = (acc << 8) | in[ip++]; nb += 8; }
+                        uint32_t db = (nb >= cat) ? (uint32_t)((acc >> (nb - cat)) & ((1ull << cat) - 1ull)) : 0u;
+                        if (nb >= cat) nb -= cat;
+                        d = (db & (1u << (cat - 1))) ? (int)db : ((int)db - (1 << cat) + 1);
+                    }
+                    int pred = (xx < 2u) ? (int)vp[y & 1u][xx] : (int)hp[xx & 1u];
+                    int v = pred + d;
+                    if (v < 0) v = 0; else if (v > 4095) v = 4095;
+                    if (xx < 2u) vp[y & 1u][xx] = (uint16_t)v;
+                    hp[xx & 1u] = (uint16_t)v;
+                    pair[k] = (uint16_t)v;
+                }
+                uint32_t bo = (x >> 1) * 3u;
+                row[bo]     = (uint8_t)(pair[0] >> 4);
+                row[bo + 1] = (uint8_t)(((pair[0] & 0x0fu) << 4) | (pair[1] >> 8));
+                row[bo + 2] = (uint8_t)(pair[1] & 0xffu);
+            }
+        }
+        if (cap_log) {
+            fprintf(stderr, "[cap] RAW PEF decode %ux%u 0x%08x -> 0x%08x (consumed %u bytes)\n",
+                    w, h, msa, mda, ip);
+        }
         return;
     }
     uint32_t stride = (w * 3u) / 2u;
