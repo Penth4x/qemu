@@ -19,7 +19,10 @@
 /* ---- B2Y: Bayer 12-bit -> YCbCr 4:2:2 develop (0x40100000 / 0x40128000) ---- */
 
 typedef struct PrimeB2y {
+    int ob[4];                  /* 0x40100100/0104/0106/0102: 11-bit signed OB offset (R, Gr, Gb, B) */
     int gain[4];                /* WB per Bayer site ((row & 1) << 1 | (col & 1)): R, Gr, Gb, B; 0x100 = 1.0 */
+    int pre_clip[4];            /* 0x40100214..021A (& 0x0fff): pre-demosaic 12-bit clip (R, Gr, Gb, B) */
+    int rgb_clip[3];            /* 0x40100A02..0A06 (& 0x0fff): pre-gamma 12-bit clip (R, G, B) */
     int cc[9];                  /* colour correction 3x3, / 256 (identity when disabled) */
     int yc[9];                  /* RGB -> YCbCr 3x3, / 256 */
     int ccm_on;                 /* 0x40100400 bit 8 */
@@ -28,7 +31,10 @@ typedef struct PrimeB2y {
     int cbcr_xor;               /* 0x40100C00 bit 11: Cb/Cr ^ 0x80 */
     int ev_shl2;                /* 0x40128108 bits 2:0 < 4: raw << 2 */
     int b000_en;                /* 0x40100A00 bit 15: luma-indexed gain table 0x4010B000 */
-    const uint8_t *gamma_lut;   /* 4096 entries: uploaded 0x4010C000, else the sRGB fallback */
+    int chroma_mode;            /* 0x40100E00: 0 = 4:2:2, 1 = 4:4:4 (bit15=0), 2 = 4:2:0 (bit15=1, b5:4=0) */
+    const uint8_t *gamma_r;     /* 4096 entries: 0x4010D000 (or 0x4010C000 broadcast), else sRGB fallback */
+    const uint8_t *gamma_g;     /* 4096 entries: 0x4010E000 (or 0x4010C000 broadcast), else sRGB fallback */
+    const uint8_t *gamma_b;     /* 4096 entries: 0x4010F000 (or 0x4010C000 broadcast), else sRGB fallback */
     const uint8_t *b000_lut;    /* 4096 entries at 0x4010B000 */
     /* 12-sector MCAS (0x40100500..0510 hue matrix, 0x0520..054C boundaries/IDs, 0x0560..06DF matrices) */
     int mcas_en;                /* non-zero when any sector has non-zero off-diagonals (& 0x3ffc) */
@@ -36,18 +42,25 @@ typedef struct PrimeB2y {
     uint16_t mcas_thr[4][4];    /* 0x40100520..053E (& 0x0fff): 4 quadrant hue ratio thresholds */
     uint8_t mcas_id[4][5];      /* 0x40100540..054C (bits 31:12): 4x5 sector IDs (0..11) */
     int16_t mcas[12][9];        /* 12x9 signed 14-bit Q10 (& 0x3ffc); diag auto-normalized to 1024-off1-off2 */
-    /* B2Y YNR (0x40100700 / 0702 / 0704): 5x5 edge-preserving luma coring filter */
-    int ynr_en;                 /* active when thr > 0 and 0702/0704 match hardware defaults (0x100/0x40) */
-    int ynr_thr;                /* 0x40100700 bits 7:0 (10-bit luma units: 4 * |dY|) */
+    /* B2Y YNR (0x40100700 / 0702 / 0704): 5x5 12-bit linear-RGB bilateral luma coring (pre-gamma) */
+    int ynr_en;                 /* active when thr > 0 and 0702/0704 match silicon defaults (0x100/0x40) */
+    int ynr_nondef_cfg;         /* set when thr > 0 but 0702/0704 differ from 0x100/0x40 (silicon bypass) */
+    int ynr_thr;                /* 0x40100700 bits 7:0 (10-bit luma units: |dY_12| <= thr << 2) */
     int ynr_hi_en;              /* 0x40100700 bit 14: suppress positive bright peaks */
-    /* B2Y 5x5 Edge Enhancement (0x40100800..080E + 0x40103000/4000/5000 LUTs) */
+    /* B2Y 5x5 Edge Enhancement (0x40100800..080E + 0x40103000/4000/5000 LUTs, 12-bit linear pre-gamma) */
     int ee_en;                  /* 0x40100800 bit 15, non-zero FIR weights, and ee_gain > 0 */
-    int ee_k[6];                /* [center, card1, card2, diag1, knight, diag2] from 0x40100802..080C */
+    int ee_k[6];                /* [center, card1, card2, diag1, knight, diag2] from 0x40100802..080C (Q6) */
     int ee_gain;                /* 0x4010080E bits 4:0 (Q4: 16 = 1.0x; 17..31 wraps to 1..15) */
     int ee_core;                /* 0x4010080E bits 12:8 (Q4: 16 = 1.0x; 17..31 wraps to 1..15) */
-    const uint8_t *ee_lut3000;  /* 2048 x u16 BE @ 0x40103000 (coring attenuation by 4*Y, 8-bit), or NULL */
-    const uint8_t *ee_lut4000;  /* 2048 x u16 BE @ 0x40104000 (gain attenuation by 4*Y, 8-bit), or NULL */
-    const uint8_t *ee_lut5000;  /* 2048 x u16 BE @ 0x40105000 (10-bit shaping LUT >> 4), or NULL */
+    const uint8_t *ee_lut3000;  /* 2048 x u16 BE @ 0x40103000 (coring by 10-bit Y_lin, 8-bit), or NULL */
+    const uint8_t *ee_lut4000;  /* 2048 x u16 BE @ 0x40104000 (gain by 10-bit Y_lin, 8-bit), or NULL */
+    const uint8_t *ee_lut5000;  /* 2048 x u16 BE @ 0x40105000 (12-bit ADU delta, 10-bit u16), or NULL */
+    /* B2Y Hardware Downscaler (0x40100D00..0D20) */
+    int ds_en;                  /* 0x40100D00 bit 15 */
+    int ds_hdiv;                /* (0x40100D00 & 7) + 1 (1..8) */
+    int ds_vdiv;                /* ((0x40100D00 >> 4) & 7) + 1 (1..8) */
+    int16_t ds_vtap[8];         /* 0x40100D02..0D10 (& 0x01fe, Q7: 128 = 1.0) */
+    int16_t ds_htap[8];         /* 0x40100D12..0D20 (& 0x01fe, Q7: 128 = 1.0) */
 } PrimeB2y;
 
 /* Decode the develop settings from the 0x4010xxxx bank (bank_4010 = values, wr_4010 = written flags) and
@@ -59,20 +72,40 @@ void prime_b2y_from_regs(PrimeB2y *p, const uint8_t *bank_4010, const uint8_t *w
 void prime_b2y_unpack_row(const PrimeB2y *p, const uint8_t *srow, uint32_t in_w, uint32_t x_start,
                           uint32_t sy, uint16_t *drow, uint32_t bw);
 
-/* Develop output row y (0-based) of dev_w pixels: bayer is the unpacked window (rows of bw = out_w + 4,
- * row y + 2 is the centre), x0_par / y0_par the Bayer phase of output (0, 0). Writes py[0..dev_w-1] and the
- * 4:2:2 chroma pcb/pcr[0..dev_w/2-1]; rcb/rcr are dev_w-byte scratch. */
+/* Stage 1 (pre-YNR/EE): demosaic + CCM + 12-sector MCAS -> 12-bit linear (r12, g12, b12)[0..dev_w-1]. */
+void prime_b2y_linear_row(const PrimeB2y *p, const uint16_t *bayer, uint32_t bw, uint32_t y,
+                          uint32_t x0_par, uint32_t y0_par, uint32_t dev_w,
+                          uint16_t *r12, uint16_t *g12, uint16_t *b12);
+
+/* Stage 2a (linear 12-bit pre-gamma): 5x5 YNR (0x40100700) on 5-row window (row 2 = centre) -> out row. */
+void prime_b2y_ynr_row(const PrimeB2y *p,
+                       const uint16_t *const r_in[5], const uint16_t *const g_in[5],
+                       const uint16_t *const b_in[5], uint32_t w,
+                       uint16_t *r_out, uint16_t *g_out, uint16_t *b_out);
+
+/* Stage 2b (linear 12-bit pre-gamma): 5x5 EE (0x40100800..080E) on 5-row window (row 2 = centre) -> out. */
+void prime_b2y_ee5x5_row(const PrimeB2y *p,
+                         const uint16_t *const r_in[5], const uint16_t *const g_in[5],
+                         const uint16_t *const b_in[5], uint32_t w,
+                         uint16_t *r_out, uint16_t *g_out, uint16_t *b_out);
+
+/* Stage 3 (post-linear): B000 gain + RGB clip + per-channel D000/E000/F000 gamma + YCbCr + chroma out.
+ * Writes py[0..dev_w-1] and pcb/pcr[0..c_out_w-1] (dev_w when chroma_mode == 1, else dev_w/2). */
+void prime_b2y_finish_row(const PrimeB2y *p, const uint16_t *r12, const uint16_t *g12, const uint16_t *b12,
+                          uint32_t dev_w, uint8_t *py, uint8_t *pcb, uint8_t *pcr,
+                          uint8_t *rcb, uint8_t *rcr);
+
+/* Fast-path single-row develop (when !p->ynr_en && !p->ee_en): Stage 1 + Stage 3 with no row buffers.
+ * Writes py[0..dev_w-1] and pcb/pcr (dev_w bytes if 4:4:4, else dev_w/2 bytes); rcb/rcr: dev_w scratch. */
 void prime_b2y_develop_row(const PrimeB2y *p, const uint16_t *bayer, uint32_t bw, uint32_t y,
                            uint32_t x0_par, uint32_t y0_par, uint32_t dev_w,
                            uint8_t *py, uint8_t *pcb, uint8_t *pcr, uint8_t *rcb, uint8_t *rcr);
 
-/* Post-develop Y-plane B2Y YNR (0x40100700): 5x5 edge-preserving bilateral luma filter in place.
- * tmp must hold w * h bytes. No-op when !p->ynr_en. */
-void prime_b2y_ynr(const PrimeB2y *p, uint8_t *py, uint32_t w, uint32_t h, uint32_t stride, uint8_t *tmp);
-
-/* Post-develop Y-plane B2Y 5x5 Edge Enhancement (0x40100800..080E + 0x40103000/4000/5000) in place.
- * tmp must hold w * h bytes. No-op when !p->ee_en. */
-void prime_b2y_ee5x5(const PrimeB2y *p, uint8_t *py, uint32_t w, uint32_t h, uint32_t stride, uint8_t *tmp);
+/* Post-develop hardware downscaler (0x40100D00..0D20) on one 8-bit plane in place.
+ * Decimates w x h by (ds_hdiv, ds_vdiv) into top-left (w/ds_hdiv) x (h/ds_vdiv) at the same stride.
+ * tmp must hold w * h bytes. No-op when !p->ds_en or (ds_hdiv == 1 && ds_vdiv == 1). */
+void prime_b2y_downscale_plane(const PrimeB2y *p, uint8_t *plane, uint32_t w, uint32_t h,
+                               uint32_t stride, uint8_t *tmp);
 
 /* The sRGB 12 -> 8 bit table the model uses when no gamma table was uploaded. */
 const uint8_t *prime_srgb_lut(void);

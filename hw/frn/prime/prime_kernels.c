@@ -37,12 +37,32 @@ const uint8_t *prime_srgb_lut(void) { return prime_srgb_lut_tab; }
 
 void prime_b2y_from_regs(PrimeB2y *p, const uint8_t *bank_4010, const uint8_t *wr_4010, uint16_t reg_8108)
 {
+    /* 11-bit signed OB / black-level offset (0x40100100=R, 0102=B, 0104=Gr, 0106=Gb, silicon Body #2 d364) */
+    p->ob[0] = wr_4010[0x0100u] ? sxt(rd16(bank_4010, 0x0100u), 11) : 0;
+    p->ob[1] = wr_4010[0x0104u] ? sxt(rd16(bank_4010, 0x0104u), 11) : 0;
+    p->ob[2] = wr_4010[0x0106u] ? sxt(rd16(bank_4010, 0x0106u), 11) : 0;
+    p->ob[3] = wr_4010[0x0102u] ? sxt(rd16(bank_4010, 0x0102u), 11) : 0;
+
     int wb_r = rd16(bank_4010, 0x0140u), wb_b = rd16(bank_4010, 0x0142u);
     int wb_gr = rd16(bank_4010, 0x0144u), wb_gb = rd16(bank_4010, 0x0146u);
     p->gain[0] = wb_r ? wb_r : 0x100;
     p->gain[1] = wb_gr ? wb_gr : 0x100;
     p->gain[2] = wb_gb ? wb_gb : 0x100;
     p->gain[3] = wb_b ? wb_b : 0x100;
+
+    /* Pre-demosaic 12-bit channel clip (0x40100214..021A: R, Gr, Gb, B; default 4095 when unwritten/0) */
+    for (int i = 0; i < 4; i++) {
+        uint32_t a = 0x0214u + (uint32_t)i * 2u;
+        int cv = wr_4010[a] ? (int)(rd16(bank_4010, a) & 0x0fffu) : 4095;
+        p->pre_clip[i] = cv > 0 ? cv : 4095;
+    }
+    /* Pre-gamma 12-bit R/G/B clip (0x40100A02=R, 0A04=G, 0A06=B; silicon Body #2 d364) */
+    for (int i = 0; i < 3; i++) {
+        uint32_t a = 0x0a02u + (uint32_t)i * 2u;
+        int cv = wr_4010[a] ? (int)(rd16(bank_4010, a) & 0x0fffu) : 4095;
+        p->rgb_clip[i] = cv > 0 ? cv : 4095;
+    }
+
     p->ccm_on = (rd16(bank_4010, 0x400u) & 0x0100u) != 0;   /* clear: identity matrix, like silicon */
     int cc_nz = 0;
     for (int k = 0; k < 9; k++) {
@@ -63,18 +83,32 @@ void prime_b2y_from_regs(PrimeB2y *p, const uint8_t *bank_4010, const uint8_t *w
         static const int bt601[9] = { 77, 150, 29, -43, -85, 128, 128, -107, -21 };
         for (int k = 0; k < 9; k++) p->yc[k] = bt601[k];
     }
-    /* Output-stage gates (silicon Slice #52, verified live on IMGP0014.DNG): B00 bit15 clear bypasses the
-     * matrix and writes (G, B, R) into (Y, Cb, Cr); A00 bit11 = sRGB gamma; C00 bit11 = Cb/Cr ^ 0x80 on both
-     * paths. 0x40128108 bits 2:0 < 4 shift the 12-bit raw left by 2 (+2 EV); 4..7 (stock 7) is unity. The
-     * gamma table is the uploaded 4096 bytes at 0x4010C000 when written (stock sRGB and Film Lab curves
-     * bit-for-bit), else the computed sRGB fallback. */
+    /* Output-stage gates (silicon Slice #52 + Body #2 d364): B00 bit15 clear bypasses the matrix and
+     * writes (G, B, R) into (Y, Cb, Cr); A00 bit11 = gamma; C00 bit11 = Cb/Cr ^ 0x80 on both paths.
+     * 0x40128108 bits 2:0 < 4 shift the 12-bit raw left by 2 (+2 EV); 4..7 (stock 7) is unity.
+     * Per-channel 12->8 gamma LUTs live at 0x4010D000 (R), 0x4010E000 (G), 0x4010F000 (B); writing
+     * 0x4010C000 broadcasts to all three on silicon (Body #2 d364). */
     p->ycbcr_en = (rd16(bank_4010, 0x0b00u) & 0x8000u) != 0;
     p->gamma_en = (rd16(bank_4010, 0x0a00u) & 0x0800u) != 0;
     p->cbcr_xor = (rd16(bank_4010, 0x0c00u) & 0x0800u) != 0;
     p->ev_shl2 = (reg_8108 & 0x7u) < 4u;
     p->b000_en = (rd16(bank_4010, 0x0a00u) & 0x8000u) != 0;
-    p->gamma_lut = wr_4010[0xc000u] ? &bank_4010[0xc000u] : prime_srgb_lut_tab;
+    const uint8_t *gamma_base = wr_4010[0xc000u] ? &bank_4010[0xc000u] : prime_srgb_lut_tab;
+    p->gamma_r = wr_4010[0xd000u] ? &bank_4010[0xd000u] : gamma_base;
+    p->gamma_g = wr_4010[0xe000u] ? &bank_4010[0xe000u] : gamma_base;
+    p->gamma_b = wr_4010[0xf000u] ? &bank_4010[0xf000u] : gamma_base;
     p->b000_lut = &bank_4010[0xb000u];
+
+    /* Output chroma subsampling (0x40100E00, silicon Body #2 d364): default 4:2:2 (0x8122);
+     * bit 15 clear (0x0122) = 4:4:4; bit 15 set + bits 5:4 clear (0x8101) = 4:2:0. */
+    if (wr_4010[0x0e00u]) {
+        uint16_t r0e00 = rd16(bank_4010, 0x0e00u) & 0xb333u;
+        if (!(r0e00 & 0x8000u)) p->chroma_mode = 1;
+        else if ((r0e00 & 0x0030u) == 0u) p->chroma_mode = 2;
+        else p->chroma_mode = 0;
+    } else {
+        p->chroma_mode = 0;
+    }
 
     /* 12-sector MCAS (silicon Body #1 d361 + Body #2 d364): 0x40100506..0510 computes (Cb, Cr) for
      * quadrant + ratio classification against 0x40100520..053E (& 0x0fff, strict '>') selecting a
@@ -110,21 +144,23 @@ void prime_b2y_from_regs(PrimeB2y *p, const uint8_t *bank_4010, const uint8_t *w
         }
     }
 
-    /* B2Y YNR (0x40100700 / 0702 / 0704, silicon Body #2 d364): bits 7:0 = threshold in 10-bit luma
-     * units (0 = off); bit 14 enables bright-peak suppression; 0702/0704 must match 0x0100/0x0040
-     * when written (other values bypass YNR on silicon). */
+    /* B2Y YNR (0x40100700 / 0702 / 0704, silicon Body #2 d364): runs in 12-bit linear RGB BEFORE
+     * B000 and gamma. bits 7:0 = threshold in 10-bit luma units (|dY_12| <= thr << 2, 0 = off);
+     * bit 14 enables bright-peak suppression; 0702/0704 must equal 0x0100/0x0040 when written
+     * (10-point Body #2 sweep proved silicon bypasses YNR for all other values). */
     uint16_t r0700 = rd16(bank_4010, 0x0700u);
     uint16_t r0702 = rd16(bank_4010, 0x0702u) & 0x03f0u;
     uint16_t r0704 = rd16(bank_4010, 0x0704u) & 0x007cu;
     int ynr_cfg_ok = (!wr_4010[0x0702u] || r0702 == 0x0100u) && (!wr_4010[0x0704u] || r0704 == 0x0040u);
     p->ynr_thr = (int)(r0700 & 0x00ffu);
     p->ynr_hi_en = (r0700 & 0x4000u) != 0;
+    p->ynr_nondef_cfg = (p->ynr_thr > 0) && !ynr_cfg_ok;
     p->ynr_en = (p->ynr_thr > 0) && ynr_cfg_ok;
 
     /* B2Y 5x5 Edge Enhancement (0x40100800..080E + 0x40103000/4000/5000, silicon Body #2 d364):
-     * 0800 bit 15 enables EE; 0802..080C hold [center, card1, card2, diag1, knight, diag2] (note
-     * 0806 = cardinal-2 and 0808 = diagonal-1, verified by 2D impulse sweep); 080E bits 12:8 = coring
-     * scale and bits 4:0 = edge gain (both Q4 where 16 = 1.0x and 17..31 wraps to 1..15). */
+     * runs in 12-bit linear RGB BEFORE B000 and gamma on Y_lin = (R + 2*G + B) >> 2.
+     * 0800 bit 15 enables EE; 0802..080C hold [center, card1, card2, diag1, knight, diag2] in Q6;
+     * 080E bits 12:8 = coring scale and bits 4:0 = edge gain (Q4: 16 = 1.0x, 17..31 wraps 1..15). */
     uint16_t r0800 = rd16(bank_4010, 0x0800u);
     uint16_t r080e = rd16(bank_4010, 0x080eu);
     int g_raw = (int)(r080e & 0x001fu);
@@ -141,6 +177,16 @@ void prime_b2y_from_regs(PrimeB2y *p, const uint8_t *bank_4010, const uint8_t *w
     p->ee_lut4000 = wr_4010[0x4000u] ? &bank_4010[0x4000u] : (const uint8_t *)0;
     p->ee_lut5000 = wr_4010[0x5000u] ? &bank_4010[0x5000u] : (const uint8_t *)0;
     p->ee_en = ((r0800 & 0x8000u) != 0) && ee_knz && (p->ee_gain > 0);
+
+    /* Hardware Downscaler (0x40100D00..0D20, silicon Body #2 d364) */
+    uint16_t r0d00 = rd16(bank_4010, 0x0d00u) & 0x8077u;
+    p->ds_en = (r0d00 & 0x8000u) != 0;
+    p->ds_hdiv = (int)(r0d00 & 7u) + 1;
+    p->ds_vdiv = (int)((r0d00 >> 4) & 7u) + 1;
+    for (int t = 0; t < 8; t++) {
+        p->ds_vtap[t] = (int16_t)(rd16(bank_4010, 0x0d02u + (uint32_t)t * 2u) & 0x01feu);
+        p->ds_htap[t] = (int16_t)(rd16(bank_4010, 0x0d12u + (uint32_t)t * 2u) & 0x01feu);
+    }
 }
 
 void prime_b2y_unpack_row(const PrimeB2y *p, const uint8_t *srow, uint32_t in_w, uint32_t x_start,
@@ -151,26 +197,27 @@ void prime_b2y_unpack_row(const PrimeB2y *p, const uint8_t *srow, uint32_t in_w,
         uint32_t sx = (x_start + rx >= 2u) ? (x_start + rx - 2u) : 0u;
         if (sx >= in_w) sx = in_w - 1u;
         uint32_t o = (sx >> 1) * 3u;
-        uint16_t v = (sx & 1u) == 0
-            ? (uint16_t)(((uint16_t)srow[o] << 4) | (srow[o + 1] >> 4))
-            : (uint16_t)(((uint16_t)(srow[o + 1] & 0x0fu) << 8) | srow[o + 2]);
-        if (p->ev_shl2) { uint32_t vv = (uint32_t)v << 2; v = (uint16_t)(vv > 4095u ? 4095u : vv); }
+        int v = (sx & 1u) == 0
+            ? (int)(((uint16_t)srow[o] << 4) | (srow[o + 1] >> 4))
+            : (int)(((uint16_t)(srow[o + 1] & 0x0fu) << 8) | srow[o + 2]);
+        if (p->ev_shl2) { v <<= 2; if (v > 4095) v = 4095; }
         int site = (int)(((sy & 1u) << 1) | (sx & 1u));
+        v = clamp12(v + p->ob[site]);
         int gv = (v * p->gain[site]) >> 8;
-        drow[rx] = (uint16_t)(gv > 4095 ? 4095 : gv);
+        int lim = p->pre_clip[site];
+        drow[rx] = (uint16_t)(gv > lim ? lim : gv);
     }
 }
 
-/* Silicon B2Y green demosaic, measured on Body #1 (d362): fitting the linear-bypass G output against
- * the WB-scaled source DNG with symmetric 5x5 kernels gives 1.5 LSB rms at R/B sites and 2.1 at G
- * sites (bilinear: 2-3.8). Weights x256, rows y-2..y+2. At G sites the native green is NOT passed
- * through: it is low-passed with its diagonal greens (the main reason silicon is less noisy). */
+/* Silicon B2Y green demosaic, measured on Body #1 (d362) and constrained to exact zero cross-channel
+ * leakage on flat saturated patches (Body #2 d364: unconstrained LLS leaked +8/+14 R+B into G,
+ * creating a 3-LSB even/odd checkerboard zipper on saturated petals/bars that 5x5 EE amplified 5.5x).
+ * Sums at R/B site: R=0, G=256, B=0; at G site: R=0, G=256, B=0. */
 static inline int b2y_g_at_rb(const uint16_t *rm, const uint16_t *r0, const uint16_t *r1,
                               const uint16_t *r2, const uint16_t *rp, uint32_t c)
 {
-    int a = 44 * r1[c]
-          + 58 * (r0[c] + r2[c] + r1[c - 1] + r1[c + 1])
-          +  2 * (r0[c - 1] + r0[c + 1] + r2[c - 1] + r2[c + 1])
+    int a = 36 * r1[c]
+          + 62 * (r0[c] + r2[c] + r1[c - 1] + r1[c + 1])
           -  8 * (rm[c] + rp[c] + r1[c - 2] + r1[c + 2])
           +  1 * (rm[c - 1] + rm[c + 1] + rp[c - 1] + rp[c + 1]
                   + r0[c - 2] + r0[c + 2] + r2[c - 2] + r2[c + 2])
@@ -180,9 +227,9 @@ static inline int b2y_g_at_rb(const uint16_t *rm, const uint16_t *r0, const uint
 static inline int b2y_g_at_g(const uint16_t *rm, const uint16_t *r0, const uint16_t *r1,
                              const uint16_t *r2, const uint16_t *rp, uint32_t c)
 {
-    int a = 120 * r1[c]
+    int a = 148 * r1[c]
           +  25 * (r0[c - 1] + r0[c + 1] + r2[c - 1] + r2[c + 1])
-          +  17 * (r0[c] + r2[c] + r1[c - 1] + r1[c + 1])
+          +  10 * (r0[c] + r2[c] + r1[c - 1] + r1[c + 1])
           +   3 * (rm[c] + rp[c] + r1[c - 2] + r1[c + 2])
           -   5 * (rm[c - 1] + rm[c + 1] + rp[c - 1] + rp[c + 1]
                    + r0[c - 2] + r0[c + 2] + r2[c - 2] + r2[c + 2])
@@ -190,19 +237,17 @@ static inline int b2y_g_at_g(const uint16_t *rm, const uint16_t *r0, const uint1
     return clamp12(a >> 8);
 }
 /* Silicon B2Y red/blue demosaic, measured on Body #1 (d362) from a full-resolution 4:4:4 linear
- * dump (0x40128202 = 2, 0x40100e00 = 0x0122, WB 1.0): per-phase 5x5 fits give R 1.97, B 1.56 LSB
- * rms. R and B use the same kernels mirrored, pooled and symmetrised (x256, rows y-2..y+2):
- * NATIVE at the channel's own sites, PAIR_H where the same colour sits left/right (its transpose
- * where it sits above/below), DIAG where it sits on the diagonals. */
+ * dump (0x40128202 = 2, 0x40100e00 = 0x0122, WB 1.0) and constrained to exact zero cross-channel
+ * leakage (own-channel sum = 256, other-channel sums = 0 at every site; Body #2 d364). */
 static const int b2y_k_native[5][5] = {
-    {  7, -13,  24, -13,   7 }, { -13,   1,  25,   1, -13 }, {  24,  25, 132,  25,  24 },
-    { -13,   1,  25,   1, -13 }, {  7, -13,  24, -13,   7 } };
+    {  7, -13,  24, -13,   7 }, { -13,   0,  26,   0, -13 }, {  24,  26, 132,  26,  24 },
+    { -13,   0,  26,   0, -13 }, {  7, -13,  24, -13,   7 } };
 static const int b2y_k_pair_h[5][5] = {
-    { -7,  20, -11,  20,  -7 }, { -9,  -1,  17,  -1,  -9 }, { -9,  88,  74,  88,  -9 },
-    { -9,  -1,  17,  -1,  -9 }, { -7,  20, -11,  20,  -7 } };
+    { -7,  20, -11,  20,  -7 }, { -9,  -1,  18,  -1,  -9 }, { -9,  88,  72,  88,  -9 },
+    { -9,  -1,  18,  -1,  -9 }, { -7,  20, -11,  20,  -7 } };
 static const int b2y_k_diag[5][5] = {
-    { -5, -12, -10, -12,  -5 }, { -12,  65,  26,  65, -12 }, { -10,  26,  48,  26, -10 },
-    { -12,  65,  26,  65, -12 }, { -5, -12, -10, -12,  -5 } };
+    { -5, -12, -10, -12,  -5 }, { -12,  64,  24,  64, -12 }, { -10,  24,  60,  24, -10 },
+    { -12,  64,  24,  64, -12 }, { -5, -12, -10, -12,  -5 } };
 static inline int b2y_k5(const int k[5][5], int transpose, const uint16_t *rm, const uint16_t *r0,
                          const uint16_t *r1, const uint16_t *r2, const uint16_t *rp, uint32_t c)
 {
@@ -214,113 +259,122 @@ static inline int b2y_k5(const int k[5][5], int transpose, const uint16_t *rm, c
     return clamp12(a >> 8);
 }
 
-void prime_b2y_develop_row(const PrimeB2y *p, const uint16_t *bayer, uint32_t bw, uint32_t y,
-                           uint32_t x0_par, uint32_t y0_par, uint32_t dev_w,
-                           uint8_t *py, uint8_t *pcb, uint8_t *pcr, uint8_t *rcb, uint8_t *rcr)
+static inline void b2y_pixel_linear(const PrimeB2y *p, const uint16_t *rm, const uint16_t *r0,
+                                    const uint16_t *r1, const uint16_t *r2, const uint16_t *rp,
+                                    uint32_t c, int ypar, int xpar, int *rr_out, int *gg_out, int *bb_out)
 {
-    const uint16_t *rm = bayer + (uint32_t)y * bw;   /* row y-2 */
-    const uint16_t *r0 = rm + bw, *r1 = r0 + bw, *r2 = r1 + bw, *rp = r2 + bw;
-    const int *cc = p->cc, *yc = p->yc;
-    int ypar = (int)((y + y0_par) & 1u);
-    for (uint32_t x = 0; x < dev_w; x++) {
-        int xpar = (int)((x + x0_par) & 1u);
-        int R, G, B;
-        uint32_t c = x + 2u;
-        if (ypar == 0) {
-            if (xpar == 0) {   /* R site */
-                R = b2y_k5(b2y_k_native, 0, rm, r0, r1, r2, rp, c);
-                G = b2y_g_at_rb(rm, r0, r1, r2, rp, c);
-                B = b2y_k5(b2y_k_diag, 0, rm, r0, r1, r2, rp, c);
-            } else {           /* Gr site */
-                R = b2y_k5(b2y_k_pair_h, 0, rm, r0, r1, r2, rp, c);
-                G = b2y_g_at_g(rm, r0, r1, r2, rp, c);
-                B = b2y_k5(b2y_k_pair_h, 1, rm, r0, r1, r2, rp, c);
-            }
-        } else {
-            if (xpar == 0) {   /* Gb site */
-                R = b2y_k5(b2y_k_pair_h, 1, rm, r0, r1, r2, rp, c);
-                G = b2y_g_at_g(rm, r0, r1, r2, rp, c);
-                B = b2y_k5(b2y_k_pair_h, 0, rm, r0, r1, r2, rp, c);
-            } else {           /* B site */
-                R = b2y_k5(b2y_k_diag, 0, rm, r0, r1, r2, rp, c);
-                G = b2y_g_at_rb(rm, r0, r1, r2, rp, c);
-                B = b2y_k5(b2y_k_native, 0, rm, r0, r1, r2, rp, c);
-            }
+    const int *cc = p->cc;
+    int R, G, B;
+    if (ypar == 0) {
+        if (xpar == 0) {   /* R site */
+            R = b2y_k5(b2y_k_native, 0, rm, r0, r1, r2, rp, c);
+            G = b2y_g_at_rb(rm, r0, r1, r2, rp, c);
+            B = b2y_k5(b2y_k_diag, 0, rm, r0, r1, r2, rp, c);
+        } else {           /* Gr site */
+            R = b2y_k5(b2y_k_pair_h, 0, rm, r0, r1, r2, rp, c);
+            G = b2y_g_at_g(rm, r0, r1, r2, rp, c);
+            B = b2y_k5(b2y_k_pair_h, 1, rm, r0, r1, r2, rp, c);
         }
-        int rr = clamp12((cc[0] * R + cc[1] * G + cc[2] * B) >> 8);
-        int gg = clamp12((cc[3] * R + cc[4] * G + cc[5] * B) >> 8);
-        int bb = clamp12((cc[6] * R + cc[7] * G + cc[8] * B) >> 8);
-        if (p->mcas_en) {
-            /* 12-sector MCAS (silicon Body #1 d361 + Body #2 d364): classify linear RGB into
-             * quadrant + hue ratio against 0x40100520..053E (strict '>'), look up sector ID in
-             * 0x40100540..054C, apply row-normalized 3x3 Q10 matrix (diag = 1024 - off1 - off2). */
-            const int *myc = p->mcas_yc;
-            int64_t mcb = (int64_t)myc[0] * rr + (int64_t)myc[1] * gg + (int64_t)myc[2] * bb;
-            int64_t mcr = (int64_t)myc[3] * rr + (int64_t)myc[4] * gg + (int64_t)myc[5] * bb;
-            int64_t acb = mcb < 0 ? -mcb : mcb;
-            int64_t acr = mcr < 0 ? -mcr : mcr;
-            int64_t denom = acb + acr;
-            int sec = 0;
-            if (denom != 0) {
-                int q;
-                int64_t num;
-                if (mcb >= 0 && mcr >= 0)      { q = 0; num = acb; }
-                else if (mcb < 0 && mcr >= 0)  { q = 1; num = acr; }
-                else if (mcb < 0 && mcr < 0)   { q = 2; num = acb; }
-                else                           { q = 3; num = acr; }
-                int64_t lhs = num * 0x0800;
-                int bin = 4;
-                for (int b = 0; b < 4; b++) {
-                    if (lhs > denom * (int64_t)p->mcas_thr[q][b]) { bin = b; break; }
-                }
-                sec = (int)p->mcas_id[q][bin];
-            }
-            const int16_t *m = p->mcas[sec];
-            int d0 = 1024 - (int)m[1] - (int)m[2];
-            int d1 = 1024 - (int)m[3] - (int)m[5];
-            int d2 = 1024 - (int)m[6] - (int)m[7];
-            int mr = (d0 * rr + (int)m[1] * gg + (int)m[2] * bb + 512) >> 10;
-            int mg = ((int)m[3] * rr + d1 * gg + (int)m[5] * bb + 512) >> 10;
-            int mb = ((int)m[6] * rr + (int)m[7] * gg + d2 * bb + 512) >> 10;
-            rr = clamp12(mr);
-            gg = clamp12(mg);
-            bb = clamp12(mb);
+    } else {
+        if (xpar == 0) {   /* Gb site */
+            R = b2y_k5(b2y_k_pair_h, 1, rm, r0, r1, r2, rp, c);
+            G = b2y_g_at_g(rm, r0, r1, r2, rp, c);
+            B = b2y_k5(b2y_k_pair_h, 0, rm, r0, r1, r2, rp, c);
+        } else {           /* B site */
+            R = b2y_k5(b2y_k_diag, 0, rm, r0, r1, r2, rp, c);
+            G = b2y_g_at_rb(rm, r0, r1, r2, rp, c);
+            B = b2y_k5(b2y_k_native, 0, rm, r0, r1, r2, rp, c);
         }
-        if (p->b000_en) {
-            /* 0x4010B000 luma-indexed gain: g = B000[Y_lin]/128, RGB *= g (clamp 4095), before gamma: a 0 ms
-             * hardware filmic tone-mapper (silicon s47). Y_lin uses BT.601 luma; the exact coefficients are
-             * pending Keel's 1536/2048 threshold fit (a unity table is a no-op either way). */
-            int ylin = clamp12((77 * rr + 150 * gg + 29 * bb) >> 8);
-            int g = p->b000_lut[ylin];
-            rr = (rr * g) >> 7; if (rr > 4095) rr = 4095;
-            gg = (gg * g) >> 7; if (gg > 4095) gg = 4095;
-            bb = (bb * g) >> 7; if (bb > 4095) bb = 4095;
-        }
-        /* sRGB gamma 12 -> 8 bit (0x40100A00 bit11). With gamma off, Body #1 outputs the LOW 8 bits
-         * of the 12-bit value (it wraps, it does not scale; Keel d362). */
-        int sr = p->gamma_en ? p->gamma_lut[rr] : (rr & 0xff);
-        int sg = p->gamma_en ? p->gamma_lut[gg] : (gg & 0xff);
-        int sb = p->gamma_en ? p->gamma_lut[bb] : (bb & 0xff);
-        int Y, Cb, Cr;
-        if (p->ycbcr_en) {
-            Y = (yc[0] * sr + yc[1] * sg + yc[2] * sb + 128) >> 8;
-            int cb = (yc[3] * sr + yc[4] * sg + yc[5] * sb + 128) >> 8;
-            int cr = (yc[6] * sr + yc[7] * sg + yc[8] * sb + 128) >> 8;
-            cb = cb < -128 ? -128 : cb > 127 ? 127 : cb;
-            cr = cr < -128 ? -128 : cr > 127 ? 127 : cr;
-            Cb = cb & 0xff;
-            Cr = cr & 0xff;
-        } else {
-            Y = sg; Cb = sb; Cr = sr;
-        }
-        if (p->cbcr_xor) { Cb ^= 0x80; Cr ^= 0x80; }
-        py[x] = (uint8_t)(Y < 0 ? 0 : Y > 255 ? 255 : Y);
-        rcb[x] = (uint8_t)Cb;
-        rcr[x] = (uint8_t)Cr;
     }
-    /* 4:2:2 decimation: Body #1 applies a 6-tap low-pass centred on each pixel pair, [3 8 21 21 8 3] / 64
-     * (fitted from 4:2:2 Cb/Cr against the 4:4:4 R/B dump of the same frame, d362), not a plain pair
-     * average. Edges clamp. */
+    int rr = clamp12((cc[0] * R + cc[1] * G + cc[2] * B) >> 8);
+    int gg = clamp12((cc[3] * R + cc[4] * G + cc[5] * B) >> 8);
+    int bb = clamp12((cc[6] * R + cc[7] * G + cc[8] * B) >> 8);
+    if (p->mcas_en) {
+        /* 12-sector MCAS (silicon Body #1 d361 + Body #2 d364): classify linear RGB into
+         * quadrant + hue ratio against 0x40100520..053E (strict '>'), look up sector ID in
+         * 0x40100540..054C, apply row-normalized 3x3 Q10 matrix (diag = 1024 - off1 - off2). */
+        const int *myc = p->mcas_yc;
+        int64_t mcb = (int64_t)myc[0] * rr + (int64_t)myc[1] * gg + (int64_t)myc[2] * bb;
+        int64_t mcr = (int64_t)myc[3] * rr + (int64_t)myc[4] * gg + (int64_t)myc[5] * bb;
+        int64_t acb = mcb < 0 ? -mcb : mcb;
+        int64_t acr = mcr < 0 ? -mcr : mcr;
+        int64_t denom = acb + acr;
+        int sec = 0;
+        if (denom != 0) {
+            int q;
+            int64_t num;
+            if (mcb >= 0 && mcr >= 0)      { q = 0; num = acb; }
+            else if (mcb < 0 && mcr >= 0)  { q = 1; num = acr; }
+            else if (mcb < 0 && mcr < 0)   { q = 2; num = acb; }
+            else                           { q = 3; num = acr; }
+            int64_t lhs = num * 0x0800;
+            int bin = 4;
+            for (int b = 0; b < 4; b++) {
+                if (lhs > denom * (int64_t)p->mcas_thr[q][b]) { bin = b; break; }
+            }
+            sec = (int)p->mcas_id[q][bin];
+        }
+        const int16_t *m = p->mcas[sec];
+        int d0 = 1024 - (int)m[1] - (int)m[2];
+        int d1 = 1024 - (int)m[3] - (int)m[5];
+        int d2 = 1024 - (int)m[6] - (int)m[7];
+        int mr = (d0 * rr + (int)m[1] * gg + (int)m[2] * bb + 512) >> 10;
+        int mg = ((int)m[3] * rr + d1 * gg + (int)m[5] * bb + 512) >> 10;
+        int mb = ((int)m[6] * rr + (int)m[7] * gg + d2 * bb + 512) >> 10;
+        rr = clamp12(mr);
+        gg = clamp12(mg);
+        bb = clamp12(mb);
+    }
+    *rr_out = rr; *gg_out = gg; *bb_out = bb;
+}
+
+static inline void b2y_pixel_finish(const PrimeB2y *p, int rr, int gg, int bb,
+                                    uint8_t *py_out, uint8_t *cb_out, uint8_t *cr_out)
+{
+    if (p->b000_en) {
+        /* 0x4010B000 luma-indexed gain: g = B000[Y_lin]/128, RGB *= g (clamp 4095), before gamma */
+        int ylin = clamp12((77 * rr + 150 * gg + 29 * bb) >> 8);
+        int g = p->b000_lut[ylin];
+        rr = (rr * g) >> 7; if (rr > 4095) rr = 4095;
+        gg = (gg * g) >> 7; if (gg > 4095) gg = 4095;
+        bb = (bb * g) >> 7; if (bb > 4095) bb = 4095;
+    }
+    if (rr > p->rgb_clip[0]) rr = p->rgb_clip[0];
+    if (gg > p->rgb_clip[1]) gg = p->rgb_clip[1];
+    if (bb > p->rgb_clip[2]) bb = p->rgb_clip[2];
+    /* Per-channel 12 -> 8 bit gamma (0x40100A00 bit11, D000=R, E000=G, F000=B; C000 broadcasts).
+     * With gamma off, silicon outputs the low 8 bits (wraps, does not scale; Keel d362). */
+    int sr = p->gamma_en ? p->gamma_r[rr] : (rr & 0xff);
+    int sg = p->gamma_en ? p->gamma_g[gg] : (gg & 0xff);
+    int sb = p->gamma_en ? p->gamma_b[bb] : (bb & 0xff);
+    int Y, Cb, Cr;
+    if (p->ycbcr_en) {
+        const int *yc = p->yc;
+        Y = (yc[0] * sr + yc[1] * sg + yc[2] * sb + 128) >> 8;
+        int cb = (yc[3] * sr + yc[4] * sg + yc[5] * sb + 128) >> 8;
+        int cr = (yc[6] * sr + yc[7] * sg + yc[8] * sb + 128) >> 8;
+        cb = cb < -128 ? -128 : cb > 127 ? 127 : cb;
+        cr = cr < -128 ? -128 : cr > 127 ? 127 : cr;
+        Cb = cb & 0xff;
+        Cr = cr & 0xff;
+    } else {
+        Y = sg; Cb = sb; Cr = sr;
+    }
+    if (p->cbcr_xor) { Cb ^= 0x80; Cr ^= 0x80; }
+    *py_out = (uint8_t)(Y < 0 ? 0 : Y > 255 ? 255 : Y);
+    *cb_out = (uint8_t)Cb;
+    *cr_out = (uint8_t)Cr;
+}
+
+static inline void b2y_emit_chroma(const PrimeB2y *p, uint32_t dev_w,
+                                   const uint8_t *rcb, const uint8_t *rcr,
+                                   uint8_t *pcb, uint8_t *pcr)
+{
+    if (p->chroma_mode == 1) {   /* 4:4:4 full-width chroma (0x40100E00 bit 15 clear) */
+        for (uint32_t x = 0; x < dev_w; x++) { pcb[x] = rcb[x]; pcr[x] = rcr[x]; }
+        return;
+    }
+    /* 4:2:2 (and horizontal stage of 4:2:0): 6-tap low-pass [3 8 21 21 8 3] / 64, edges clamp. */
     static const int tap[6] = { 3, 8, 21, 21, 8, 3 };
     for (uint32_t cx = 0; cx < dev_w / 2u; cx++) {
         int acb = 32, acr = 32;
@@ -335,12 +389,65 @@ void prime_b2y_develop_row(const PrimeB2y *p, const uint16_t *bayer, uint32_t bw
     }
 }
 
-void prime_b2y_ynr(const PrimeB2y *p, uint8_t *py, uint32_t w, uint32_t h, uint32_t stride, uint8_t *tmp)
+void prime_b2y_linear_row(const PrimeB2y *p, const uint16_t *bayer, uint32_t bw, uint32_t y,
+                          uint32_t x0_par, uint32_t y0_par, uint32_t dev_w,
+                          uint16_t *r12, uint16_t *g12, uint16_t *b12)
 {
-    if (!p->ynr_en || w < 5u || h < 5u) return;
-    /* 5x5 edge-preserving bilateral luma coring (0x40100700, Body #2 silicon d364): threshold in
-     * 10-bit luma units (4 * |v - c| <= ynr_thr), bit 14 gates bright-peak pull-down, Gaussian
-     * spatial weights with center weight 48 (~0.96 LSB RMS on 2D silicon impulse sweep). */
+    const uint16_t *rm = bayer + y * bw;   /* row y-2 */
+    const uint16_t *r0 = rm + bw, *r1 = r0 + bw, *r2 = r1 + bw, *rp = r2 + bw;
+    int ypar = (int)((y + y0_par) & 1u);
+    for (uint32_t x = 0; x < dev_w; x++) {
+        int rr, gg, bb;
+        b2y_pixel_linear(p, rm, r0, r1, r2, rp, x + 2u, ypar, (int)((x + x0_par) & 1u), &rr, &gg, &bb);
+        r12[x] = (uint16_t)rr;
+        g12[x] = (uint16_t)gg;
+        b12[x] = (uint16_t)bb;
+    }
+}
+
+void prime_b2y_finish_row(const PrimeB2y *p, const uint16_t *r12, const uint16_t *g12, const uint16_t *b12,
+                          uint32_t dev_w, uint8_t *py, uint8_t *pcb, uint8_t *pcr,
+                          uint8_t *rcb, uint8_t *rcr)
+{
+    for (uint32_t x = 0; x < dev_w; x++)
+        b2y_pixel_finish(p, r12[x], g12[x], b12[x], &py[x], &rcb[x], &rcr[x]);
+    b2y_emit_chroma(p, dev_w, rcb, rcr, pcb, pcr);
+}
+
+void prime_b2y_develop_row(const PrimeB2y *p, const uint16_t *bayer, uint32_t bw, uint32_t y,
+                           uint32_t x0_par, uint32_t y0_par, uint32_t dev_w,
+                           uint8_t *py, uint8_t *pcb, uint8_t *pcr, uint8_t *rcb, uint8_t *rcr)
+{
+    const uint16_t *rm = bayer + y * bw;   /* row y-2 */
+    const uint16_t *r0 = rm + bw, *r1 = r0 + bw, *r2 = r1 + bw, *rp = r2 + bw;
+    int ypar = (int)((y + y0_par) & 1u);
+    for (uint32_t x = 0; x < dev_w; x++) {
+        int rr, gg, bb;
+        b2y_pixel_linear(p, rm, r0, r1, r2, rp, x + 2u, ypar, (int)((x + x0_par) & 1u), &rr, &gg, &bb);
+        b2y_pixel_finish(p, rr, gg, bb, &py[x], &rcb[x], &rcr[x]);
+    }
+    b2y_emit_chroma(p, dev_w, rcb, rcr, pcb, pcr);
+}
+
+static inline int b2y_ylin12(uint16_t r, uint16_t g, uint16_t b)
+{
+    /* Bayer-natural 1:2:1 linear luma (R + 2*G + B) >> 2, proven on Body #2 (d364):
+     * pure R and pure B steps gave equal EE response (~12) while pure G gave ~2x (~27). */
+    return ((int)r + ((int)g << 1) + (int)b) >> 2;
+}
+
+void prime_b2y_ynr_row(const PrimeB2y *p,
+                       const uint16_t *const r_in[5], const uint16_t *const g_in[5],
+                       const uint16_t *const b_in[5], uint32_t w,
+                       uint16_t *r_out, uint16_t *g_out, uint16_t *b_out)
+{
+    if (!p->ynr_en || w < 5u) {
+        for (uint32_t x = 0; x < w; x++) { r_out[x] = r_in[2][x]; g_out[x] = g_in[2][x]; b_out[x] = b_in[2][x]; }
+        return;
+    }
+    /* 5x5 edge-preserving bilateral luma coring in 12-bit linear RGB (pre-B000/gamma, Body #2 d364):
+     * threshold in 10-bit luma units (|dY_12| <= thr << 2), bit 14 gates bright-peak suppression,
+     * delta dY = Y_filt - Y_lin added equally to R, G, B (clamp 0..4095). */
     static const int w5[5][5] = {
         { 1, 2, 3, 2, 1 },
         { 2, 4, 6, 4, 2 },
@@ -348,40 +455,37 @@ void prime_b2y_ynr(const PrimeB2y *p, uint8_t *py, uint32_t w, uint32_t h, uint3
         { 2, 4, 6, 4, 2 },
         { 1, 2, 3, 2, 1 },
     };
-    int thr = p->ynr_thr;
+    int thr12 = p->ynr_thr << 2;
     int hi_en = p->ynr_hi_en;
-    for (uint32_t y = 0; y < h; y++) {
-        for (uint32_t x = 0; x < w; x++) {
-            int c = (int)py[y * stride + x];
-            int acc = c * 48, wsum = 48;
-            for (int dy = -2; dy <= 2; dy++) {
-                int sy = (int)y + dy;
-                if (sy < 0) sy = 0; else if (sy >= (int)h) sy = (int)h - 1;
-                const uint8_t *row = py + (uint32_t)sy * stride;
-                for (int dx = -2; dx <= 2; dx++) {
-                    if (dy == 0 && dx == 0) continue;
-                    int sx = (int)x + dx;
-                    if (sx < 0) sx = 0; else if (sx >= (int)w) sx = (int)w - 1;
-                    int v = (int)row[sx];
-                    int diff = v - c;
-                    if (!hi_en && diff < 0) continue;
-                    int ad = diff < 0 ? -diff : diff;
-                    if ((ad << 2) <= thr) {
-                        int wt = w5[dy + 2][dx + 2];
-                        acc += v * wt;
-                        wsum += wt;
-                    }
+    for (uint32_t x = 0; x < w; x++) {
+        int c = b2y_ylin12(r_in[2][x], g_in[2][x], b_in[2][x]);
+        int acc = c * 48, wsum = 48;
+        for (int dy = 0; dy < 5; dy++) {
+            for (int dx = -2; dx <= 2; dx++) {
+                if (dy == 2 && dx == 0) continue;
+                int sx = (int)x + dx;
+                if (sx < 0) sx = 0; else if (sx >= (int)w) sx = (int)w - 1;
+                int v = b2y_ylin12(r_in[dy][sx], g_in[dy][sx], b_in[dy][sx]);
+                int diff = v - c;
+                if (!hi_en && diff < 0) continue;
+                int ad = diff < 0 ? -diff : diff;
+                if (ad <= thr12) {
+                    int wt = w5[dy][dx + 2];
+                    acc += v * wt;
+                    wsum += wt;
                 }
             }
-            tmp[y * w + x] = (uint8_t)((acc + (wsum >> 1)) / wsum);
         }
+        int yf = (acc + (wsum >> 1)) / wsum;
+        int d = yf - c;
+        r_out[x] = (uint16_t)clamp12((int)r_in[2][x] + d);
+        g_out[x] = (uint16_t)clamp12((int)g_in[2][x] + d);
+        b_out[x] = (uint16_t)clamp12((int)b_in[2][x] + d);
     }
-    for (uint32_t y = 0; y < h; y++)
-        for (uint32_t x = 0; x < w; x++) py[y * stride + x] = tmp[y * w + x];
 }
 
-/* Soft-knee shaping fallback when 0x40105000 has not been uploaded (stock K10D Normal shape:
- * quiet <=4 coring, linear slope ~3/8, smooth saturation around 192 -> max 256 = 16 LSB). */
+/* Soft-knee shaping fallback in 12-bit ADU when 0x40105000 has not been uploaded:
+ * quiet <=4 coring, linear slope ~3/8, smooth knee above 192 -> max 256 ADU. */
 static inline int ee_default_shape5000(int idx)
 {
     if (idx <= 4) return 0;
@@ -391,65 +495,134 @@ static inline int ee_default_shape5000(int idx)
     return s > 256 ? 256 : s;
 }
 
-void prime_b2y_ee5x5(const PrimeB2y *p, uint8_t *py, uint32_t w, uint32_t h, uint32_t stride, uint8_t *tmp)
+void prime_b2y_ee5x5_row(const PrimeB2y *p,
+                         const uint16_t *const r_in[5], const uint16_t *const g_in[5],
+                         const uint16_t *const b_in[5], uint32_t w,
+                         uint16_t *r_out, uint16_t *g_out, uint16_t *b_out)
 {
-    if (!p->ee_en || w < 5u || h < 5u) return;
-    /* 5x5 Edge Enhancement (0x40100800..080E + 0x40103000/4000/5000, silicon Body #2 d364):
-     *   - FIR taps: k0=center, k1=card1, k2=card2, k3=diag1, k4=knight, k5=diag2
-     *   - hp = FIR(Y) >> 2  (10-bit signed edge magnitude)
+    if (!p->ee_en || w < 5u) {
+        for (uint32_t x = 0; x < w; x++) { r_out[x] = r_in[2][x]; g_out[x] = g_in[2][x]; b_out[x] = b_in[2][x]; }
+        return;
+    }
+    /* 5x5 Edge Enhancement in 12-bit linear RGB (pre-B000/gamma, Body #2 d364):
+     *   - Y_lin = (R + 2*G + B) >> 2  (12-bit linear luma)
+     *   - FIR taps: k0=center, k1=card1, k2=card2, k3=diag1, k4=knight, k5=diag2 (Q6)
+     *   - hp = FIR(Y_lin) >> 6  (12-bit linear ADU)
+     *   - yidx = pos ? (Y_lin >> 2) : (1024 + (Y_lin >> 2))  (10-bit linear luma index)
      *   - mag = (|hp| * ee_gain * T4000[yidx]) >> 12
      *   - core = (ee_core * T3000[yidx]) >> 6
      *   - idx = clamp(mag - core, 0, 1023)
-     *   - delta = (T5000[pos ? idx : 1024 + idx] + 8) >> 4 */
+     *   - delta_12bit = T5000[pos ? idx : 1024 + idx] & 0x3ff  (added to R, G, B before B000/gamma) */
     int k0 = p->ee_k[0], k1 = p->ee_k[1], k2 = p->ee_k[2];
     int k3 = p->ee_k[3], k4 = p->ee_k[4], k5 = p->ee_k[5];
     uint32_t gain = (uint32_t)p->ee_gain;
     int core_g = p->ee_core;
     const uint8_t *l3 = p->ee_lut3000, *l4 = p->ee_lut4000, *l5 = p->ee_lut5000;
+    for (uint32_t x = 0; x < w; x++) {
+        int xm2 = (int)x - 2; if (xm2 < 0) xm2 = 0;
+        int xm1 = (int)x - 1; if (xm1 < 0) xm1 = 0;
+        int xp1 = (int)x + 1; if (xp1 >= (int)w) xp1 = (int)w - 1;
+        int xp2 = (int)x + 2; if (xp2 >= (int)w) xp2 = (int)w - 1;
+        int c = b2y_ylin12(r_in[2][x], g_in[2][x], b_in[2][x]);
+        int sc1 = b2y_ylin12(r_in[1][x],   g_in[1][x],   b_in[1][x])
+                + b2y_ylin12(r_in[3][x],   g_in[3][x],   b_in[3][x])
+                + b2y_ylin12(r_in[2][xm1], g_in[2][xm1], b_in[2][xm1])
+                + b2y_ylin12(r_in[2][xp1], g_in[2][xp1], b_in[2][xp1]);
+        int sc2 = k2 ? (b2y_ylin12(r_in[0][x],   g_in[0][x],   b_in[0][x])
+                      + b2y_ylin12(r_in[4][x],   g_in[4][x],   b_in[4][x])
+                      + b2y_ylin12(r_in[2][xm2], g_in[2][xm2], b_in[2][xm2])
+                      + b2y_ylin12(r_in[2][xp2], g_in[2][xp2], b_in[2][xp2])) : 0;
+        int sd1 = k3 ? (b2y_ylin12(r_in[1][xm1], g_in[1][xm1], b_in[1][xm1])
+                      + b2y_ylin12(r_in[1][xp1], g_in[1][xp1], b_in[1][xp1])
+                      + b2y_ylin12(r_in[3][xm1], g_in[3][xm1], b_in[3][xm1])
+                      + b2y_ylin12(r_in[3][xp1], g_in[3][xp1], b_in[3][xp1])) : 0;
+        int skn = k4 ? (b2y_ylin12(r_in[0][xm1], g_in[0][xm1], b_in[0][xm1])
+                      + b2y_ylin12(r_in[0][xp1], g_in[0][xp1], b_in[0][xp1])
+                      + b2y_ylin12(r_in[4][xm1], g_in[4][xm1], b_in[4][xm1])
+                      + b2y_ylin12(r_in[4][xp1], g_in[4][xp1], b_in[4][xp1])
+                      + b2y_ylin12(r_in[1][xm2], g_in[1][xm2], b_in[1][xm2])
+                      + b2y_ylin12(r_in[1][xp2], g_in[1][xp2], b_in[1][xp2])
+                      + b2y_ylin12(r_in[3][xm2], g_in[3][xm2], b_in[3][xm2])
+                      + b2y_ylin12(r_in[3][xp2], g_in[3][xp2], b_in[3][xp2])) : 0;
+        int sd2 = k5 ? (b2y_ylin12(r_in[0][xm2], g_in[0][xm2], b_in[0][xm2])
+                      + b2y_ylin12(r_in[0][xp2], g_in[0][xp2], b_in[0][xp2])
+                      + b2y_ylin12(r_in[4][xm2], g_in[4][xm2], b_in[4][xm2])
+                      + b2y_ylin12(r_in[4][xp2], g_in[4][xp2], b_in[4][xp2])) : 0;
+        int hp = (k0 * c + k1 * sc1 + k2 * sc2 + k3 * sd1 + k4 * skn + k5 * sd2) >> 6;
+        if (!hp) {
+            r_out[x] = r_in[2][x]; g_out[x] = g_in[2][x]; b_out[x] = b_in[2][x];
+            continue;
+        }
+        int pos = hp > 0;
+        uint32_t ahp = (uint32_t)(pos ? hp : -hp);
+        uint32_t yidx = (uint32_t)(pos ? (c >> 2) : (1024 + (c >> 2)));
+        uint32_t t4 = l4 ? (uint32_t)(rd16(l4, yidx * 2u) & 0x00ffu) : 255u;
+        int t3 = l3 ? (int)(rd16(l3, yidx * 2u) & 0x00ffu) : 0;
+        int mag = (int)((ahp * gain * t4) >> 12);
+        int core = (core_g * t3) >> 6;
+        int idx = mag - core;
+        if (idx <= 0) {
+            r_out[x] = r_in[2][x]; g_out[x] = g_in[2][x]; b_out[x] = b_in[2][x];
+            continue;
+        }
+        if (idx > 1023) idx = 1023;
+        uint32_t eidx = (uint32_t)(pos ? idx : (1024 + idx));
+        int delta = l5 ? (int)(rd16(l5, eidx * 2u) & 0x03ffu) : ee_default_shape5000(idx);
+        int sd = pos ? delta : -delta;
+        r_out[x] = (uint16_t)clamp12((int)r_in[2][x] + sd);
+        g_out[x] = (uint16_t)clamp12((int)g_in[2][x] + sd);
+        b_out[x] = (uint16_t)clamp12((int)b_in[2][x] + sd);
+    }
+}
+
+void prime_b2y_downscale_plane(const PrimeB2y *p, uint8_t *plane, uint32_t w, uint32_t h,
+                               uint32_t stride, uint8_t *tmp)
+{
+    if (!p->ds_en || (p->ds_hdiv <= 1 && p->ds_vdiv <= 1) || !w || !h) return;
+    uint32_t hd = (uint32_t)p->ds_hdiv, vd = (uint32_t)p->ds_vdiv;
+    uint32_t dw = w / hd, dh = h / vd;
+    if (!dw || !dh) return;
+    int hsum = 0, vsum = 0;
+    for (int t = 0; t < 8; t++) { hsum += p->ds_htap[t]; vsum += p->ds_vtap[t]; }
+    /* Horizontal pass: h rows, w -> dw into tmp (stride dw) */
     for (uint32_t y = 0; y < h; y++) {
-        int ym2 = (int)y - 2; if (ym2 < 0) ym2 = 0;
-        int ym1 = (int)y - 1; if (ym1 < 0) ym1 = 0;
-        int yp1 = (int)y + 1; if (yp1 >= (int)h) yp1 = (int)h - 1;
-        int yp2 = (int)y + 2; if (yp2 >= (int)h) yp2 = (int)h - 1;
-        const uint8_t *rm2 = py + (uint32_t)ym2 * stride;
-        const uint8_t *rm1 = py + (uint32_t)ym1 * stride;
-        const uint8_t *r0  = py + y * stride;
-        const uint8_t *rp1 = py + (uint32_t)yp1 * stride;
-        const uint8_t *rp2 = py + (uint32_t)yp2 * stride;
-        uint8_t *dst = tmp + y * w;
-        for (uint32_t x = 0; x < w; x++) {
-            int xm2 = (int)x - 2; if (xm2 < 0) xm2 = 0;
-            int xm1 = (int)x - 1; if (xm1 < 0) xm1 = 0;
-            int xp1 = (int)x + 1; if (xp1 >= (int)w) xp1 = (int)w - 1;
-            int xp2 = (int)x + 2; if (xp2 >= (int)w) xp2 = (int)w - 1;
-            int c = (int)r0[x];
-            int sc1 = (int)rm1[x] + (int)rp1[x] + (int)r0[xm1] + (int)r0[xp1];
-            int sc2 = (int)rm2[x] + (int)rp2[x] + (int)r0[xm2] + (int)r0[xp2];
-            int sd1 = (int)rm1[xm1] + (int)rm1[xp1] + (int)rp1[xm1] + (int)rp1[xp1];
-            int skn = (int)rm2[xm1] + (int)rm2[xp1] + (int)rp2[xm1] + (int)rp2[xp1]
-                    + (int)rm1[xm2] + (int)rm1[xp2] + (int)rp1[xm2] + (int)rp1[xp2];
-            int sd2 = (int)rm2[xm2] + (int)rm2[xp2] + (int)rp2[xm2] + (int)rp2[xp2];
-            int hp = (k0 * c + k1 * sc1 + k2 * sc2 + k3 * sd1 + k4 * skn + k5 * sd2) >> 2;
-            if (!hp) { dst[x] = (uint8_t)c; continue; }
-            int pos = hp > 0;
-            uint32_t ahp = (uint32_t)(pos ? hp : -hp);
-            uint32_t yidx = (uint32_t)(pos ? (c << 2) : (1024 + (c << 2)));
-            uint32_t t4 = l4 ? (uint32_t)(rd16(l4, yidx * 2u) & 0x00ffu) : 255u;
-            int t3 = l3 ? (int)(rd16(l3, yidx * 2u) & 0x00ffu) : 0;
-            int mag = (int)((ahp * gain * t4) >> 12);
-            int core = (core_g * t3) >> 6;
-            int idx = mag - core;
-            if (idx <= 0) { dst[x] = (uint8_t)c; continue; }
-            if (idx > 1023) idx = 1023;
-            uint32_t eidx = (uint32_t)(pos ? idx : (1024 + idx));
-            int shaped = l5 ? (int)(rd16(l5, eidx * 2u) & 0x03ffu) : ee_default_shape5000(idx);
-            int delta = (shaped + 8) >> 4;
-            int outv = pos ? (c + delta) : (c - delta);
-            dst[x] = (uint8_t)(outv < 0 ? 0 : outv > 255 ? 255 : outv);
+        const uint8_t *src = plane + y * stride;
+        uint8_t *dst = tmp + y * dw;
+        for (uint32_t ox = 0; ox < dw; ox++) {
+            int acc = 0;
+            if (hsum > 0) {
+                for (int t = 0; t < 8; t++) {
+                    int sx = (int)(ox * hd) + t;
+                    if (sx >= (int)w) sx = (int)w - 1;
+                    acc += p->ds_htap[t] * (int)src[sx];
+                }
+                acc = (acc + (hsum >> 1)) / hsum;
+            } else {
+                for (uint32_t t = 0; t < hd; t++) acc += (int)src[ox * hd + t];
+                acc = (acc + (int)(hd >> 1)) / (int)hd;
+            }
+            dst[ox] = (uint8_t)(acc < 0 ? 0 : acc > 255 ? 255 : acc);
         }
     }
-    for (uint32_t y = 0; y < h; y++)
-        for (uint32_t x = 0; x < w; x++) py[y * stride + x] = tmp[y * w + x];
+    /* Vertical pass: tmp (dw x h) -> plane top-left (dw x dh) at original stride */
+    for (uint32_t oy = 0; oy < dh; oy++) {
+        uint8_t *dst = plane + oy * stride;
+        for (uint32_t ox = 0; ox < dw; ox++) {
+            int acc = 0;
+            if (vsum > 0) {
+                for (int t = 0; t < 8; t++) {
+                    int sy = (int)(oy * vd) + t;
+                    if (sy >= (int)h) sy = (int)h - 1;
+                    acc += p->ds_vtap[t] * (int)tmp[(uint32_t)sy * dw + ox];
+                }
+                acc = (acc + (vsum >> 1)) / vsum;
+            } else {
+                for (uint32_t t = 0; t < vd; t++) acc += (int)tmp[(oy * vd + t) * dw + ox];
+                acc = (acc + (int)(vd >> 1)) / (int)vd;
+            }
+            dst[ox] = (uint8_t)(acc < 0 ? 0 : acc > 255 ? 255 : acc);
+        }
+    }
 }
 
 /* ---- 0x400A DCT ---- */

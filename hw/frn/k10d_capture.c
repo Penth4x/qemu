@@ -296,11 +296,17 @@ static void cap_b2y_exec(void)
      * (0x40128210) or the vertical start 0x4012810e does not move it; 0x4012810e / 0x40128110 only
      * give the line count. Centring ((in_w - out_w) / 2 = 32) and y_start = 16 shifted every frame. */
     const uint32_t x_start = 8u, y_org = 8u;
-    uint32_t c_str = out_w >> 1;
+    uint32_t c_str = (b_rd16(bank_4012, 0x8202u) == 2u) ? out_w : (out_w >> 1);
 
     PrimeB2y p;
     prime_b2y_from_regs(&p, bank_4010, wr_4010, b_rd16(bank_4012, 0x8108u));
     int wb_r = p.gain[0], wb_gr = p.gain[1], wb_gb = p.gain[2], wb_b = p.gain[3];
+    if (p.ynr_nondef_cfg) {
+        static int yl = 0;
+        if (!yl++) fprintf(stderr, "[STRICT B2Y-YNR] 0x40100700 thr=%d with non-default 0x40100702=0x%04x "
+            "0x40100704=0x%04x -> silicon bypasses YNR (requires 0x0100 / 0x0040).\n",
+            p.ynr_thr, b_rd16(bank_4010, 0x0702u), b_rd16(bank_4010, 0x0704u));
+    }
 
     /* Capture-path silicon faithfulness (d361, Slice #19 trashed the 10MP shot). The firmware MUST
      * program the CCD front-end digital gain, the CCD DMA ring/guard bases, and the B2Y CCM-enable;
@@ -358,21 +364,138 @@ static void cap_b2y_exec(void)
         if (!sl++) fprintf(stderr, "[STRICT B2Y-STRIP] 0x4012810c unset -> B2Y develops only x=0..1023 "
             "of %u (x>=1024 left untouched); stock writes 0x3340 (4 strips x 1024px).\n", out_w);
     }
+    uint32_t c_rows = (p.chroma_mode == 2) ? ((out_h + 1u) >> 1) : out_h;
     uint8_t *dstY  = cap_sdram_ptr(out_y,  out_w * out_h);
-    uint8_t *dstCb = cap_sdram_ptr(out_cb, c_str * out_h);
-    uint8_t *dstCr = cap_sdram_ptr(out_cr, c_str * out_h);
+    uint8_t *dstCb = cap_sdram_ptr(out_cb, c_str * c_rows);
+    uint8_t *dstCr = cap_sdram_ptr(out_cr, c_str * c_rows);
     if (dstY && dstCb && dstCr) {
         uint8_t *rcb = g_malloc(dev_w + 1u), *rcr = g_malloc(dev_w + 1u);   /* per-pixel Cb/Cr of a row */
-        for (uint32_t y = 0; y < out_h; y++)
-            prime_b2y_develop_row(&p, bayer, bw, y, x_start & 1u, y_org & 1u, dev_w,
-                                  dstY + (size_t)y * out_w, dstCb + (size_t)y * c_str, dstCr + (size_t)y * c_str,
-                                  rcb, rcr);
+        uint32_t c_row_w = (p.chroma_mode == 1) ? dev_w : (dev_w >> 1);
+        uint32_t c_copy = c_row_w < c_str ? c_row_w : c_str;
+        uint8_t *cb_row = g_malloc(c_row_w + 1u), *cr_row = g_malloc(c_row_w + 1u);
+        uint8_t *cb_prev = (p.chroma_mode == 2) ? g_malloc(c_row_w + 1u) : NULL;
+        uint8_t *cr_prev = (p.chroma_mode == 2) ? g_malloc(c_row_w + 1u) : NULL;
+        if (!p.ynr_en && !p.ee_en) {
+            for (uint32_t y = 0; y < out_h; y++) {
+                prime_b2y_develop_row(&p, bayer, bw, y, x_start & 1u, y_org & 1u, dev_w,
+                                      dstY + (size_t)y * out_w, cb_row, cr_row, rcb, rcr);
+                if (p.chroma_mode == 2) {
+                    if ((y & 1u) == 0) {
+                        memcpy(cb_prev, cb_row, c_copy); memcpy(cr_prev, cr_row, c_copy);
+                        if (y + 1u == out_h) {
+                            memcpy(dstCb + (size_t)(y >> 1) * c_str, cb_row, c_copy);
+                            memcpy(dstCr + (size_t)(y >> 1) * c_str, cr_row, c_copy);
+                        }
+                    } else {
+                        uint8_t *dcb = dstCb + (size_t)(y >> 1) * c_str;
+                        uint8_t *dcr = dstCr + (size_t)(y >> 1) * c_str;
+                        for (uint32_t cx = 0; cx < c_copy; cx++) {
+                            dcb[cx] = (uint8_t)(((int)cb_prev[cx] + (int)cb_row[cx] + 1) >> 1);
+                            dcr[cx] = (uint8_t)(((int)cr_prev[cx] + (int)cr_row[cx] + 1) >> 1);
+                        }
+                    }
+                } else {
+                    memcpy(dstCb + (size_t)y * c_str, cb_row, c_copy);
+                    memcpy(dstCr + (size_t)y * c_str, cr_row, c_copy);
+                }
+            }
+        } else {
+            /* Streaming 5-row sliding window in 12-bit linear RGB (pre-B000/gamma, silicon Body #2 d364).
+             * When both YNR and EE are enabled, a 5-row YNR ring feeds a 5-row EE ring (~232 KB at 10MP). */
+            uint16_t *lin_r[5], *lin_g[5], *lin_b[5];
+            uint16_t *ynr_r[5], *ynr_g[5], *ynr_b[5];
+            uint16_t *out_r = g_malloc((size_t)dev_w * sizeof(uint16_t));
+            uint16_t *out_g = g_malloc((size_t)dev_w * sizeof(uint16_t));
+            uint16_t *out_b = g_malloc((size_t)dev_w * sizeof(uint16_t));
+            for (int k = 0; k < 5; k++) {
+                lin_r[k] = g_malloc((size_t)dev_w * sizeof(uint16_t));
+                lin_g[k] = g_malloc((size_t)dev_w * sizeof(uint16_t));
+                lin_b[k] = g_malloc((size_t)dev_w * sizeof(uint16_t));
+                if (p.ynr_en && p.ee_en) {
+                    ynr_r[k] = g_malloc((size_t)dev_w * sizeof(uint16_t));
+                    ynr_g[k] = g_malloc((size_t)dev_w * sizeof(uint16_t));
+                    ynr_b[k] = g_malloc((size_t)dev_w * sizeof(uint16_t));
+                } else {
+                    ynr_r[k] = ynr_g[k] = ynr_b[k] = NULL;
+                }
+            }
+            int32_t lin_loaded = -1, ynr_loaded = -1;
+            for (uint32_t y = 0; y < out_h; y++) {
+                int32_t need_lin = (int32_t)y + (p.ynr_en && p.ee_en ? 4 : 2);
+                if (need_lin >= (int32_t)out_h) need_lin = (int32_t)out_h - 1;
+                while (lin_loaded < need_lin) {
+                    lin_loaded++;
+                    int slot = lin_loaded % 5;
+                    prime_b2y_linear_row(&p, bayer, bw, (uint32_t)lin_loaded, x_start & 1u, y_org & 1u,
+                                         dev_w, lin_r[slot], lin_g[slot], lin_b[slot]);
+                }
+                if (p.ynr_en && p.ee_en) {
+                    int32_t need_ynr = (int32_t)y + 2;
+                    if (need_ynr >= (int32_t)out_h) need_ynr = (int32_t)out_h - 1;
+                    while (ynr_loaded < need_ynr) {
+                        ynr_loaded++;
+                        const uint16_t *wr[5], *wg[5], *wb[5];
+                        for (int dy = -2; dy <= 2; dy++) {
+                            int32_t sy = ynr_loaded + dy;
+                            if (sy < 0) sy = 0; else if (sy >= (int32_t)out_h) sy = (int32_t)out_h - 1;
+                            wr[dy + 2] = lin_r[sy % 5]; wg[dy + 2] = lin_g[sy % 5]; wb[dy + 2] = lin_b[sy % 5];
+                        }
+                        int yslot = ynr_loaded % 5;
+                        prime_b2y_ynr_row(&p, wr, wg, wb, dev_w, ynr_r[yslot], ynr_g[yslot], ynr_b[yslot]);
+                    }
+                    const uint16_t *er[5], *eg[5], *eb[5];
+                    for (int dy = -2; dy <= 2; dy++) {
+                        int32_t sy = (int32_t)y + dy;
+                        if (sy < 0) sy = 0; else if (sy >= (int32_t)out_h) sy = (int32_t)out_h - 1;
+                        er[dy + 2] = ynr_r[sy % 5]; eg[dy + 2] = ynr_g[sy % 5]; eb[dy + 2] = ynr_b[sy % 5];
+                    }
+                    prime_b2y_ee5x5_row(&p, er, eg, eb, dev_w, out_r, out_g, out_b);
+                } else {
+                    const uint16_t *wr[5], *wg[5], *wb[5];
+                    for (int dy = -2; dy <= 2; dy++) {
+                        int32_t sy = (int32_t)y + dy;
+                        if (sy < 0) sy = 0; else if (sy >= (int32_t)out_h) sy = (int32_t)out_h - 1;
+                        wr[dy + 2] = lin_r[sy % 5]; wg[dy + 2] = lin_g[sy % 5]; wb[dy + 2] = lin_b[sy % 5];
+                    }
+                    if (p.ynr_en) prime_b2y_ynr_row(&p, wr, wg, wb, dev_w, out_r, out_g, out_b);
+                    else          prime_b2y_ee5x5_row(&p, wr, wg, wb, dev_w, out_r, out_g, out_b);
+                }
+                prime_b2y_finish_row(&p, out_r, out_g, out_b, dev_w, dstY + (size_t)y * out_w,
+                                     cb_row, cr_row, rcb, rcr);
+                if (p.chroma_mode == 2) {
+                    if ((y & 1u) == 0) {
+                        memcpy(cb_prev, cb_row, c_copy); memcpy(cr_prev, cr_row, c_copy);
+                        if (y + 1u == out_h) {
+                            memcpy(dstCb + (size_t)(y >> 1) * c_str, cb_row, c_copy);
+                            memcpy(dstCr + (size_t)(y >> 1) * c_str, cr_row, c_copy);
+                        }
+                    } else {
+                        uint8_t *dcb = dstCb + (size_t)(y >> 1) * c_str;
+                        uint8_t *dcr = dstCr + (size_t)(y >> 1) * c_str;
+                        for (uint32_t cx = 0; cx < c_copy; cx++) {
+                            dcb[cx] = (uint8_t)(((int)cb_prev[cx] + (int)cb_row[cx] + 1) >> 1);
+                            dcr[cx] = (uint8_t)(((int)cr_prev[cx] + (int)cr_row[cx] + 1) >> 1);
+                        }
+                    }
+                } else {
+                    memcpy(dstCb + (size_t)y * c_str, cb_row, c_copy);
+                    memcpy(dstCr + (size_t)y * c_str, cr_row, c_copy);
+                }
+            }
+            for (int k = 0; k < 5; k++) {
+                g_free(lin_r[k]); g_free(lin_g[k]); g_free(lin_b[k]);
+                g_free(ynr_r[k]); g_free(ynr_g[k]); g_free(ynr_b[k]);
+            }
+            g_free(out_r); g_free(out_g); g_free(out_b);
+        }
+        g_free(cb_row); g_free(cr_row); g_free(cb_prev); g_free(cr_prev);
         g_free(rcb); g_free(rcr);
-        if (p.ynr_en || p.ee_en) {
-            uint8_t *ytmp = g_malloc((size_t)dev_w * out_h);
-            if (p.ynr_en) prime_b2y_ynr(&p, dstY, dev_w, out_h, out_w, ytmp);
-            if (p.ee_en)  prime_b2y_ee5x5(&p, dstY, dev_w, out_h, out_w, ytmp);
-            g_free(ytmp);
+        if (p.ds_en && (p.ds_hdiv > 1 || p.ds_vdiv > 1)) {
+            uint8_t *dtmp = g_malloc((size_t)dev_w * out_h);
+            prime_b2y_downscale_plane(&p, dstY, dev_w, out_h, out_w, dtmp);
+            prime_b2y_downscale_plane(&p, dstCb, c_copy, c_rows, c_str, dtmp);
+            prime_b2y_downscale_plane(&p, dstCr, c_copy, c_rows, c_str, dtmp);
+            g_free(dtmp);
         }
     }
     g_free(bayer);
@@ -844,6 +967,8 @@ int k10d_cap_read8(uint32_t a, uint32_t *v)
     uint8_t *wr = NULL;
     uint8_t *b = cap_bank(a, &off, &wr);
     if (!b) return 0;
+    /* 0x4010C000..CFFF is a write-broadcast alias for 0x4010D000/E000/F000; reads return D000 (Body #2 d364). */
+    if (a >= 0x4010c000u && a <= 0x4010cfffu) off = (off - 0xc000u) + 0xd000u;
     if (!wr[off] && !cap_is_status_reg(a)) return 0;
     *v = b[off];
     return 1;
@@ -856,11 +981,17 @@ int k10d_cap_read16(uint32_t a, uint32_t *v)
     uint8_t *wr = NULL;
     uint8_t *b = cap_bank(a, &off, &wr);
     if (!b || off + 1 >= CAP_BANK_SIZE) return 0;
+    if (a >= 0x4010c000u && a <= 0x4010cffeu) off = (off - 0xc000u) + 0xd000u;
     if (!wr[off] && !wr[off + 1] && !cap_is_status_reg(a)) return 0;
     *v = b_rd16(b, off);
     /* B2Y register readback bit-widths measured live on silicon (Slice #49 + Body #2 d364): only
      * the implemented bits read back (e.g. write 0xFFFF to 0x40100400 reads 0x0300). */
-    if (a == 0x40100400u) *v &= 0x0300u;                           /* CCM enable/ctrl: bits 8-9 */
+    if (a >= 0x40100100u && a <= 0x40100126u) *v &= 0x07ffu;       /* OB offsets: 11-bit signed */
+    else if (a == 0x40100200u) *v &= 0x00ffu;                      /* Clip/offset ctrl */
+    else if (a >= 0x40100202u && a <= 0x40100208u) *v &= 0x0fffu;  /* Channel clip 1 */
+    else if (a >= 0x40100214u && a <= 0x4010021au) *v &= 0x0fffu;  /* Pre-demosaic 12-bit clip */
+    else if (a == 0x40100300u) *v &= 0x000fu;                      /* Demosaic edge-dir ctrl */
+    else if (a == 0x40100400u) *v &= 0x0300u;                      /* CCM enable/ctrl: bits 8-9 */
     else if (a >= 0x40100402u && a <= 0x40100412u) *v &= 0x0fffu;  /* 9 CCM coeffs: 12-bit */
     else if (a >= 0x40100520u && a <= 0x4010053eu) *v &= 0x0fffu;  /* MCAS hue thresholds: 12-bit */
     else if (a == 0x40100542u || a == 0x40100546u ||
@@ -870,7 +1001,17 @@ int k10d_cap_read16(uint32_t a, uint32_t *v)
     else if (a == 0x40100704u) *v &= 0x007cu;                      /* YNR norm */
     else if (a == 0x40100800u) *v &= 0x800fu;                      /* 5x5 EE enable/mode */
     else if (a == 0x4010080eu) *v &= 0x1f1fu;                      /* 5x5 EE coring/gain (Q4) */
+    else if (a == 0x40100900u) *v &= 0xc0ffu;                      /* Chroma-edge ctrl */
+    else if (a == 0x40100902u || a == 0x40100904u ||
+             a == 0x40100906u || a == 0x4010090au) *v &= 0x003fu;  /* Chroma-edge params */
+    else if (a == 0x40100908u) *v &= 0x001fu;
+    else if (a == 0x4010090cu) *v &= 0x0707u;
+    else if (a == 0x40100a00u) *v &= 0x8b00u;                      /* B000/gamma enable */
+    else if (a >= 0x40100a02u && a <= 0x40100a06u) *v &= 0x0fffu;  /* Pre-gamma R/G/B 12-bit clip */
     else if (a >= 0x40100b02u && a <= 0x40100b12u) *v &= 0x01ffu;  /* 9 chroma coeffs: 9-bit */
+    else if (a == 0x40100d00u) *v &= 0x8077u;                      /* Downscaler ctrl */
+    else if (a >= 0x40100d02u && a <= 0x40100d20u) *v &= 0x01feu;  /* Downscaler H/V FIR taps */
+    else if (a == 0x40100e00u) *v &= 0xb333u;                      /* Chroma subsampling */
     return 1;
 }
 
@@ -941,6 +1082,12 @@ int k10d_cap_write8(uint32_t a, uint32_t v, uint32_t pc, FILE *log)
         return 1;
     }
     b[off] = (uint8_t)v;
+    /* 0x4010C000..CFFF write-broadcasts simultaneously to D000 (R), E000 (G), F000 (B) (Body #2 d364). */
+    if (a >= 0x4010c000u && a <= 0x4010cfffu) {
+        uint32_t idx = off - 0xc000u;
+        b[0xd000u + idx] = b[0xe000u + idx] = b[0xf000u + idx] = (uint8_t)v;
+        wr[0xd000u + idx] = wr[0xe000u + idx] = wr[0xf000u + idx] = 1;
+    }
     /*
      * JPEG core start: 0x40030001 <- 1.
      * Stock encode (configure_sensor_readout_params_10500602 @ 0x10500602),
@@ -1031,6 +1178,13 @@ int k10d_cap_write16(uint32_t a, uint32_t v, uint32_t pc, FILE *log)
     }
 
     b_wr16(b, off, val);
+    if (a >= 0x4010c000u && a <= 0x4010cffeu) {
+        uint32_t idx = off - 0xc000u;
+        b_wr16(b, 0xd000u + idx, val); b_wr16(b, 0xe000u + idx, val); b_wr16(b, 0xf000u + idx, val);
+        wr[0xd000u + idx] = wr[0xd001u + idx] = 1;
+        wr[0xe000u + idx] = wr[0xe001u + idx] = 1;
+        wr[0xf000u + idx] = wr[0xf001u + idx] = 1;
+    }
 
     /* JPEG DMA control 0x40030400: bit 15 mirrors bit 14 as ready ACK (0x1045312e polls 0xc000) */
     if (a == 0x40030400u) {
@@ -1129,6 +1283,14 @@ int k10d_cap_write32(uint32_t a, uint32_t v, uint32_t pc, FILE *log)
     b[off + 1] = (uint8_t)(v >> 16);
     b[off + 2] = (uint8_t)(v >> 8);
     b[off + 3] = (uint8_t)(v & 0xffu);
+    if (a >= 0x4010c000u && a <= 0x4010cffcu) {
+        uint32_t idx = off - 0xc000u;
+        for (uint32_t k = 0; k < 4u; k++) {
+            uint8_t by = b[off + k];
+            b[0xd000u + idx + k] = b[0xe000u + idx + k] = b[0xf000u + idx + k] = by;
+            wr[0xd000u + idx + k] = wr[0xe000u + idx + k] = wr[0xf000u + idx + k] = 1;
+        }
+    }
     return 1;
 }
 

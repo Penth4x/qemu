@@ -6,7 +6,7 @@
  *   native: cc -O2 -DNATIVE -I hw/frn/prime hw/frn/prime/prime_xcheck.c hw/frn/prime/prime_kernels.c && ./a.out
  *   wasm:   clang --target=wasm32 -O3 -ffreestanding -nostdlib -c (both files), link with wasm-ld --no-entry
  *           --export=run, then print run(7, part) for part = 4, 0, 1, 2, 3, 5 (B2Y+MCAS, DCT, matrix, resize, 3x3, YNR+EE).
- * Expected (both): 4:67af08bd 0:3326cbeb 1:2a681105 2:407c5ab2 3:d57cf365 5:0a693fbb
+ * Expected (both): 4:78b75f00 0:3326cbeb 1:2a681105 2:407c5ab2 3:d57cf365 5:9710e7af
  *
  * SPDX-License-Identifier: LGPL-2.0-or-later
  */
@@ -15,8 +15,8 @@ static uint8_t bank[0x10000], src[8][16], dstb[8][16], pa[4][64 * 64], pb[4][64 
 static uint64_t rs;
 static uint32_t rnd(void) { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; return (uint32_t)rs; }
 static uint32_t h;
-static uint8_t b4010[0x10000], wr4010[0x10000], raw[3 * 70], py[64], pcb[32], pcr[32], rcb[64], rcr[64];
-static uint16_t bay[68 * 6];
+static uint8_t b4010[0x10000], wr4010[0x10000], raw[3 * 70], py[64], pcb[64], pcr[64], rcb[64], rcr[64];
+static uint16_t bay[68 * 6], linr[5][64], ling[5][64], linb[5][64], outr[64], outg[64], outb[64];
 static void mix(const uint8_t *p, uint32_t n) { for (uint32_t i = 0; i < n; i++) h = (h ^ p[i]) * 16777619u; }
 uint32_t run(uint32_t seed, uint32_t part)
 {
@@ -43,8 +43,14 @@ uint32_t run(uint32_t seed, uint32_t part)
         int16_t k3[9]; for (int k = 0; k < 9; k++) k3[k] = (int16_t)(rnd() % 129) - 32;
         prime_rc_conv3x3(pa[2], pb[2], 60, 60, 64, 64, k3, tmp); if (part == 3) mix(pb[2], 64 * 60);
     }
-    for (int i = 0; i < 3000; i++) {   /* B2Y: random registers (incl. MCAS) and raw rows */
-        if (i % 50 == 0) { for (int o = 0; o < 0x10000; o++) b4010[o] = rnd(); for (int o = 0; o < 0x10000; o += 997) wr4010[o] = rnd() & 1; wr4010[0xc000] = rnd() & 1; }
+    for (int i = 0; i < 3000; i++) {   /* B2Y: random registers (incl. MCAS, OB, clips, RGB gamma, 4:4:4) */
+        if (i % 50 == 0) {
+            for (int o = 0; o < 0x10000; o++) b4010[o] = rnd();
+            for (int o = 0; o < 0x10000; o += 997) wr4010[o] = rnd() & 1;
+            wr4010[0xc000] = rnd() & 1; wr4010[0xd000] = rnd() & 1;
+            wr4010[0xe000] = rnd() & 1; wr4010[0xf000] = rnd() & 1;
+            wr4010[0x0e00] = rnd() & 1;
+        }
         uint16_t r8108 = (uint16_t)(rnd() & 0xffff);
         PrimeB2y p; prime_b2y_from_regs(&p, b4010, wr4010, r8108);
         for (int r = 0; r < 6; r++) {
@@ -52,22 +58,37 @@ uint32_t run(uint32_t seed, uint32_t part)
             prime_b2y_unpack_row(&p, raw, 140, 8, r, bay + r * 68, 68);
         }
         prime_b2y_develop_row(&p, bay, 68, 0, i & 1, (i >> 1) & 1, 64, py, pcb, pcr, rcb, rcr);
-        if (part == 4) { mix(py, 64); mix(pcb, 32); mix(pcr, 32); }
+        if (part == 4) { uint32_t cw = p.chroma_mode == 1 ? 64u : 32u; mix(py, 64); mix(pcb, cw); mix(pcr, cw); }
     }
-    for (int i = 0; i < 200; i++) {    /* B2Y post-Y: YNR (0x40100700) + 5x5 EE (0x40100800..080E) */
+    for (int i = 0; i < 200; i++) {    /* B2Y linear 12-bit YNR + 5x5 EE + downscaler */
         if (i % 20 == 0) {
             for (int o = 0; o < 0x10000; o++) b4010[o] = rnd();
             wr4010[0x0702] = wr4010[0x0704] = 0;
             wr4010[0x3000] = rnd() & 1; wr4010[0x4000] = rnd() & 1; wr4010[0x5000] = rnd() & 1;
+            wr4010[0x0e00] = 0;
         }
         b4010[0x0700] = (uint8_t)((rnd() & 0x70) | 0x30); b4010[0x0701] = (uint8_t)(1 + (rnd() & 0x7f));
         b4010[0x0800] = 0x80; b4010[0x0801] = 0x03;
         b4010[0x080e] = (uint8_t)(rnd() & 0x1f); b4010[0x080f] = (uint8_t)(1 + (rnd() & 0x1e));
+        b4010[0x0d00] = 0x80; b4010[0x0d01] = (uint8_t)(((rnd() & 3) << 4) | (rnd() & 3));
         PrimeB2y p; prime_b2y_from_regs(&p, b4010, wr4010, 7);
+        for (int r = 0; r < 5; r++)
+            for (int x = 0; x < 64; x++) {
+                linr[r][x] = (uint16_t)(rnd() & 4095);
+                ling[r][x] = (uint16_t)(rnd() & 4095);
+                linb[r][x] = (uint16_t)(rnd() & 4095);
+            }
+        const uint16_t *pr[5] = { linr[0], linr[1], linr[2], linr[3], linr[4] };
+        const uint16_t *pg[5] = { ling[0], ling[1], ling[2], ling[3], ling[4] };
+        const uint16_t *pb5[5] = { linb[0], linb[1], linb[2], linb[3], linb[4] };
+        prime_b2y_ynr_row(&p, pr, pg, pb5, 64, outr, outg, outb);
+        pr[2] = outr; pg[2] = outg; pb5[2] = outb;
+        prime_b2y_ee5x5_row(&p, pr, pg, pb5, 64, linr[2], ling[2], linb[2]);
+        prime_b2y_finish_row(&p, linr[2], ling[2], linb[2], 64, py, pcb, pcr, rcb, rcr);
+        if (part == 5) { mix(py, 64); mix(pcb, 32); mix(pcr, 32); }
         for (int j = 0; j < 64 * 64; j++) pa[0][j] = rnd();
-        prime_b2y_ynr(&p, pa[0], 60, 60, 64, tmp);
-        prime_b2y_ee5x5(&p, pa[0], 60, 60, 64, tmp);
-        if (part == 5) mix(pa[0], 64 * 60);
+        prime_b2y_downscale_plane(&p, pa[0], 60, 60, 64, tmp);
+        if (part == 5) mix(pa[0], 64 * 30);
     }
     return h;
 }
