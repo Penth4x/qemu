@@ -295,7 +295,27 @@ static void cap_b2y_exec(void)
     PrimeB2y p;
     prime_b2y_from_regs(&p, bank_4010, wr_4010, b_rd16(bank_4012, 0x8108u));
     int wb_r = p.gain[0], wb_gr = p.gain[1], wb_gb = p.gain[2], wb_b = p.gain[3];
-    /* Output chroma stride: 4:4:4 (chroma_mode==1, 0x40128202==0) uses out_w; 4:2:2 & 4:2:0 use out_w/2 */
+    /* Output chroma format (stock prime_sensor_fe_set_reg_8202_2 + live Body #2 d364):
+     * 0x40128202[1:0] encodes FE DMA chroma packing: 0 = 4:2:0 (0x40100E00=0x8101),
+     * 1 = 4:2:2 (0x8122), 2 = 4:4:4 (0x0122). Map both into one authoritative chroma_mode
+     * (0=4:2:2, 1=4:4:4, 2=4:2:0) and flag any disagreement between B2Y (0x0E00) and FE (0x8202),
+     * which on silicon causes alternating green/magenta chroma striping. */
+    if (wr_4012[0x8202u]) {
+        uint16_t r8202 = b_rd16(bank_4012, 0x8202u) & 3u;
+        int fe_mode = (r8202 == 0u) ? 2 : (r8202 == 2u) ? 1 : 0;
+        if (!wr_4010[0x0e00u]) {
+            p.chroma_mode = fe_mode;
+        } else if (fe_mode != p.chroma_mode) {
+            static int cl = 0;
+            if (!cl++) {
+                static const char *const cn[3] = { "4:2:2", "4:4:4", "4:2:0" };
+                fprintf(stderr, "[STRICT B2Y-CHROMA] 0x40128202=%u (%s) disagrees with "
+                    "0x40100E00=0x%04x (%s) -> silicon produces alternating green/magenta striping.\n",
+                    r8202, cn[fe_mode], b_rd16(bank_4010, 0x0e00u), cn[p.chroma_mode]);
+            }
+        }
+    }
+    /* Output chroma stride: 4:4:4 (chroma_mode==1, 0x40128202==2) uses out_w; 4:2:2 & 4:2:0 use out_w/2 */
     uint32_t c_str = (p.chroma_mode == 1) ? out_w : (out_w >> 1);
     /* When hardware downscaler (0x40100D00 bit 15) is active, input strip width comes from
      * 0x4012810C (full 1024px strips + 64px last-strip blocks, per stock ae_spi_transfer.c:293)
