@@ -29,6 +29,7 @@
 #include "qemu/osdep.h"
 #include "k10d_imgproc.h"
 #include "k10d_capture.h"
+#include "prime/prime_kernels.h"
 #include "hw/frn/frn_env.h"   /* last: caches every getenv */
 
 #define IMG_BASE   0x40060000u
@@ -110,6 +111,23 @@ int k10d_img_write8(uint32_t a, uint32_t v)
  * 2-bit packed font in all four inputs, LUT_k extracting one bit position (0x10599c94..),
  * identity matrix; the CPU then combines the four planes into glyph pixels. Other uses of
  * the unit (modes, scaling) are not established; this models the per-byte LUT + matrix path. */
+/* Planes between the bus and the shared kernels (prime/prime_kernels.c): rows x w bytes at stride. The
+ * stride can be smaller than the row (an unset stride defaults to w, an interleaved row is 4w): rows then
+ * overlap, as they do on the bus, and a buffer must span (rows - 1) * stride + w bytes. */
+static size_t rc_span(uint32_t rows, uint32_t w, uint32_t stride)
+{
+    return rows ? (size_t)(rows - 1u) * stride + w : 0;
+}
+static void rc_load(uint8_t *dst, uint32_t a, uint32_t rows, uint32_t w, uint32_t stride)
+{
+    for (uint32_t y = 0; y < rows; y++)
+        for (uint32_t x = 0; x < w; x++) dst[(size_t)y * stride + x] = ld8(a + y * stride + x);
+}
+static void rc_store(uint32_t a, const uint8_t *src, uint32_t rows, uint32_t w, uint32_t stride)
+{
+    for (uint32_t y = 0; y < rows; y++)
+        for (uint32_t x = 0; x < w; x++) st8(a + y * stride + x, src[(size_t)y * stride + x]);
+}
 static void rc_perform(int u)
 {
     if (!ld8 || !st8) return;
@@ -119,9 +137,10 @@ static void rc_perform(int u)
     if (!so) so = w;
     if (!rows || !w || rows > 0x1000 || w > 0x2000) return;
     int16_t m[4][4];   /* 4x4 weights: signed 10-bit Q8 (0x100 = 1.0), confirmed on silicon A_SIGN=150/250 */
-    for (int k = 0; k < 4; k++) for (int j = 0; j < 4; j++) {
-        unsigned mv = rc_get(u, 0x38 + (k * 4 + j) * 2) & 0x3ff;   /* low 10 bits */
-        m[k][j] = (mv & 0x200) ? (int16_t)((int)mv - 0x400) : (int16_t)mv;   /* sign-extend bit 9 */
+    {
+        uint16_t mr[16];
+        for (int i = 0; i < 16; i++) mr[i] = rc_get(u, 0x38 + i * 2);
+        prime_rc_matrix(mr, m);
     }
     uint32_t in[4], outp[4];
     int in_on[4], out_on[4];
@@ -164,44 +183,15 @@ static void rc_perform(int u)
             uint32_t vr = rc_get(u, 0x000a) ?: 0x0100u;
             uint32_t hr = rc_get(u, 0x000c) ?: 0x0100u;
             uint32_t sv0 = rc_get(u, 0x0002), sh0 = rc_get(u, 0x0004);
-            int bilin = (vr <= 0x100u && hr <= 0x100u);
-            uint32_t in_rows = ((rows * vr) >> 8) + 2u;
+            uint32_t need = prime_rc_resize_in_rows(rows, vr, sv0);
+            uint8_t *ib = g_malloc(rc_span(need, si, si)), *ob = g_malloc(rc_span(rows, w, so));
             for (int k = 0; k < 4; k++) {
                 if (!in_on[k] || !out_on[k]) continue;
-                for (uint32_t y = 0; y < rows; y++) {
-                    if (bilin) {
-                        uint32_t syf = sv0 + y * vr, sy = syf >> 8, fy = syf & 0xffu, sy1 = sy + 1u;
-                        if (sy >= in_rows) sy = in_rows - 1u;
-                        if (sy1 >= in_rows) sy1 = sy;
-                        for (uint32_t x = 0; x < w; x++) {
-                            uint32_t sxf = sh0 + x * hr, sx = sxf >> 8, fx = sxf & 0xffu, sx1 = sx + 1u;
-                            if (sx >= si) sx = si - 1u;
-                            if (sx1 >= si) sx1 = sx;
-                            int p00 = ld8(in[k] + sy * si + sx),  p01 = ld8(in[k] + sy * si + sx1);
-                            int p10 = ld8(in[k] + sy1 * si + sx), p11 = ld8(in[k] + sy1 * si + sx1);
-                            int top = p00 * (256 - (int)fx) + p01 * (int)fx;
-                            int bot = p10 * (256 - (int)fx) + p11 * (int)fx;
-                            int val = (top * (256 - (int)fy) + bot * (int)fy + 32768) >> 16;
-                            st8(outp[k] + y * so + x, (uint8_t)(val < 0 ? 0 : val > 255 ? 255 : val));
-                        }
-                        continue;
-                    }
-                    uint32_t y0 = (sv0 + y * vr) >> 8;
-                    uint32_t y1 = (sv0 + (y + 1u) * vr) >> 8;
-                    if (y1 <= y0) y1 = y0 + 1u;
-                    for (uint32_t x = 0; x < w; x++) {
-                        uint32_t x0 = (sh0 + x * hr) >> 8;
-                        uint32_t x1 = (sh0 + (x + 1u) * hr) >> 8;
-                        if (x1 <= x0) x1 = x0 + 1u;
-                        if (x0 >= si) x0 = si - 1u;
-                        if (x1 > si) x1 = si;
-                        uint32_t sum = 0, cnt = 0;
-                        for (uint32_t sy = y0; sy < y1; sy++)
-                            for (uint32_t sx = x0; sx < x1; sx++) { sum += ld8(in[k] + sy * si + sx); cnt++; }
-                        st8(outp[k] + y * so + x, (uint8_t)(cnt ? (sum + (cnt >> 1)) / cnt : 0));
-                    }
-                }
+                rc_load(ib, in[k], need, si, si);
+                prime_rc_resize(ib, ob, w, rows, si, so, vr, hr, sv0, sh0);
+                rc_store(outp[k], ob, rows, w, so);
             }
+            g_free(ib); g_free(ob);
             if (log_on && out) {
                 fprintf(out, "[rc%d] scaled %ux%u (vr=0x%x hr=0x%x)\n", u, w, rows, vr, hr);
             }
@@ -215,33 +205,14 @@ static void rc_perform(int u)
                 (int16_t)rc_get(u, 0x48), (int16_t)rc_get(u, 0x4a), (int16_t)rc_get(u, 0x4c),
             };
             uint8_t *tmp = g_malloc((size_t)w * rows);
+            uint8_t *ib = g_malloc(rc_span(rows, w, si)), *ob = g_malloc(rc_span(rows, w, so));
             for (int ch = 0; ch < 4; ch++) {
                 if (!in_on[ch] || !out_on[ch]) continue;
-                for (uint32_t y = 0; y < rows; y++) {
-                    for (uint32_t x = 0; x < w; x++) {
-                        int acc = 0;
-                        for (int dy = -1; dy <= 1; dy++) {
-                            int sy = (int)y + dy;
-                            if (sy < 0) sy = 0;
-                            if (sy >= (int)rows) sy = (int)rows - 1;
-                            for (int dx = -1; dx <= 1; dx++) {
-                                int sx = (int)x + dx;
-                                if (sx < 0) sx = 0;
-                                if (sx >= (int)w) sx = (int)w - 1;
-                                acc += k3[(dy + 1) * 3 + (dx + 1)] * ld8(in[ch] + (uint32_t)sy * si + (uint32_t)sx);
-                            }
-                        }
-                        acc = (acc + 128) >> 8;
-                        tmp[(size_t)y * w + x] = (uint8_t)(acc < 0 ? 0 : acc > 255 ? 255 : acc);
-                    }
-                }
-                for (uint32_t y = 0; y < rows; y++) {
-                    for (uint32_t x = 0; x < w; x++) {
-                        st8(outp[ch] + y * so + x, tmp[(size_t)y * w + x]);
-                    }
-                }
+                rc_load(ib, in[ch], rows, w, si);
+                prime_rc_conv3x3(ib, ob, w, rows, si, so, k3, tmp);
+                rc_store(outp[ch], ob, rows, w, so);
             }
-            g_free(tmp);
+            g_free(tmp); g_free(ib); g_free(ob);
             if (log_on && out) {
                 fprintf(out, "[rc%d] filtered 3x3 %ux%u\n", u, w, rows);
             }
@@ -252,31 +223,28 @@ static void rc_perform(int u)
         /* interleave: out0[4x + k] = in_k[x] (the font's second pass packs the four expanded
          * pixel planes into one 8-bit-per-pixel row; output stride = 4 x input). */
         if (!out_on[0]) return;
-        for (uint32_t y = 0; y < rows; y++)
-            for (uint32_t x = 0; x < w; x++)
-                for (int k = 0; k < 4; k++)
-                    st8(outp[0] + y * so + 4 * x + k, in_on[k] ? ld8(in[k] + y * si + x) : 0);
+        uint8_t *ib[4] = { 0 }, *ob = g_malloc(rc_span(rows, 4 * w, so));
+        for (int k = 0; k < 4; k++)
+            if (in_on[k]) { ib[k] = g_malloc(rc_span(rows, w, si)); rc_load(ib[k], in[k], rows, w, si); }
+        prime_rc_interleave((const uint8_t *const *)ib, ob, w, rows, si, so);
+        rc_store(outp[0], ob, rows, 4 * w, so);
+        for (int k = 0; k < 4; k++) g_free(ib[k]);
+        g_free(ob);
         if (log_on && out) fprintf(out, "[rc%d] interleaved %ux%u x 4 planes\n", u, w, rows);
         return;
     }
-    for (uint32_t y = 0; y < rows; y++)
-        for (uint32_t x = 0; x < w; x++) {
-            int in_v[4];
-            for (int j = 0; j < 4; j++) in_v[j] = in_on[j] ? ld8(in[j] + y * si + x) : 0;   /* raw inputs */
-            for (int k = 0; k < 4; k++) {
-                if (!out_on[k]) continue;
-                int acc = 0;
-                for (int j = 0; j < 4; j++) acc += m[k][j] * in_v[j];   /* matrix M*x FIRST */
-                acc = (acc + 128) >> 8;   /* Q8 with round-half-up (silicon: +128 before >>8, D_KAN2 0-LSB match) */
-                /* Real Milbeaut M-4 RESCON has an 18-bit signed matrix accumulator: the >>8 result wraps
-                 * 10-bit signed [-512..+511] BEFORE the [0..255] clamp (silicon s47). So an un-regularized
-                 * matrix row that sums past +511 WRAPS negative and clamps to 0 -- the FORTIA50 cyan-gray
-                 * solarization (s=+557 -> -467 -> 0), while s in [256..511] clamps cleanly to 255. */
-                acc = ((acc + 512) & 1023) - 512;
-                int mc = acc < 0 ? 0 : acc > 255 ? 255 : acc;   /* clamp to LUT index 0..255 */
-                st8(outp[k] + y * so + x, rc_lut[u][k * 0x100 + mc]);   /* then per-output LUT_k(M*x): silicon B_ORD=62 */
-            }
+    {
+        uint8_t *ib[4] = { 0 }, *ob[4] = { 0 };
+        for (int k = 0; k < 4; k++) {
+            if (in_on[k]) { ib[k] = g_malloc(rc_span(rows, w, si)); rc_load(ib[k], in[k], rows, w, si); }
+            if (out_on[k]) ob[k] = g_malloc(rc_span(rows, w, so));
         }
+        prime_rc_mat_lut((const uint8_t *const *)ib, ob, w, rows, si, so, m, rc_lut[u]);
+        for (int k = 0; k < 4; k++) {
+            if (ob[k]) rc_store(outp[k], ob[k], rows, w, so);
+            g_free(ib[k]); g_free(ob[k]);
+        }
+    }
     if (log_on && out) fprintf(out, "[rc%d] converted %ux%u bytes x 4 planes\n", u, w, rows);
 }
 static int rc_unit(uint32_t a) { for (int u = 0; u < RC_N; u++) if (a - rc_base[u] < 0x2000) return u; return -1; }

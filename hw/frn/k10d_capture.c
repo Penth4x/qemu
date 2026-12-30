@@ -17,12 +17,12 @@
  * SPDX-License-Identifier: LGPL-2.0-or-later
  */
 #include "qemu/osdep.h"
-#include <math.h>
 #include <setjmp.h>
 #ifdef CONFIG_VNC_JPEG
 #include <jpeglib.h>
 #endif
 #include "k10d_capture.h"
+#include "prime/prime_kernels.h"
 #include "hw/frn/frn_env.h"
 
 /* Direct SDRAM backing pointer from hw/frn/k10d.c (256 MiB at 0x80000000) */
@@ -60,22 +60,6 @@ static int raw_cd    = -1;                 /* 0x400e0000 RAW codec (vec 44) */
 static int jpg_cd    = -1;                 /* 0x40030000 JPEG codec (vec 38) */
 static int cap_seen_ccd = 0;
 static uint32_t deint_pass0_dst = 0;
-
-/* Precomputed 12-bit -> 8-bit sRGB gamma LUT */
-static uint8_t srgb_lut[4096];
-static int srgb_lut_init = 0;
-
-static void cap_init_srgb_lut(void)
-{
-    if (srgb_lut_init) return;
-    srgb_lut_init = 1;
-    for (int i = 0; i < 4096; i++) {
-        double x = (double)i / 4095.0;
-        double y = (x <= 0.0031308) ? (12.92 * x) : (1.055 * pow(x, 1.0 / 2.2) - 0.055);
-        int v = (int)lrint(y * 255.0);
-        srgb_lut[i] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
-    }
-}
 
 static uint8_t *cap_sdram_ptr(uint32_t addr, uint32_t len)
 {
@@ -285,67 +269,11 @@ static void cap_deint_exec(void)
     }
 }
 
-/* ---- 0x40100000 / 0x40128000: B2Y Bayer -> Planar YCbCr 4:2:2 Develop ---- */
-/* Silicon B2Y green demosaic, measured on Body #1 (d362): fitting the linear-bypass G output against
- * the WB-scaled source DNG with symmetric 5x5 kernels gives 1.5 LSB rms at R/B sites and 2.1 at G
- * sites (bilinear: 2-3.8). Weights x256, rows y-2..y+2. At G sites the native green is NOT passed
- * through: it is low-passed with its diagonal greens (the main reason silicon is less noisy). */
-static inline int b2y_g_at_rb(const uint16_t *rm, const uint16_t *r0, const uint16_t *r1,
-                              const uint16_t *r2, const uint16_t *rp, uint32_t c)
-{
-    int a = 44 * r1[c]
-          + 58 * (r0[c] + r2[c] + r1[c - 1] + r1[c + 1])                       /* greens */
-          +  2 * (r0[c - 1] + r0[c + 1] + r2[c - 1] + r2[c + 1])               /* other colour */
-          -  8 * (rm[c] + rp[c] + r1[c - 2] + r1[c + 2])                       /* same colour, d=2 */
-          +  1 * (rm[c - 1] + rm[c + 1] + rp[c - 1] + rp[c + 1]
-                  + r0[c - 2] + r0[c + 2] + r2[c - 2] + r2[c + 2])             /* knight */
-          -  1 * (rm[c - 2] + rm[c + 2] + rp[c - 2] + rp[c + 2]);              /* corners */
-    a >>= 8;
-    return a < 0 ? 0 : a > 4095 ? 4095 : a;
-}
-static inline int b2y_g_at_g(const uint16_t *rm, const uint16_t *r0, const uint16_t *r1,
-                             const uint16_t *r2, const uint16_t *rp, uint32_t c)
-{
-    int a = 120 * r1[c]
-          +  25 * (r0[c - 1] + r0[c + 1] + r2[c - 1] + r2[c + 1])              /* diagonal greens */
-          +  17 * (r0[c] + r2[c] + r1[c - 1] + r1[c + 1])                      /* R / B neighbours */
-          +   3 * (rm[c] + rp[c] + r1[c - 2] + r1[c + 2])                      /* greens, d=2 */
-          -   5 * (rm[c - 1] + rm[c + 1] + rp[c - 1] + rp[c + 1]
-                   + r0[c - 2] + r0[c + 2] + r2[c - 2] + r2[c + 2])            /* knight */
-          -   1 * (rm[c - 2] + rm[c + 2] + rp[c - 2] + rp[c + 2]);             /* corners */
-    a >>= 8;
-    return a < 0 ? 0 : a > 4095 ? 4095 : a;
-}
-
-/* Silicon B2Y red/blue demosaic, measured on Body #1 (d362) from a full-resolution 4:4:4 linear
- * dump (0x40128202 = 2, 0x40100e00 = 0x0122, WB 1.0): per-phase 5x5 fits give R 1.97, B 1.56 LSB
- * rms. R and B use the same kernels mirrored, pooled and symmetrised (x256, rows y-2..y+2):
- * NATIVE at the channel's own sites, PAIR_H where the same colour sits left/right (its transpose
- * where it sits above/below), DIAG where it sits on the diagonals. */
-static const int b2y_k_native[5][5] = {
-    {  7, -13,  24, -13,   7 }, { -13,   1,  25,   1, -13 }, {  24,  25, 132,  25,  24 },
-    { -13,   1,  25,   1, -13 }, {  7, -13,  24, -13,   7 } };
-static const int b2y_k_pair_h[5][5] = {
-    { -7,  20, -11,  20,  -7 }, { -9,  -1,  17,  -1,  -9 }, { -9,  88,  74,  88,  -9 },
-    { -9,  -1,  17,  -1,  -9 }, { -7,  20, -11,  20,  -7 } };
-static const int b2y_k_diag[5][5] = {
-    { -5, -12, -10, -12,  -5 }, { -12,  65,  26,  65, -12 }, { -10,  26,  48,  26, -10 },
-    { -12,  65,  26,  65, -12 }, { -5, -12, -10, -12,  -5 } };
-static inline int b2y_k5(const int k[5][5], int transpose, const uint16_t *rm, const uint16_t *r0,
-                         const uint16_t *r1, const uint16_t *r2, const uint16_t *rp, uint32_t c)
-{
-    const uint16_t *rows[5] = { rm, r0, r1, r2, rp };
-    int a = 0;
-    for (int i = 0; i < 5; i++)
-        for (int j = 0; j < 5; j++)
-            a += (transpose ? k[j][i] : k[i][j]) * rows[i][c + j - 2];
-    a >>= 8;
-    return a < 0 ? 0 : a > 4095 ? 4095 : a;
-}
-
+/* ---- 0x40100000 / 0x40128000: B2Y Bayer -> Planar YCbCr 4:2:2 Develop ----
+ * The pixel arithmetic (demosaic, CCM, tone, gamma, YCbCr, 4:2:2) is prime_b2y_* in prime/prime_kernels.c,
+ * shared with Film Lab. This model does the register geometry, DMA, timing and the capture-path checks. */
 static void cap_b2y_exec(void)
 {
-    cap_init_srgb_lut();
     uint32_t in_addr  = b_rd32(bank_4012, 0x8104u);
     uint32_t in_str   = b_rd16(bank_4012, 0x810au); /* 0x1710 = 5904 bytes */
     uint32_t y_start  = b_rd16(bank_4012, 0x810eu); /* 0x0010 = 16 */
@@ -370,12 +298,9 @@ static void cap_b2y_exec(void)
     const uint32_t x_start = 8u, y_org = 8u;
     uint32_t c_str = out_w >> 1;
 
-    /* White balance gains (0x100 = 1.0): R, B, Gr, Gb */
-    int wb_r  = b_rd16(bank_4010, 0x0140u) ?: 0x100;
-    int wb_b  = b_rd16(bank_4010, 0x0142u) ?: 0x100;
-    int wb_gr = b_rd16(bank_4010, 0x0144u) ?: 0x100;
-    int wb_gb = b_rd16(bank_4010, 0x0146u) ?: 0x100;
-    int gain[4] = { wb_r, wb_gr, wb_gb, wb_b };
+    PrimeB2y p;
+    prime_b2y_from_regs(&p, bank_4010, wr_4010, b_rd16(bank_4012, 0x8108u));
+    int wb_r = p.gain[0], wb_gr = p.gain[1], wb_gb = p.gain[2], wb_b = p.gain[3];
 
     /* Capture-path silicon faithfulness (d361, Slice #19 trashed the 10MP shot). The firmware MUST
      * program the CCD front-end digital gain, the CCD DMA ring/guard bases, and the B2Y CCM-enable;
@@ -393,65 +318,21 @@ static void cap_b2y_exec(void)
             if (!gl++) fprintf(stderr, "[STRICT CCD-GAIN] 0x400040d4..da / 400080d4..da = 0 -> every CCD "
                 "pixel scaled by 0 (black); stock writes 0x0100 (unity).\n");
         }
-        for (int i = 0; i < 4; i++) gain[i] = gain[i] * fe_gain / 256;   /* front-end gain: 0 -> black, like silicon */
+        for (int i = 0; i < 4; i++) p.gain[i] = p.gain[i] * fe_gain / 256;   /* front-end gain: 0 -> black, like silicon */
     }
     if (wr_4000[0xc268u] && b_rd32(bank_4000, 0xc268u) == 0) {
         static int bl = 0;
         if (!bl++) fprintf(stderr, "[STRICT CCD-DMA-BASE] 0x4000c268.. CCD DMA ring/guard base = 0 -> "
             "sensor readout DMAs to 0x00000000 (corruption); stock writes g_ccd_buf_raw.\n");
     }
-    int ccm_on = (b_rd16(bank_4010, 0x400u) & 0x0100u) != 0;   /* 0x40100400 bit8 = CCM enable */
-    if (!ccm_on) {
+    if (!p.ccm_on) {   /* 0x40100400 bit8 = CCM enable; the develop then uses an identity matrix */
         static int ml = 0;
         if (!ml++) fprintf(stderr, "[STRICT B2Y-CCM] 0x40100400 bit8 (CCM enable) = 0 -> color matrix "
             "not applied (raw/wrong color); stock writes 0x0100.\n");
     }
 
-    /* 3x3 Color Correction Matrix (0x40100402..0x40100412, 12-bit signed / 256) */
-    int cc[9], cc_nz = 0;
-    for (int k = 0; k < 9; k++) {
-        cc[k] = sxt(b_rd16(bank_4010, 0x0402u + (uint32_t)k * 2u), 12);
-        if (cc[k]) cc_nz = 1;
-    }
-    if (!cc_nz || !ccm_on) {   /* CCM disabled (bit8 = 0) -> identity (raw, no color matrix) like silicon */
-        static const int id[9] = { 256, 0, 0, 0, 256, 0, 0, 0, 256 };
-        memcpy(cc, id, sizeof(cc));
-    }
-
-    /* 3x3 RGB->YCbCr Matrix: real silicon (Slice #52/#53, bit-for-bit) uses 0x40100B02..0x40100B12,
-     * 9-bit signed (bit 8, 0x0100 = 1.0), gated by 0x40100B00 bit15 -- NOT 12-bit (the CCM at
-     * 0x40100402 IS 12-bit). 0x40100500 is a separate 9-bit matrix the B00-gated path ignores.
-     * e.g. Cb_R is stored 0x01D5 = -43 at 9-bit (would read +469 at 12-bit -> flat magenta). */
-    int yc[9], yc_nz = 0;
-    for (int k = 0; k < 9; k++) {
-        yc[k] = sxt(b_rd16(bank_4010, 0x0b02u + (uint32_t)k * 2u), 9);
-        if (yc[k]) yc_nz = 1;
-    }
-    if (!yc_nz) {
-        static const int bt601[9] = { 77, 150, 29, -43, -85, 128, 128, -107, -21 };
-        memcpy(yc, bt601, sizeof(yc));
-    }
-
-    /* B2Y output-stage gates (silicon Slice #52, bit-for-bit verified live on IMGP0014.DNG):
-     *  0x40100B00 bit15 = RGB->YCbCr enable. Clear -> B2Y BYPASSES the matrix and writes raw
-     *                     (G, B, R) straight into the (Y, Cb, Cr) planes (the green/magenta cast).
-     *  0x40100A00 bit11 = sRGB gamma enable. Clear -> linear 12->8 bit.
-     *  0x40100C00 bit11 = XOR Cb/Cr with 0x80 (signed->unsigned offset-128). Applied uniformly to
-     *                     both the matrix and the bypass path (C00=0 -> raw passthrough). */
-    int ycbcr_en = (b_rd16(bank_4010, 0x0b00u) & 0x8000u) != 0;
-    int gamma_en = (b_rd16(bank_4010, 0x0a00u) & 0x0800u) != 0;
-    int cbcr_xor = (b_rd16(bank_4010, 0x0c00u) & 0x0800u) != 0;
-    /* 0x40128108 bits[2:0]: < 4 shifts the 12-bit RAW left by 2 (+2 EV); 4..7 (stock = 7) is unity. */
-    int ev_shl2 = (b_rd16(bank_4012, 0x8108u) & 0x7u) < 4u;
-    /* 0x40100A00 bit15: luma-indexed ratio-preserving RGB gain (0x4010B000[Y_lin]/128, 0x80 = unity)
-     * applied to linear RGB BEFORE gamma -- a 0 ms hardware filmic tone-mapper (silicon s47 live). */
-    int b000_en = (b_rd16(bank_4010, 0x0a00u) & 0x8000u) != 0;
-    /* Gamma (0x40100A00 bit11) uses the uploaded 4096-byte LUT at 0x4010C000 when written -- matches
-     * both Stock sRGB and Film Lab custom tone curves bit-for-bit; else the computed sRGB fallback. */
-    const uint8_t *gamma_lut = wr_4010[0xc000u] ? &bank_4010[0xc000u] : srgb_lut;
-
     /* Unpack (out_w + 4) x (out_h + 4) 12-bit Bayer window with WB applied (2-pixel border for the
-     * 5x5 silicon green demosaic) */
+     * 5x5 silicon demosaic) */
     uint32_t bw = out_w + 4u;
     uint32_t bh = out_h + 4u;
     uint16_t *bayer = g_malloc((size_t)bw * bh * sizeof(uint16_t));
@@ -463,21 +344,7 @@ static void cap_b2y_exec(void)
             memset(drow, 0, bw * sizeof(uint16_t));
             continue;
         }
-        /* Window source column, mirroring the sy clamp above. BUG (fixed): sx0+rx was off by +1
-         * when x_start==0 (every DNG develop, in_w==out_w), shifting the Bayer phase one column ->
-         * R<->Gr and B<->Gb swapped -> the WB R/B boost landed on the wrong sites -> green/magenta cast. */
-        for (uint32_t rx = 0; rx < bw; rx++) {
-            uint32_t sx = (x_start + rx >= 2u) ? (x_start + rx - 2u) : 0u;
-            if (sx >= in_w) sx = in_w - 1u;
-            uint32_t o = (sx >> 1) * 3u;
-            uint16_t v = (sx & 1u) == 0
-                ? (uint16_t)(((uint16_t)srow[o] << 4) | (srow[o + 1] >> 4))
-                : (uint16_t)(((uint16_t)(srow[o + 1] & 0x0fu) << 8) | srow[o + 2]);
-            if (ev_shl2) { uint32_t vv = (uint32_t)v << 2; v = (uint16_t)(vv > 4095u ? 4095u : vv); }  /* +2 EV */
-            int site = (int)(((sy & 1u) << 1) | (sx & 1u));
-            int gv = (v * gain[site]) >> 8;
-            drow[rx] = (uint16_t)(gv > 4095 ? 4095 : gv);
-        }
+        prime_b2y_unpack_row(&p, srow, in_w, x_start, sy, drow, bw);
     }
 
     /* 4-strip full-width readout (silicon Slice #49): the B2Y develop runs through a 1024px internal
@@ -495,108 +362,11 @@ static void cap_b2y_exec(void)
     uint8_t *dstCb = cap_sdram_ptr(out_cb, c_str * out_h);
     uint8_t *dstCr = cap_sdram_ptr(out_cr, c_str * out_h);
     if (dstY && dstCb && dstCr) {
-        uint32_t x0_par = x_start & 1u;
-        uint32_t y0_par = y_org & 1u;
         uint8_t *rcb = g_malloc(dev_w + 1u), *rcr = g_malloc(dev_w + 1u);   /* per-pixel Cb/Cr of a row */
-        for (uint32_t y = 0; y < out_h; y++) {
-            const uint16_t *rm = bayer + (size_t)y * bw;   /* row y-2 */
-            const uint16_t *r0 = rm + bw;                  /* row y-1 */
-            const uint16_t *r1 = r0 + bw;                  /* row y (centre) */
-            const uint16_t *r2 = r1 + bw;                  /* row y+1 */
-            const uint16_t *rp = r2 + bw;                  /* row y+2 */
-            uint8_t *py  = dstY  + (size_t)y * out_w;
-            uint8_t *pcb = dstCb + (size_t)y * c_str;
-            uint8_t *pcr = dstCr + (size_t)y * c_str;
-            int ypar = (int)((y + y0_par) & 1u);
-
-            for (uint32_t x = 0; x < dev_w; x++) {
-                int xpar = (int)((x + x0_par) & 1u);
-                int R, G, B;
-                uint32_t c = x + 2u;
-                if (ypar == 0) {
-                    if (xpar == 0) {
-                        /* R site */
-                        R = b2y_k5(b2y_k_native, 0, rm, r0, r1, r2, rp, c);
-                        G = b2y_g_at_rb(rm, r0, r1, r2, rp, c);
-                        B = b2y_k5(b2y_k_diag, 0, rm, r0, r1, r2, rp, c);
-                    } else {
-                        /* Gr site */
-                        R = b2y_k5(b2y_k_pair_h, 0, rm, r0, r1, r2, rp, c);   /* R left/right */
-                        G = b2y_g_at_g(rm, r0, r1, r2, rp, c);
-                        B = b2y_k5(b2y_k_pair_h, 1, rm, r0, r1, r2, rp, c);   /* B above/below */
-                    }
-                } else {
-                    if (xpar == 0) {
-                        /* Gb site */
-                        R = b2y_k5(b2y_k_pair_h, 1, rm, r0, r1, r2, rp, c);   /* R above/below */
-                        G = b2y_g_at_g(rm, r0, r1, r2, rp, c);
-                        B = b2y_k5(b2y_k_pair_h, 0, rm, r0, r1, r2, rp, c);   /* B left/right */
-                    } else {
-                        /* B site */
-                        R = b2y_k5(b2y_k_diag, 0, rm, r0, r1, r2, rp, c);
-                        G = b2y_g_at_rb(rm, r0, r1, r2, rp, c);
-                        B = b2y_k5(b2y_k_native, 0, rm, r0, r1, r2, rp, c);
-                    }
-                }
-                /* 3x3 Color Correction */
-                int rr = (cc[0] * R + cc[1] * G + cc[2] * B) >> 8;
-                int gg = (cc[3] * R + cc[4] * G + cc[5] * B) >> 8;
-                int bb = (cc[6] * R + cc[7] * G + cc[8] * B) >> 8;
-                rr = rr < 0 ? 0 : rr > 4095 ? 4095 : rr;
-                gg = gg < 0 ? 0 : gg > 4095 ? 4095 : gg;
-                bb = bb < 0 ? 0 : bb > 4095 ? 4095 : bb;
-                if (b000_en) {
-                    /* 0x4010B000 luma-indexed gain: g = B000[Y_lin]/128, RGB *= g (clamp 4095), before gamma.
-                     * Y_lin axis uses BT.601 luma here; the exact coefficients are pending Keel's 1536/2048
-                     * threshold fit (unity LUT = no-op, so this is verified against the teddy regardless). */
-                    int ylin = (77 * rr + 150 * gg + 29 * bb) >> 8;
-                    if (ylin < 0) ylin = 0; else if (ylin > 4095) ylin = 4095;
-                    int g = bank_4010[0xb000u + ylin];
-                    rr = (rr * g) >> 7; if (rr > 4095) rr = 4095;
-                    gg = (gg * g) >> 7; if (gg > 4095) gg = 4095;
-                    bb = (bb * g) >> 7; if (bb > 4095) bb = 4095;
-                }
-                /* sRGB gamma 12 -> 8 bit (0x40100A00 bit11). With gamma off, Body #1 outputs the LOW 8 bits
-                 * of the 12-bit value (it wraps, it does not scale; Keel d362). */
-                int sr = gamma_en ? gamma_lut[rr] : (rr & 0xff);
-                int sg = gamma_en ? gamma_lut[gg] : (gg & 0xff);
-                int sb = gamma_en ? gamma_lut[bb] : (bb & 0xff);
-                int Y, Cb, Cr;
-                if (ycbcr_en) {
-                    /* RGB -> YCbCr matrix */
-                    Y = (yc[0] * sr + yc[1] * sg + yc[2] * sb + 128) >> 8;
-                    int cb = (yc[3] * sr + yc[4] * sg + yc[5] * sb + 128) >> 8;
-                    int cr = (yc[6] * sr + yc[7] * sg + yc[8] * sb + 128) >> 8;
-                    cb = cb < -128 ? -128 : cb > 127 ? 127 : cb;
-                    cr = cr < -128 ? -128 : cr > 127 ? 127 : cr;
-                    Cb = cb & 0xff;
-                    Cr = cr & 0xff;
-                } else {
-                    /* 0x40100B00 clear: bypass matrix, raw (G, B, R) -> (Y, Cb, Cr) */
-                    Y = sg; Cb = sb; Cr = sr;
-                }
-                /* 0x40100C00 bit11: uniform Cb/Cr ^0x80 (signed->unsigned), both paths */
-                if (cbcr_xor) { Cb ^= 0x80; Cr ^= 0x80; }
-                py[x] = (uint8_t)(Y < 0 ? 0 : Y > 255 ? 255 : Y);
-                rcb[x] = (uint8_t)Cb;
-                rcr[x] = (uint8_t)Cr;
-            }
-            /* 4:2:2 decimation: Body #1 applies a 6-tap low-pass centred on each pixel pair,
-             * [3 8 21 21 8 3] / 64 (fitted from 4:2:2 Cb/Cr against the 4:4:4 R/B dump of the same
-             * frame, d362), not a plain pair average. Edges clamp. */
-            for (uint32_t cx = 0; cx < dev_w / 2u; cx++) {
-                static const int tap[6] = { 3, 8, 21, 21, 8, 3 };
-                int acb = 32, acr = 32;
-                for (int t = 0; t < 6; t++) {
-                    int xi = (int)(2u * cx) + t - 2;
-                    if (xi < 0) xi = 0; else if (xi >= (int)dev_w) xi = (int)dev_w - 1;
-                    acb += tap[t] * rcb[xi];
-                    acr += tap[t] * rcr[xi];
-                }
-                pcb[cx] = (uint8_t)(acb >> 6);
-                pcr[cx] = (uint8_t)(acr >> 6);
-            }
-        }
+        for (uint32_t y = 0; y < out_h; y++)
+            prime_b2y_develop_row(&p, bayer, bw, y, x_start & 1u, y_org & 1u, dev_w,
+                                  dstY + (size_t)y * out_w, dstCb + (size_t)y * c_str, dstCr + (size_t)y * c_str,
+                                  rcb, rcr);
         g_free(rcb); g_free(rcr);
     }
     g_free(bayer);
@@ -1350,139 +1120,44 @@ int k10d_cap_write32(uint32_t a, uint32_t v, uint32_t pc, FILE *log)
  * mode 0x400a0020 select bits (bank 0x3000 + flag 0x4000 stripped): 0x0800 = forward 8x8
  * 2D-DCT-II of (px-128) -> 12-bit signed, written 16-bit BE; 0x0400 = inverse IDCT of 16-bit
  * BE coeffs -> u8 (+128, clamp). src 0x400a0008 / dst 0x400a0018, strides 0x0002 / 0x0012,
- * dims 0x0004 / 0x0006. Orthonormal DCT (a(0)=sqrt(1/8), a(k)=sqrt(2/8)=0.5). */
-static double dct_cos[8][8];   /* dct_cos[x][u] = cos((2x+1) u pi / 16) */
-static int    dct_cos_init;
-#define DCT_A0 0.35355339059327373   /* sqrt(1/8) */
-#define DCT_A1 0.5                   /* sqrt(2/8) */
-static void cap_dct_init(void)
-{
-    if (dct_cos_init) return;
-    for (int x = 0; x < 8; x++)
-        for (int u = 0; u < 8; u++)
-            dct_cos[x][u] = cos((2.0 * x + 1.0) * u * M_PI / 16.0);
-    dct_cos_init = 1;
-}
-static void cap_dct_fwd8(const int f[64], int F[64])
-{
-    double G[64];
-    for (int y = 0; y < 8; y++)
-        for (int u = 0; u < 8; u++) {
-            double s = 0;
-            for (int x = 0; x < 8; x++) s += f[y * 8 + x] * dct_cos[x][u];
-            G[y * 8 + u] = s * (u == 0 ? DCT_A0 : DCT_A1);
-        }
-    for (int u = 0; u < 8; u++)
-        for (int v = 0; v < 8; v++) {
-            double s = 0;
-            for (int y = 0; y < 8; y++) s += G[y * 8 + u] * dct_cos[y][v];
-            long q = lrint(s * (v == 0 ? DCT_A0 : DCT_A1));
-            if (q < -2048) q = -2048; else if (q > 2047) q = 2047;
-            F[v * 8 + u] = (int)q;
-        }
-}
-static void cap_dct_inv8(const int F[64], int f[64])
-{
-    double H[64];
-    for (int v = 0; v < 8; v++)
-        for (int x = 0; x < 8; x++) {
-            double s = 0;
-            for (int u = 0; u < 8; u++) s += (u == 0 ? DCT_A0 : DCT_A1) * F[v * 8 + u] * dct_cos[x][u];
-            H[v * 8 + x] = s;
-        }
-    for (int x = 0; x < 8; x++)
-        for (int y = 0; y < 8; y++) {
-            double s = 0;
-            for (int v = 0; v < 8; v++) s += (v == 0 ? DCT_A0 : DCT_A1) * H[v * 8 + x] * dct_cos[y][v];
-            f[y * 8 + x] = (int)lrint(s);
-        }
-}
+ * dims 0x0004 / 0x0006. The transform and the filter LUTs are prime_dct400a_* (prime/prime_kernels.c). */
 static void cap_400a_exec(void)
 {
-    cap_dct_init();
     uint16_t mode = b_rd16(bank_400a, 0x0020u);
-    unsigned ms = mode & ~0x7000u;   /* strip bank (0x3000) + flag bit14 (0x4000) */
+    PrimeDctMode dm;
+    int op = prime_dct400a_mode(mode, &dm);
     uint32_t src = b_rd32(bank_400a, 0x0008u) & 0x3ffffff0u;
     uint32_t dst = b_rd32(bank_400a, 0x0018u) & 0x3ffffff0u;
     uint32_t ss  = b_rd16(bank_400a, 0x0002u) & 0x1ff0u;
     uint32_t sw  = b_rd16(bank_400a, 0x0004u) & 0x1ff8u;
     uint32_t sh  = b_rd16(bank_400a, 0x0006u) & 0x0ff8u;
     uint32_t ds  = b_rd16(bank_400a, 0x0012u) & 0x1ff0u;
-    int fwd = (ms == 0x0800u), inv = (ms == 0x0400u);
-    /* Mode bits 13:12 select one of four LUT banks (channels), each 0x200 apart: LUT_A @ +0x100, LUT_B @ +0x180,
-     * LUT_C @ +0x200 (stock prime_resize_dma_write_lut_a/b/c, 0x400a0100/0300/0500/0700 for LUT_A). */
-    uint32_t lut_bank = ((mode >> 12) & 3u) * 0x200u;
-    /* Filter modes (silicon s47): FDCT -> LUT_C (modes 0x8000/0x0200) -> LUT_A (0x8000/0x0100) -> IDCT.
-     * CRITICAL: LUT_C runs BEFORE LUT_A (C-after-A mis-fits by ~10 LSB). LUT_C 64x10b signed @ +0x200,
-     * LUT_A 64x10b Q8 gain @ +0x100 (LUT_B @ +0x180 not yet modelled). */
-    int filt = (ms == 0x8000u || ms == 0x0000u || ms == 0x0100u || ms == 0x0200u);   /* Mode 2 (0x0000) == Mode 3 (0x8000), silicon-confirmed */
-    if ((!fwd && !inv && !filt) || !sw || !sh || !ss || !ds) return;
+    if (!op || !sw || !sh || !ss || !ds) return;
     /* Body #1 ns per pixel: FDCT 11.3, IDCT 11.5, filter mode 0x0100 8.68 (the other filter modes are
      * unmeasured and billed like 0x0100). */
-    k10d_dma_account(K10D_DMA_400A, (fwd ? 11.3 : inv ? 11.5 : 8.68) * sw * sh);
+    k10d_dma_account(K10D_DMA_400A, (dm.fwd ? 11.3 : dm.inv ? 11.5 : 8.68) * sw * sh);
     k10d_dma_touch(0x80000000u | src, sh * ss, 0, "0x400A read");
     k10d_dma_touch(0x80000000u | dst, sh * ds, 1, "0x400A write");
+    uint32_t sb = dm.inv ? 16u : 8u, db = dm.fwd ? 16u : 8u;   /* bytes per block row: coefficients are 16-bit */
     unsigned nbx = sw / 8, nby = sh / 8;
     for (unsigned by = 0; by < nby; by++)
         for (unsigned bx = 0; bx < nbx; bx++) {
-            int a[64], b[64];
-            if (fwd) {
-                for (int y = 0; y < 8; y++) {
-                    const uint8_t *r = cap_sdram_ptr(src + (by * 8 + y) * ss + bx * 8, 8);
-                    if (!r) return;
-                    for (int x = 0; x < 8; x++) a[y * 8 + x] = (int)r[x] - 128;
-                }
-                cap_dct_fwd8(a, b);
-                for (int y = 0; y < 8; y++) {
-                    uint8_t *r = cap_sdram_ptr(dst + (by * 8 + y) * ds + bx * 16, 16);
-                    if (!r) return;
-                    for (int x = 0; x < 8; x++) { int c = b[y * 8 + x] & 0xfff; r[x * 2] = (uint8_t)(c >> 8); r[x * 2 + 1] = (uint8_t)(c & 0xff); }   /* 12-bit signed in low 12 bits, BE */
-                }
-            } else if (inv) {
-                for (int y = 0; y < 8; y++) {
-                    const uint8_t *r = cap_sdram_ptr(src + (by * 8 + y) * ss + bx * 16, 16);
-                    if (!r) return;
-                    for (int x = 0; x < 8; x++) { int v = ((r[x * 2] << 8) | r[x * 2 + 1]) & 0xfff; a[y * 8 + x] = (v >= 0x800) ? v - 0x1000 : v; }   /* 12-bit signed coeff */
-                }
-                cap_dct_inv8(a, b);
-                for (int y = 0; y < 8; y++) {
-                    uint8_t *r = cap_sdram_ptr(dst + (by * 8 + y) * ds + bx * 8, 8);
-                    if (!r) return;
-                    for (int x = 0; x < 8; x++) { int p = b[y * 8 + x] + 128; r[x] = (uint8_t)(p < 0 ? 0 : p > 255 ? 255 : p); }
-                }
-            } else {   /* filt: FDCT(px-128) -> LUT_C -> LUT_A -> IDCT */
-                int use_c = (ms == 0x8000u || ms == 0x0000u || ms == 0x0200u);   /* Mode 2 == Mode 3 full */
-                int use_a = (ms == 0x8000u || ms == 0x0000u || ms == 0x0100u);
-                for (int y = 0; y < 8; y++) {
-                    const uint8_t *r = cap_sdram_ptr(src + (by * 8 + y) * ss + bx * 8, 8);
-                    if (!r) return;
-                    for (int x = 0; x < 8; x++) a[y * 8 + x] = (int)r[x] - 128;
-                }
-                int f[64];
-                cap_dct_fwd8(a, f);
-                for (int i = 0; i < 64; i++) {
-                    int F = f[i];
-                    if (use_c) {   /* LUT_C: F_c = (F<0) ? min(0, F+C) : (F+C) */
-                        int C = b_rd16(bank_400a, lut_bank + 0x0200u + (uint32_t)i * 2u) & 0x3ff;
-                        if (C & 0x200) C -= 0x400;                 /* 10-bit signed */
-                        F = (F < 0) ? (F + C < 0 ? F + C : 0) : (F + C);
-                    }
-                    if (use_a) {   /* LUT_A: F_a = trunc(F_c * A / 256), Q8 gain */
-                        int A = b_rd16(bank_400a, lut_bank + 0x0100u + (uint32_t)i * 2u) & 0x3ff;
-                        F = (F * A) / 256;                          /* C division truncates toward zero */
-                    }
-                    f[i] = F;
-                }
-                cap_dct_inv8(f, b);
-                for (int y = 0; y < 8; y++) {
-                    uint8_t *r = cap_sdram_ptr(dst + (by * 8 + y) * ds + bx * 8, 8);
-                    if (!r) return;
-                    for (int x = 0; x < 8; x++) { int p = b[y * 8 + x] + 128; r[x] = (uint8_t)(p < 0 ? 0 : p > 255 ? 255 : p); }
-                }
+            const uint8_t *s[8];
+            uint8_t out[8][16], *d[8];
+            for (int y = 0; y < 8; y++) {
+                s[y] = cap_sdram_ptr(src + (by * 8 + y) * ss + bx * sb, sb);
+                if (!s[y]) return;
+                d[y] = out[y];
+            }
+            prime_dct400a_block(&dm, bank_400a, s, d);
+            for (int y = 0; y < 8; y++) {
+                uint8_t *r = cap_sdram_ptr(dst + (by * 8 + y) * ds + bx * db, db);
+                if (!r) return;
+                memcpy(r, out[y], db);
             }
         }
     if (cap_log) fprintf(stderr, "[cap] 0x400a %s %ux%u blocks mode=0x%04x\n",
-                         fwd ? "FDCT" : inv ? "IDCT" : "FILTER", nbx, nby, mode);
+                         dm.fwd ? "FDCT" : dm.inv ? "IDCT" : "FILTER", nbx, nby, mode);
 }
 void k10d_cap_tick(void)
 {
