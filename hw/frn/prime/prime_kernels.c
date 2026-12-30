@@ -178,14 +178,20 @@ void prime_b2y_from_regs(PrimeB2y *p, const uint8_t *bank_4010, const uint8_t *w
     p->ee_lut5000 = wr_4010[0x5000u] ? &bank_4010[0x5000u] : (const uint8_t *)0;
     p->ee_en = ((r0800 & 0x8000u) != 0) && ee_knz && (p->ee_gain > 0);
 
-    /* Hardware Downscaler (0x40100D00..0D20, silicon Body #2 d364) */
+    /* Hardware Downscaler (0x40100D00..0D20, silicon Body #2 d364): M-of-N rational pixel-emit engine.
+     * Each non-zero slot in 0..N-1 emits 1 output pixel/line per N input pixels/lines (stock 0x8001331c
+     * table [0x0000, 0x0080, 0, ...] has M=1 -> exact 1/N). */
     uint16_t r0d00 = rd16(bank_4010, 0x0d00u) & 0x8077u;
     p->ds_en = (r0d00 & 0x8000u) != 0;
     p->ds_hdiv = (int)(r0d00 & 7u) + 1;
     p->ds_vdiv = (int)((r0d00 >> 4) & 7u) + 1;
+    p->ds_hm = 0;
+    p->ds_vm = 0;
     for (int t = 0; t < 8; t++) {
         p->ds_vtap[t] = (int16_t)(rd16(bank_4010, 0x0d02u + (uint32_t)t * 2u) & 0x01feu);
         p->ds_htap[t] = (int16_t)(rd16(bank_4010, 0x0d12u + (uint32_t)t * 2u) & 0x01feu);
+        if (t < p->ds_vdiv && p->ds_vtap[t] != 0) p->ds_vm++;
+        if (t < p->ds_hdiv && p->ds_htap[t] != 0) p->ds_hm++;
     }
 }
 
@@ -575,53 +581,51 @@ void prime_b2y_ee5x5_row(const PrimeB2y *p,
     }
 }
 
+uint32_t prime_b2y_ds_out_dim(uint32_t n, int period, const int16_t slots[8])
+{
+    if (period <= 1) return n;
+    if (period > 8) period = 8;
+    uint32_t full = n / (uint32_t)period;
+    uint32_t rem  = n % (uint32_t)period;
+    uint32_t m_full = 0, m_rem = 0;
+    for (int t = 0; t < period; t++) {
+        if (slots[t] != 0) {
+            m_full++;
+            if ((uint32_t)t < rem) m_rem++;
+        }
+    }
+    return full * m_full + m_rem;
+}
+
 void prime_b2y_downscale_plane(const PrimeB2y *p, uint8_t *plane, uint32_t w, uint32_t h,
                                uint32_t stride, uint8_t *tmp)
 {
     if (!p->ds_en || (p->ds_hdiv <= 1 && p->ds_vdiv <= 1) || !w || !h) return;
     uint32_t hd = (uint32_t)p->ds_hdiv, vd = (uint32_t)p->ds_vdiv;
-    uint32_t dw = w / hd, dh = h / vd;
+    uint32_t dw = prime_b2y_ds_out_dim(w, p->ds_hdiv, p->ds_htap);
+    uint32_t dh = prime_b2y_ds_out_dim(h, p->ds_vdiv, p->ds_vtap);
     if (!dw || !dh) return;
-    int hsum = 0, vsum = 0;
-    for (int t = 0; t < 8; t++) { hsum += p->ds_htap[t]; vsum += p->ds_vtap[t]; }
-    /* Horizontal pass: h rows, w -> dw into tmp (stride dw) */
+    /* Horizontal pass: for each row y, emit src[x] at every active slot (ds_htap[x % hd] != 0). */
     for (uint32_t y = 0; y < h; y++) {
         const uint8_t *src = plane + y * stride;
         uint8_t *dst = tmp + y * dw;
-        for (uint32_t ox = 0; ox < dw; ox++) {
-            int acc = 0;
-            if (hsum > 0) {
-                for (int t = 0; t < 8; t++) {
-                    int sx = (int)(ox * hd) + t;
-                    if (sx >= (int)w) sx = (int)w - 1;
-                    acc += p->ds_htap[t] * (int)src[sx];
-                }
-                acc = (acc + (hsum >> 1)) / hsum;
-            } else {
-                for (uint32_t t = 0; t < hd; t++) acc += (int)src[ox * hd + t];
-                acc = (acc + (int)(hd >> 1)) / (int)hd;
+        if (hd <= 1u) {
+            for (uint32_t x = 0; x < w; x++) dst[x] = src[x];
+        } else {
+            uint32_t ox = 0;
+            for (uint32_t x = 0; x < w; x++) {
+                if (p->ds_htap[x % hd] != 0) dst[ox++] = src[x];
             }
-            dst[ox] = (uint8_t)(acc < 0 ? 0 : acc > 255 ? 255 : acc);
         }
     }
-    /* Vertical pass: tmp (dw x h) -> plane top-left (dw x dh) at original stride */
-    for (uint32_t oy = 0; oy < dh; oy++) {
+    /* Vertical pass: emit every active row (ds_vtap[y % vd] != 0) into top-left dw x dh of plane. */
+    uint32_t oy = 0;
+    for (uint32_t y = 0; y < h; y++) {
+        if (vd > 1u && p->ds_vtap[y % vd] == 0) continue;
+        const uint8_t *src = tmp + y * dw;
         uint8_t *dst = plane + oy * stride;
-        for (uint32_t ox = 0; ox < dw; ox++) {
-            int acc = 0;
-            if (vsum > 0) {
-                for (int t = 0; t < 8; t++) {
-                    int sy = (int)(oy * vd) + t;
-                    if (sy >= (int)h) sy = (int)h - 1;
-                    acc += p->ds_vtap[t] * (int)tmp[(uint32_t)sy * dw + ox];
-                }
-                acc = (acc + (vsum >> 1)) / vsum;
-            } else {
-                for (uint32_t t = 0; t < vd; t++) acc += (int)tmp[(oy * vd + t) * dw + ox];
-                acc = (acc + (int)(vd >> 1)) / (int)vd;
-            }
-            dst[ox] = (uint8_t)(acc < 0 ? 0 : acc > 255 ? 255 : acc);
-        }
+        for (uint32_t ox = 0; ox < dw; ox++) dst[ox] = src[ox];
+        oy++;
     }
 }
 

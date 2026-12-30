@@ -329,7 +329,13 @@ static void cap_b2y_exec(void)
         uint32_t cand = n_full * 1024u + (last_blk ? last_blk * 64u : 1024u);
         if (cand > dev_w && cand <= in_w && cand <= 8192u) dev_w = cand;
     }
-    uint32_t dst_h = ds_active ? (out_h / (uint32_t)p.ds_vdiv) : out_h;
+    uint32_t dst_h = ds_active ? prime_b2y_ds_out_dim(out_h, p.ds_vdiv, p.ds_vtap) : out_h;
+    if (ds_active && (p.ds_hm == 0 || p.ds_vm == 0)) {
+        static int dsl = 0;
+        if (!dsl++) fprintf(stderr, "[STRICT B2Y-DS] 0x40100D00=0x%04x active with 0 non-zero emit "
+            "slots (hm=%d vm=%d) -> downscaler emits nothing (stock 0x8001331c writes [0, 0x80]).\n",
+            b_rd16(bank_4010, 0x0d00u), p.ds_hm, p.ds_vm);
+    }
     if (!dst_h) dst_h = 1u;
     k10d_dma_account(K10D_DMA_B2Y, 16.0 * dev_w * out_h);   /* Body #1: 16.0 ns per developed pixel */
     k10d_dma_touch(in_addr + 6u * in_str, (out_h + 4u) * in_str, 0, "B2Y raw read");   /* rows y_org-2.. */
@@ -537,15 +543,15 @@ static void cap_b2y_exec(void)
             prime_b2y_downscale_plane(&p, workCb, c_row_w, c_rows, wc_str, dtmp);
             prime_b2y_downscale_plane(&p, workCr, c_row_w, c_rows, wc_str, dtmp);
             g_free(dtmp);
-            uint32_t dw = dev_w / (uint32_t)p.ds_hdiv;
-            uint32_t dh = out_h / (uint32_t)p.ds_vdiv;
+            uint32_t dw = prime_b2y_ds_out_dim(dev_w, p.ds_hdiv, p.ds_htap);
+            uint32_t dh = prime_b2y_ds_out_dim(out_h, p.ds_vdiv, p.ds_vtap);
             if (dw > out_w) dw = out_w;
             if (dh > dst_h) dh = dst_h;
             for (uint32_t y = 0; y < dh; y++) {
                 memcpy(dstY + (size_t)y * out_w, workY + (size_t)y * wy_str, dw);
             }
-            uint32_t dcw = c_row_w / (uint32_t)p.ds_hdiv;
-            uint32_t dch = c_rows  / (uint32_t)p.ds_vdiv;
+            uint32_t dcw = prime_b2y_ds_out_dim(c_row_w, p.ds_hdiv, p.ds_htap);
+            uint32_t dch = prime_b2y_ds_out_dim(c_rows,  p.ds_vdiv, p.ds_vtap);
             if (dcw > c_str) dcw = c_str;
             if (dch > dst_c_rows) dch = dst_c_rows;
             for (uint32_t y = 0; y < dch; y++) {

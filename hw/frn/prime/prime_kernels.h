@@ -55,12 +55,14 @@ typedef struct PrimeB2y {
     const uint8_t *ee_lut3000;  /* 2048 x u16 BE @ 0x40103000 (coring by 10-bit Y_lin, 8-bit), or NULL */
     const uint8_t *ee_lut4000;  /* 2048 x u16 BE @ 0x40104000 (gain by 10-bit Y_lin, 8-bit), or NULL */
     const uint8_t *ee_lut5000;  /* 2048 x u16 BE @ 0x40105000 (12-bit ADU delta, 10-bit u16), or NULL */
-    /* B2Y Hardware Downscaler (0x40100D00..0D20) */
+    /* B2Y Hardware Downscaler (0x40100D00..0D20): M-of-N rational pixel-emit engine */
     int ds_en;                  /* 0x40100D00 bit 15 */
-    int ds_hdiv;                /* (0x40100D00 & 7) + 1 (1..8) */
-    int ds_vdiv;                /* ((0x40100D00 >> 4) & 7) + 1 (1..8) */
-    int16_t ds_vtap[8];         /* 0x40100D02..0D10 (& 0x01fe, Q7: 128 = 1.0) */
-    int16_t ds_htap[8];         /* 0x40100D12..0D20 (& 0x01fe, Q7: 128 = 1.0) */
+    int ds_hdiv;                /* (0x40100D00 & 7) + 1 (period N_h = 1..8) */
+    int ds_vdiv;                /* ((0x40100D00 >> 4) & 7) + 1 (period N_v = 1..8) */
+    int ds_hm;                  /* count of non-zero entries in ds_htap[0..ds_hdiv-1] (M_h = 0..N_h) */
+    int ds_vm;                  /* count of non-zero entries in ds_vtap[0..ds_vdiv-1] (M_v = 0..N_v) */
+    int16_t ds_vtap[8];         /* 0x40100D02..0D10 (& 0x01fe): non-zero slot emits 1 line per N_v */
+    int16_t ds_htap[8];         /* 0x40100D12..0D20 (& 0x01fe): non-zero slot emits 1 pixel per N_h */
 } PrimeB2y;
 
 /* Decode the develop settings from the 0x4010xxxx bank (bank_4010 = values, wr_4010 = written flags) and
@@ -101,8 +103,12 @@ void prime_b2y_develop_row(const PrimeB2y *p, const uint16_t *bayer, uint32_t bw
                            uint32_t x0_par, uint32_t y0_par, uint32_t dev_w,
                            uint8_t *py, uint8_t *pcb, uint8_t *pcr, uint8_t *rcb, uint8_t *rcr);
 
+/* Output dimension produced by the M-of-N downscaler for input size n, period N (1..8), and emit slots. */
+uint32_t prime_b2y_ds_out_dim(uint32_t n, int period, const int16_t slots[8]);
+
 /* Post-develop hardware downscaler (0x40100D00..0D20) on one 8-bit plane in place.
- * Decimates w x h by (ds_hdiv, ds_vdiv) into top-left (w/ds_hdiv) x (h/ds_vdiv) at the same stride.
+ * Emits M-of-N pixels/lines (every non-zero slot in ds_htap[0..ds_hdiv-1] / ds_vtap[0..ds_vdiv-1]
+ * emits 1 output sample per period) into top-left dw x dh at the same stride.
  * tmp must hold w * h bytes. No-op when !p->ds_en or (ds_hdiv == 1 && ds_vdiv == 1). */
 void prime_b2y_downscale_plane(const PrimeB2y *p, uint8_t *plane, uint32_t w, uint32_t h,
                                uint32_t stride, uint8_t *tmp);

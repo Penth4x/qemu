@@ -6,7 +6,7 @@
  *   native: cc -O2 -DNATIVE -I hw/frn/prime hw/frn/prime/prime_xcheck.c hw/frn/prime/prime_kernels.c && ./a.out
  *   wasm:   clang --target=wasm32 -O3 -ffreestanding -nostdlib -c (both files), link with wasm-ld --no-entry
  *           --export=run, then print run(7, part) for part = 4, 0, 1, 2, 3, 5 (B2Y+MCAS, DCT, matrix, resize, 3x3, YNR+EE).
- * Expected (both): 4:78b75f00 0:3326cbeb 1:2a681105 2:407c5ab2 3:d57cf365 5:72f886b1
+ * Expected (both): 4:78b75f00 0:3326cbeb 1:2a681105 2:407c5ab2 3:d57cf365 5:a06443e0
  *
  * SPDX-License-Identifier: LGPL-2.0-or-later
  */
