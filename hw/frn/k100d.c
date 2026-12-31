@@ -97,6 +97,59 @@ static const MemoryRegionOps bg_ops = {
 };
 
 /* ---- the board (target/frn/board.h) ---- */
+
+static uint16_t dc_ien, dc_ist;   /* display interrupt enable / status (+0x10 / +0x12), below */
+
+static uint32_t k100d_reg(uint32_t a, unsigned n)
+{
+    uint8_t b[4] = { 0 };
+    address_space_read(&address_space_memory, a, MEMTXATTRS_UNSPECIFIED, b, n);
+    return n == 2 ? (uint32_t)b[0] << 8 | b[1] : (uint32_t)b[0] << 24 | b[1] << 16 | b[2] << 8 | b[3];
+}
+
+/*
+ * Fill engine at 0x50060180, which clears a frame before the firmware draws into it (as the K10D's image-processor
+ * fills do): +0x180 mode (bit 14 = start, bit 2 = fill; bits 1-0 the format: 0 = planar YCbCr 4:2:0, 1 = 4:2:2,
+ * 2 = a single plane, e.g. an overlay's alpha plane), +0x18e line stride, +0x190 width and +0x192 height in bytes,
+ * +0x194 the value
+ * (Y << 16 | Cb << 8 | Cr; a single plane takes the Y byte), +0x1a4 / +0x1a8 / +0x1ac the Y / Cb / Cr planes.
+ * Mode bit 2 clear is a copy that decimates M-of-N (decoded by Keel from the setters 0x10152914..0x101529bc and the
+ * callers of 0x1020122e): source planes +0x198 / +0x19c / +0x1a0, source line stride +0x18c, +0x182 = vertical
+ * period << 8 | horizontal period (5 bits each, 0 = 32), +0x184 / +0x188 the vertical / horizontal keep masks,
+ * most significant bit first (period 2 with 0xc0000000 = 1:1; period 4 with 0x90000000 = 1/2). Only its
+ * completion is modelled -- nothing reachable yet issues one -- and the first one is reported.
+ * Jobs finish at once: start reads back clear and display interrupt status bit 0x0004 rises (job done).
+ */
+static void k100d_fill_plane(uint32_t base, unsigned stride, unsigned w, unsigned h, uint8_t val)
+{
+    for (unsigned y = 0; y < h; y++)
+        for (unsigned x = 0; x < w; x++)
+            k100d_host_sdram[(base + y * stride + x) & (k100d_sdram_size - 1)] = val;
+}
+
+static void k100d_fill(uint32_t mode)
+{
+    dc_ist |= 0x0004;
+    if (!(mode & 0x0004u)) {
+        static bool told;
+        if (!told) {
+            told = true;
+            warn_report("k100d: display engine copy (mode 0x%04x) not modelled: completion only, no pixels moved", mode);
+        }
+        return;
+    }
+    unsigned stride = k100d_reg(0x5006018e, 2), w = k100d_reg(0x50060190, 2), h = k100d_reg(0x50060192, 2);
+    uint32_t val = k100d_reg(0x50060194, 4);
+    unsigned fmt = mode & 3u, ch = fmt == 0 ? h / 2 : h;   /* chroma rows: 4:2:0 half, 4:2:2 full */
+    k100d_fill_plane(k100d_reg(0x500601a4, 4), stride, w, h, val >> 16);
+    if (fmt < 2) {
+        k100d_fill_plane(k100d_reg(0x500601a8, 4), stride / 2, w / 2, ch, val >> 8);
+        k100d_fill_plane(k100d_reg(0x500601ac, 4), stride / 2, w / 2, ch, val);
+    }
+    if (getenv("FRN_LCD_LOG"))
+        fprintf(stderr, "[disp] fill mode 0x%04x %ux%u stride %u value 0x%06x at 0x%08x\n", mode, w, h, stride, val,
+                k100d_reg(0x500601a4, 4));
+}
 static void k100d_tick(CPUFRNState *env) { }
 
 /*
@@ -105,25 +158,25 @@ static void k100d_tick(CPUFRNState *env) { }
  * summary at 0x70000012 shows it as bit 0x10, and the summary drives vector 18 (the firmware's dispatcher sends
  * its source code 0x113 = vector 18 to the summary demux 0x10111022, which posts event 0x9020; the display
  * driver then wakes the UI task). Frame rate 60 Hz on the emulated clock -- an assumption, not measured.
+ * Status bit 0x0004 is the fill engine's job done (k100d_fill), with its own enable bit 0x0004; it does not depend
+ * on the display being on (shooting mode turns the rear display off and still waits for fills, 0x1012cd84).
  */
 #define K100D_FRAME_NS 16666667LL
-static uint16_t dc_ien, dc_ist;
 static int64_t dc_next_frame;
 
 static uint16_t dc_out;
 static void k100d_display_frames(void)
 {
-    if (!(dc_ien & 0x400) && !(dc_out & 0x8000)) { dc_next_frame = 0; return; }
+    if (!(dc_ien & 0x400)) { dc_next_frame = 0; return; }
     int64_t now = frn_clock_ns();
     if (!dc_next_frame) dc_next_frame = now + K100D_FRAME_NS;
     if (now >= dc_next_frame) {
-        if (dc_ien & 0x400) dc_ist |= 0x400;
-        if (dc_out & 0x8000) dc_ist |= 0x0004;   /* hypothesis: end of frame, not gated by the enable register */
+        dc_ist |= 0x400;
         dc_next_frame += K100D_FRAME_NS;
         if (dc_next_frame <= now) dc_next_frame = now + K100D_FRAME_NS;
     }
 }
-static uint16_t k100d_irq_summary(void) { return (dc_ist & ((dc_ien & 0x400) | 0x0004)) ? 0x10 : 0; }
+static uint16_t k100d_irq_summary(void) { return (dc_ist & dc_ien & 0x0404u) ? 0x10 : 0; }
 
 /*
  * The main/companion link: the K10D's CPUCOM protocol (full-duplex [cmd][len][payload] frames, the same per-byte
@@ -303,6 +356,7 @@ static bool k100d_bus_read(CPUFRNState *e, uint32_t a, int size, uint32_t *v)
         return true;
     }
     if (a == 0x50060010u && size == 2) { *v = dc_ien; return true; }        /* display interrupt enable */
+    if (a == 0x50060180u && size == 2) { *v = k100d_reg(a, 2) & ~0x4000u; return true; }   /* fill: done at once */
     if (a == 0x50060012u && size == 2) { *v = dc_ist; return true; }        /* display interrupt status */
     if (a == 0x70000012u && size == 2) { *v = k100d_irq_summary(); return true; }   /* SoC interrupt summary */
     if (size == 1 && a == 0x60u) {           /* serial ch0 (dev 0xcc, AFE/TG init 0x101468dc): instant ready */
@@ -403,6 +457,7 @@ static void k100d_bus_write(CPUFRNState *e, uint32_t a, int size, uint32_t v, in
     if (a >= 0x50060000u && a < 0x50070000u && phase == (size == 4 ? FRN_BUS_BEFORE_STORE : FRN_BUS_AFTER_STORE) &&
         getenv("FRN_LCD_LOG"))
         fprintf(stderr, "[disp] reg +0x%03x <- 0x%0*x (size %d)\n", a - 0x50060000u, size * 2, v, size);
+    if (size == 2 && a == 0x50060180u && phase == FRN_BUS_AFTER_STORE && (v & 0x4000u)) k100d_fill(v);
     if (size == 2 && a == 0x50060010u && phase == FRN_BUS_AFTER_STORE) {
         if (getenv("FRN_LCD_LOG") && v != dc_ien) fprintf(stderr, "[disp] interrupt enable 0x%04x\n", v & 0xffff);
         dc_ien = v;
@@ -502,7 +557,7 @@ static unsigned k100d_led_ons(void) { return k100d_sd_led_cnt; }
 /*
  * Rear display. The display controller at 0x50060000 scans out two 320x240 layers, both planar YCbCr 4:2:0
  * (BT.601, chroma at half resolution, 0x80-centred), from SDRAM at 0x80000000 | register:
- *   background: Y / Cb / Cr bases at +0x1a4 / +0x1a8 / +0x1ac (line stride +0x18e, width +0x190, height +0x192);
+ *   background: base at +0x08c (Y; Cb at + 0x12c00, Cr at + 0x17700);
  *   overlay:    base at +0x090 (Y; Cb at + 0x12c00, Cr at + 0x17700), and a 4-bit alpha plane at +0x094 (two
  *               pixels per byte, high nibble first; 0 = transparent, 15 = opaque) blended over the background.
  * Output control +0x080 (setters at 0x1015220e..0x101523c0): bit 15 display on; bit 13 overlay on; bit 9 blanks the
@@ -514,12 +569,6 @@ static unsigned k100d_led_ons(void) { return k100d_sd_led_cnt; }
 #define K100D_H 240
 static QemuConsole *k100d_con;
 
-static uint32_t k100d_reg(uint32_t a, unsigned n)
-{
-    uint8_t b[4] = { 0 };
-    address_space_read(&address_space_memory, a, MEMTXATTRS_UNSPECIFIED, b, n);
-    return n == 2 ? (uint32_t)b[0] << 8 | b[1] : (uint32_t)b[0] << 24 | b[1] << 16 | b[2] << 8 | b[3];
-}
 
 static const uint8_t *k100d_plane(uint32_t reg_value)
 {
@@ -536,10 +585,9 @@ static void k100d_yuv(int y, int cb, int cr, int *rgb)
 /* the composed screen as 0x00RRGGBB words, stride in bytes */
 static void k100d_compose(uint8_t *dst, int stride)
 {
-    unsigned ls = k100d_reg(0x5006018e, 2);
-    if (ls < K100D_W || ls > 2048) ls = K100D_W;
-    const uint8_t *by = k100d_plane(k100d_reg(0x500601a4, 4)), *bcb = k100d_plane(k100d_reg(0x500601a8, 4));
-    const uint8_t *bcr = k100d_plane(k100d_reg(0x500601ac, 4));
+    const unsigned ls = K100D_W;
+    uint32_t bb = k100d_reg(0x5006008c, 4);
+    const uint8_t *by = k100d_plane(bb), *bcb = k100d_plane(bb + 0x12c00), *bcr = k100d_plane(bb + 0x17700);
     uint32_t ob = k100d_reg(0x50060090, 4);
     const uint8_t *oy = k100d_plane(ob), *ocb = k100d_plane(ob + 0x12c00), *ocr = k100d_plane(ob + 0x17700);
     const uint8_t *oa = k100d_plane(k100d_reg(0x50060094, 4));
@@ -626,7 +674,7 @@ static int k100d_frames_save(long ic, uint64_t *hash_out, bool final)
         fclose(f);
     }
     fprintf(idx, "%04d %ld %016" PRIx64 " out=%04x bg=%08x ov=%08x alpha=%08x\n", n, ic, h, k100d_reg(0x50060080, 2),
-            0x80000000u | k100d_reg(0x500601a4, 4), 0x80000000u | k100d_reg(0x50060090, 4),
+            0x80000000u | k100d_reg(0x5006008c, 4), 0x80000000u | k100d_reg(0x50060090, 4),
             0x80000000u | k100d_reg(0x50060094, 4));
     fflush(idx);
     if (hash_out) *hash_out = h;
