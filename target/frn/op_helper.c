@@ -3851,9 +3851,16 @@ void frn_cpu_exec(CPUFRNState *c, int lean)
 
 void HELPER(frn_interp)(CPUFRNState *env)
 {
-    static int batch = -1;
+    static int batch = -1, reps = -1;
     if (batch < 0) { const char *b = getenv("FRN_BATCH"); batch = b ? atoi(b) : 64; if (batch < 1) batch = 1; }
+    /* FRN_HELPER_REPS: main-CPU batches (each followed by the other CPUs' share, so the interleaving is the
+     * same as one batch per call) run per call before returning to the TCG loop, which only looks up the
+     * next one-instruction TB. Returning early whenever QEMU asks the CPU to leave (monitor, quit, I/O
+     * thread: icount_decr.high, cpu_loop_exit_requested). Under TCI each return is an ffi call through JS. */
+    if (reps < 0) { const char *r = getenv("FRN_HELPER_REPS"); reps = r ? atoi(r) : 32; if (reps < 1) reps = 1; }
     if (env->board_main) {
+      for (int rep = 0; rep < reps; rep++) {
+        if (rep && cpu_loop_exit_requested(env_cpu(env))) break;
         frn_main_active = 1;
         frn_main_env_p = env;
         /* the board may hold the main CPU off (the K10D: until its companion powers it); its other CPUs'
@@ -3879,6 +3886,7 @@ void HELPER(frn_interp)(CPUFRNState *env)
                 fprintf(stderr, "[pc] main 0x%08x ic %llu\n", env->pc, (unsigned long long)env->icount);
             }
         }
+      }
     } else {
         frn_main_active = 0;
         for (int i = 0; i < batch; i++) { env->icount++; frn_take_ext_irq(env); frn_exec_insn(env); }
