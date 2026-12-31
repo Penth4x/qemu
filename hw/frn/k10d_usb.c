@@ -1210,6 +1210,10 @@ static void k100d_usb_write(void *opaque, hwaddr off, uint64_t val, unsigned siz
             if (g_usb.log_on) {
                 fprintf(stderr, "[k100d-usb] sent CONNECT speed=%u\n", sp);
             }
+            /* USB 2.0 hosts wait out connect debounce (TATTDB >= 100 ms) before driving
+             * BUS_RESET; defer polling to the next periodic tick (~1024 insns = ~30 us)
+             * rather than delivering a host reset inside the same pull-up write. */
+            return;
         }
         break;
     case 0x08: /* EPINTEN (low 16b) */
@@ -1268,6 +1272,10 @@ static void k100d_usb_write(void *opaque, hwaddr off, uint64_t val, unsigned siz
             }
             g_usb.ep0_in_len = 0;
             g_usb.ep_stat[0] |= 0x00010000u; /* EP0 IN TX done IRQ */
+            /* A real USB 2.0 host must complete the status stage before issuing the next
+             * SETUP; defer polling to the next periodic tick (~1024 insns = ~30 us) rather
+             * than delivering a follow-up packet inside the same EP0_IN commit write. */
+            return;
         }
         break;
     case 0x44: /* EP1 Bulk OUT combined ctrl/stat */

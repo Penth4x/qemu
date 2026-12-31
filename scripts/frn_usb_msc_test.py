@@ -37,6 +37,26 @@ MSG_BULK_IN   = 0x83
 MSG_INT_IN    = 0x84
 MSG_STALL     = 0x85
 
+MSG_NAMES = {
+    MSG_BUS_RESET: "BUS_RESET",
+    MSG_SETUP:     "SETUP",
+    MSG_BULK_OUT:  "BULK_OUT",
+    MSG_EP0_OUT:   "EP0_OUT",
+    MSG_CONNECT:   "CONNECT",
+    MSG_EP0_IN:    "EP0_IN",
+    MSG_BULK_IN:   "BULK_IN",
+    MSG_INT_IN:    "INT_IN",
+    MSG_STALL:     "STALL",
+}
+
+
+def _fmt_msg(mtype, ep, pay, max_bytes=32):
+    name = MSG_NAMES.get(mtype, "UNKNOWN")
+    head = pay[:max_bytes].hex()
+    if len(pay) > max_bytes:
+        head += f"... (+{len(pay) - max_bytes}B)"
+    return f"0x{mtype:02x}({name}) ep={ep} len={len(pay)} payload={head or '<empty>'}"
+
 
 class UsbHost:
     def __init__(self, sock_path, connect_timeout=15.0):
@@ -77,8 +97,9 @@ class UsbHost:
     def recv_expect(self, expected_type):
         mtype, ep, pay = self.recv_msg()
         if mtype != expected_type:
+            exp_name = MSG_NAMES.get(expected_type, "UNKNOWN")
             raise AssertionError(
-                f"Expected msg 0x{expected_type:02x}, got 0x{mtype:02x} ep={ep} len={len(pay)}"
+                f"Expected msg 0x{expected_type:02x}({exp_name}), got {_fmt_msg(mtype, ep, pay)}"
             )
         return pay
 
@@ -103,7 +124,9 @@ class UsbHost:
             self.send_msg(MSG_EP0_OUT, 0, data)
         zlp = self.recv_expect(MSG_EP0_IN)
         if zlp != b"":
-            raise AssertionError(f"Expected ZLP on ctrl_out, got {len(zlp)} bytes")
+            raise AssertionError(
+                f"Expected ZLP on ctrl_out, got len={len(zlp)} payload={zlp[:32].hex()}"
+            )
 
     def bulk_out(self, ep, data):
         self.send_msg(MSG_BULK_OUT, ep, data)
@@ -181,8 +204,8 @@ def run_suite(qemu, machine, fw, card_src, do_write=True, hotplug=False, slow_ho
 
         host = UsbHost(sock)
         host.s.settimeout(60.0)
-        ty, _, pay = host.recv_msg()
-        assert ty == MSG_CONNECT and pay == b"\x02", f"CONNECT mismatch: 0x{ty:02x} {pay.hex()}"
+        ty, ep, pay = host.recv_msg()
+        assert ty == MSG_CONNECT and pay == b"\x02", f"CONNECT mismatch: {_fmt_msg(ty, ep, pay)}"
         host.s.settimeout(15.0)
 
         host.bus_reset()
@@ -216,10 +239,23 @@ def run_suite(qemu, machine, fw, card_src, do_write=True, hotplug=False, slow_ho
         scsi_csw_check(host.recv_expect(MSG_BULK_IN), 1)
         assert inq[8:14] == b"PENTAX" and inq[16:30] == b"DIGITAL_CAMERA", f"Bad INQUIRY: {inq[8:36]!r}"
 
-        # SCSI TEST UNIT READY (may return Check Condition / Unit Attention once on K100D)
-        cbw = struct.pack("<IIIBBB", 0x43425355, 2, 0, 0x00, 0, 6) + bytes(16)
-        host.bulk_out(ep_out, cbw)
-        scsi_csw_check(host.recv_expect(MSG_BULK_IN), 2, allow_check_cond=True)
+        # SCSI TEST UNIT READY: clear any initial Unit Attention (K100D returns
+        # SK=06 ASC=29 on first TUR) via REQUEST SENSE and retry until ready (status=0)
+        tur_ready = False
+        for attempt in range(5):
+            ttag = 20 + attempt * 2
+            cbw = struct.pack("<IIIBBB", 0x43425355, ttag, 0, 0x00, 0, 6) + bytes(16)
+            host.bulk_out(ep_out, cbw)
+            st = scsi_csw_check(host.recv_expect(MSG_BULK_IN), ttag, allow_check_cond=True)
+            if st == 0:
+                tur_ready = True
+                break
+            stag = ttag + 1
+            cbw = struct.pack("<IIIBBB", 0x43425355, stag, 18, 0x80, 0, 6) + bytes([0x03, 0, 0, 0, 18, 0]) + bytes(10)
+            host.bulk_out(ep_out, cbw)
+            host.recv_bulk_in(18)
+            scsi_csw_check(host.recv_expect(MSG_BULK_IN), stag)
+        assert tur_ready, "TEST UNIT READY did not return status=0 after 5 attempts"
 
         # SCSI READ CAPACITY(10)
         cbw = struct.pack("<IIIBBB", 0x43425355, 3, 8, 0x80, 0, 10) + bytes([0x25]) + bytes(15)
