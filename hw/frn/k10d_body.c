@@ -118,6 +118,8 @@ static inline __attribute__((always_inline)) void brd_key_tick(void)
     int off = !r[0] && !r[2] && !r[3];
     brd_pin_in[1] = off ? 0xff : (r[0] & 0xfb & brd_slot_mask());
     brd_asic[0] = r[2];
+    brd_asic[1] = r[3];
+    brd_asic[5] = (brd_asic[5] & 0xf0) | (r[4] & 0x0f);
     brd_sw_row[0] = r[3];
     brd_sw_row[1] = r[4];
     brd_sw_row[2] = r[5] ^ 0x04;

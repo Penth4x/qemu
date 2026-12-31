@@ -15,6 +15,8 @@
  *   0x6c000060..77 four 16-bit reload timers, 6 bytes apart (control +0, count +2, reload +4): underflow,
  *                  control bit 2, after reload + 1 us.
  *   0x70000108/0c  cable detects, active low, read as idle: port 8 bit 3 (video out), port C bit 6 (USB).
+ *   0x50060000     the display controller's scan-out, shown in a qemu window and saved by FRN_FRAMES (below);
+ *                  keys typed in the window are the rear buttons (k100d_key).
  */
 #include "qemu/osdep.h"
 #include "qemu/error-report.h"
@@ -30,6 +32,9 @@
 #include "hw/frn/k10d_companion.h"
 #include "hw/frn/frn_i2c_rtc.h"
 #include "hw/frn/k10d_lcd.h"
+#include "ui/console.h"
+#include "ui/input.h"
+#include "qapi/qapi-types-ui.h"
 
 #define K100D_ROM_BASE    0x10000000u
 #define K100D_ROM_SIZE    0x00800000u     /* window; the image is 0x440000 bytes */
@@ -261,9 +266,214 @@ static void k100d_bus_write(CPUFRNState *e, uint32_t a, int size, uint32_t v, in
     }
 }
 
-static bool k100d_key(const char *name, bool down) { return false; }
+/*
+ * K100D rear buttons / switches -> companion MCU inputs (via k10d_companion_post_key_record, 9-byte "A" 0x41
+ * switch-report layout). Verified from FWDC156B.BIN SWITCH_TEST (0x101c26fc..0x101c2ae0) and companion 0x41
+ * TX builder (0x000ee998) + hardware scanner (0x000e4124..0x000e428c):
+ *   byte 0 (0x3c030 = Port 1):   0x01 SWS, 0x02 SWR, 0x04 MAIN, 0x08 4WOK (OK!)
+ *   byte 2 (0x3c000 = ASIC 0):   0x01 AEL, 0x02 PRV, 0x04 IS, 0x08 CARDDOOR, 0x10 INFO, 0x20 DISP, 0x40 ERASE, 0x80 MENU
+ *   byte 3 (0x3c001 = ASIC 1):   0x01 4WR, 0x02 4WL, 0x04 4WD, 0x08 4WU, 0x10 POPUP, 0x20 FLPOP, 0x40 DISPOP, 0x80 XVAVSET
+ *   byte 4 (0x3c005 = ASIC 5lo): 0x0f 4-bit MODE dial
+ *   byte 6 (0x3c003hi | flags):  0x10 ACDET, 0x20 AFMD, 0x80 FUNC
+ *   byte 7 (0x3c070 <- UDC ch0): signed e-dial delta (k10d_companion_dial(0, +/-1))
+ */
+static uint8_t k100d_keyrec[9] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+
+static void k100d_keyrec_init(void)
+{
+    static bool done;
+    if (done) return;
+    done = true;
+    for (const char *e = getenv("FRN_KEYREC_INIT"); e && *e; ) {
+        char *x; long b = strtol(e, &x, 0);
+        if (*x != ':') break;
+        long v = strtol(x + 1, &x, 0);
+        if (b >= 0 && b < 9) k100d_keyrec[b] = (uint8_t)v;
+        e = (*x == ',') ? x + 1 : x;
+    }
+}
+
+static bool k100d_key(const char *name, bool down)
+{
+    unsigned b, m, v;
+    if (sscanf(name, "rec%u_%x_%x", &b, &m, &v) == 3 && b < 9) {
+        if (down) {
+            k100d_keyrec_init();
+            k100d_keyrec[b] = (uint8_t)((k100d_keyrec[b] & ~m) | (v & m));
+            k10d_companion_post_key_record(k100d_keyrec);
+        }
+        return true;
+    }
+    if (!strcmp(name, "comma")) { if (down) k10d_companion_dial(0, -1); return true; }
+    if (!strcmp(name, "dot"))   { if (down) k10d_companion_dial(0, +1); return true; }
+    if (!strcmp(name, "pgup") || !strcmp(name, "pgdn")) {
+        if (down) {
+            k100d_keyrec_init();
+            int code = (k100d_keyrec[4] + (!strcmp(name, "pgup") ? 1 : 15)) & 0x0f;
+            k100d_keyrec[4] = (uint8_t)((k100d_keyrec[4] & ~0x0f) | code);
+            k10d_companion_post_key_record(k100d_keyrec);
+        }
+        return true;
+    }
+    if (!strcmp(name, "p")) {
+        if (down) {
+            static const uint8_t off[9] = { 0 };
+            k10d_companion_post_key_record(off);
+        }
+        return true;
+    }
+    int byte = -1; uint8_t bit = 0;
+    if (!strcmp(name, "ok") || !strcmp(name, "ret") || !strcmp(name, "kp_enter")) { byte = 0; bit = 0x08; }
+    else if (!strcmp(name, "s") || !strcmp(name, "sws"))                          { byte = 0; bit = 0x01; }
+    else if (!strcmp(name, "spc") || !strcmp(name, "swr"))                        { byte = 0; bit = 0x02; }
+    else if (!strcmp(name, "e") || !strcmp(name, "ael"))                          { byte = 2; bit = 0x01; }
+    else if (!strcmp(name, "w") || !strcmp(name, "prv"))                          { byte = 2; bit = 0x02; }
+    else if (!strcmp(name, "x") || !strcmp(name, "is") || !strcmp(name, "sr"))    { byte = 2; bit = 0x04; }
+    else if (!strcmp(name, "c") || !strcmp(name, "carddoor"))                     { byte = 2; bit = 0x08; }
+    else if (!strcmp(name, "i") || !strcmp(name, "info"))                         { byte = 2; bit = 0x10; }
+    else if (!strcmp(name, "d") || !strcmp(name, "v") || !strcmp(name, "disp"))   { byte = 2; bit = 0x20; }
+    else if (!strcmp(name, "backspace") || !strcmp(name, "delete") || !strcmp(name, "erase")) { byte = 2; bit = 0x40; }
+    else if (!strcmp(name, "m") || !strcmp(name, "esc") || !strcmp(name, "menu")) { byte = 2; bit = 0x80; }
+    else if (!strcmp(name, "right"))                                              { byte = 3; bit = 0x01; }
+    else if (!strcmp(name, "left"))                                               { byte = 3; bit = 0x02; }
+    else if (!strcmp(name, "down"))                                               { byte = 3; bit = 0x04; }
+    else if (!strcmp(name, "up"))                                                 { byte = 3; bit = 0x08; }
+    else if (!strcmp(name, "u") || !strcmp(name, "flpop"))                        { byte = 3; bit = 0x20; }
+    else if (!strcmp(name, "z") || !strcmp(name, "xv") || !strcmp(name, "av"))    { byte = 3; bit = 0x80; }
+    else return false;
+
+    k100d_keyrec_init();
+    uint8_t nb = down ? (uint8_t)(k100d_keyrec[byte] & ~bit) : (uint8_t)(k100d_keyrec[byte] | bit);
+    if (nb == k100d_keyrec[byte]) return true;
+    k100d_keyrec[byte] = nb;
+    k10d_companion_post_key_record(k100d_keyrec);
+    return true;
+}
 static unsigned k100d_led_ons(void) { return 0; }
-static int k100d_frames(long ic, uint64_t *hash) { return -1; }
+
+/*
+ * Rear display. The display controller at 0x50060000 scans out two 320x240 layers, both planar YCbCr 4:2:0
+ * (BT.601, chroma at half resolution, 0x80-centred), from SDRAM at 0x80000000 | register:
+ *   background: Y / Cb / Cr bases at +0x1a4 / +0x1a8 / +0x1ac (line stride +0x18e, width +0x190, height +0x192);
+ *   overlay:    base at +0x090 (Y; Cb at + 0x12c00, Cr at + 0x17700), and a 4-bit alpha plane at +0x094 (two
+ *               pixels per byte, high nibble first; 0 = transparent, 15 = opaque) blended over the background.
+ * The registers are read on every refresh, so the firmware's buffer flips show up as they happen.
+ */
+#define K100D_W 320
+#define K100D_H 240
+static QemuConsole *k100d_con;
+
+static uint32_t k100d_reg(uint32_t a, unsigned n)
+{
+    uint8_t b[4] = { 0 };
+    address_space_read(&address_space_memory, a, MEMTXATTRS_UNSPECIFIED, b, n);
+    return n == 2 ? (uint32_t)b[0] << 8 | b[1] : (uint32_t)b[0] << 24 | b[1] << 16 | b[2] << 8 | b[3];
+}
+
+static const uint8_t *k100d_plane(uint32_t reg_value)
+{
+    return k100d_host_sdram + (reg_value & (k100d_sdram_size - 1));
+}
+
+static void k100d_yuv(int y, int cb, int cr, int *rgb)
+{
+    cb -= 128; cr -= 128;
+    int v[3] = { y + ((91881 * cr) >> 16), y - ((22554 * cb + 46802 * cr) >> 16), y + ((116130 * cb) >> 16) };
+    for (int i = 0; i < 3; i++) rgb[i] = v[i] < 0 ? 0 : v[i] > 255 ? 255 : v[i];
+}
+
+/* the composed screen as 0x00RRGGBB words, stride in bytes */
+static void k100d_compose(uint8_t *dst, int stride)
+{
+    unsigned ls = k100d_reg(0x5006018e, 2);
+    if (ls < K100D_W || ls > 2048) ls = K100D_W;
+    const uint8_t *by = k100d_plane(k100d_reg(0x500601a4, 4)), *bcb = k100d_plane(k100d_reg(0x500601a8, 4));
+    const uint8_t *bcr = k100d_plane(k100d_reg(0x500601ac, 4));
+    uint32_t ob = k100d_reg(0x50060090, 4);
+    const uint8_t *oy = k100d_plane(ob), *ocb = k100d_plane(ob + 0x12c00), *ocr = k100d_plane(ob + 0x17700);
+    const uint8_t *oa = k100d_plane(k100d_reg(0x50060094, 4));
+    for (int y = 0; y < K100D_H; y++) {
+        uint32_t *row = (uint32_t *)(dst + y * stride);
+        for (int x = 0; x < K100D_W; x++) {
+            unsigned c = (y / 2) * (ls / 2) + x / 2, co = (y / 2) * (K100D_W / 2) + x / 2;
+            int b[3], o[3];
+            k100d_yuv(by[y * ls + x], bcb[c], bcr[c], b);
+            k100d_yuv(oy[y * K100D_W + x], ocb[co], ocr[co], o);
+            unsigned a = oa[(y * K100D_W + x) / 2];
+            a = (x & 1) ? (a & 15) : (a >> 4);
+            for (int i = 0; i < 3; i++) b[i] = (o[i] * (int)a + b[i] * (15 - (int)a)) / 15;
+            row[x] = (uint32_t)b[0] << 16 | b[1] << 8 | b[2];
+        }
+    }
+}
+
+static bool k100d_display_update(void *opaque)
+{
+    DisplaySurface *s = qemu_console_surface(k100d_con);
+    k100d_compose(surface_data(s), surface_stride(s));
+    qemu_console_update_full(k100d_con);
+    return true;
+}
+
+static const GraphicHwOps k100d_display_ops = { .gfx_update = k100d_display_update };
+
+/* keys typed in the window: by their QEMU key names, the same names FRN_INPUT uses (k100d_key above) */
+static void k100d_key_event(DeviceState *dev, QemuConsole *src, QemuInputEvent *evt)
+{
+    int q = qemu_input_linux_to_qcode(evt->key.key);
+    if (q > 0 && q < Q_KEY_CODE__MAX) k100d_key(QKeyCode_str(q), evt->key.down);
+}
+
+static const QemuInputHandler k100d_key_handler = {
+    .name = "K100D rear buttons",
+    .mask = INPUT_EVENT_MASK_KEY,
+    .event = k100d_key_event,
+};
+
+/* FRN_FRAMES=<dir>: as on the K10D, every screen the firmware shows, in guest time: a frame is saved when the
+ * composed screen differs from the last saved one and has not changed since the previous check (or, at the end
+ * of the run, as it is). <dir>/frame_NNNN.ppm and a line "NNNN <icount> <hash>" in <dir>/frames.txt. */
+static int k100d_frames_save(long ic, uint64_t *hash_out, bool final)
+{
+    static int on = -1, n;
+    static char dir[512];
+    static FILE *idx;
+    static uint64_t prev_h, saved_h;
+    static uint32_t px[K100D_W * K100D_H];
+    if (on < 0) {
+        const char *d = getenv("FRN_FRAMES");
+        on = d && d[0];
+        if (on) {
+            snprintf(dir, sizeof dir, "%s", d);
+            g_mkdir_with_parents(dir, 0755);
+            char p[600]; snprintf(p, sizeof p, "%s/frames.txt", dir);
+            if (!(idx = fopen(p, "w"))) { perror("FRN_FRAMES"); on = 0; }
+        }
+    }
+    if (!on) return -1;
+    k100d_compose((uint8_t *)px, K100D_W * 4);
+    uint64_t h = frn_hash_bytes((const uint8_t *)px, sizeof px);
+    bool stable = h == prev_h;
+    prev_h = h;
+    if ((!stable && !final) || (n && h == saved_h)) return -1;
+    saved_h = h;
+    char p[600]; snprintf(p, sizeof p, "%s/frame_%04d.ppm", dir, n);
+    FILE *f = fopen(p, "wb");
+    if (f) {
+        fprintf(f, "P6\n%d %d\n255\n", K100D_W, K100D_H);
+        for (int i = 0; i < K100D_W * K100D_H; i++) {
+            uint8_t rgb[3] = { px[i] >> 16, px[i] >> 8, px[i] };
+            fwrite(rgb, 1, 3, f);
+        }
+        fclose(f);
+    }
+    fprintf(idx, "%04d %ld %016" PRIx64 "\n", n, ic, h);
+    fflush(idx);
+    if (hash_out) *hash_out = h;
+    return n++;
+}
+static int k100d_frames(long ic, uint64_t *hash) { return k100d_frames_save(ic, hash, false); }
+static int k100d_frames_end(long ic, uint64_t *hash) { return k100d_frames_save(ic, hash, true); }
 
 static void k100d_dump_state(FILE *f)
 {
@@ -297,7 +507,7 @@ static const FrnBoard k100d_board = {
     .key = k100d_key,
     .led_ons = k100d_led_ons,
     .frames_tick = k100d_frames,
-    .frames_final = k100d_frames,
+    .frames_final = k100d_frames_end,
     .dump_state = k100d_dump_state,
 };
 
@@ -338,6 +548,9 @@ static void k100d_init(MachineState *machine)
     /* the rear TFT panel's CSIO channel (same layout, baud 0x88 and panel register 0x11 as the K10D's at
      * 0x5c004000); its chip-select GPIO and interrupt line are not identified yet: always selected, no IRQ */
     frn_lcd_panel_init(sysmem, 0x6c000100, 0, 0, NULL);
+    k100d_con = qemu_graphic_console_create(NULL, 0, &k100d_display_ops, NULL);
+    qemu_console_resize(k100d_con, K100D_W, K100D_H);
+    qemu_input_handler_activate(qemu_input_handler_register(NULL, &k100d_key_handler));
     k100d_host_low = memory_region_get_ram_ptr(low);
     k100d_host_rom = memory_region_get_ram_ptr(rom);
     k100d_host_sdram = memory_region_get_ram_ptr(sdram);
