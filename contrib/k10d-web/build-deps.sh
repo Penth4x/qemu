@@ -25,6 +25,14 @@ mkdir -p $S/zlib && tar xJf $S/zlib.tar.xz -C $S/zlib --strip-components=1
 ( cd $S/zlib && emconfigure ./configure --prefix=$TARGET --static && emmake make install -j$N )
 # the release tarball ships a generated configure: no autoreconf, so no dependency on the host's libtool/ltdl macros
 # (Ubuntu's autoreconf failed on LT_SYS_SYMBOL_USCORE without libltdl-dev)
+# libjpeg: the cameras' JPEG codec model (hw/frn/k10d_capture.c, CONFIG_VNC_JPEG) encodes and decodes with it; without
+# it the browser build cannot store or play back photos ("the image is not stored")
+echo "== libjpeg-turbo"; [ -f $S/libjpeg-turbo.tar.gz ] || curl -Lfs -o $S/libjpeg-turbo.tar.gz https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.1.0/libjpeg-turbo-3.1.0.tar.gz
+echo "9564c72b1dfd1d6fe6274c5f95a8d989b59854575d4bbee44ade7bc17aa9bc93  $S/libjpeg-turbo.tar.gz" | sha256sum -c - >/dev/null
+rm -rf $S/libjpeg-turbo && mkdir -p $S/libjpeg-turbo && tar xzf $S/libjpeg-turbo.tar.gz -C $S/libjpeg-turbo --strip-components=1
+( cd $S/libjpeg-turbo && emcmake cmake -S . -B _build -G Ninja -DCMAKE_INSTALL_PREFIX=$TARGET -DCMAKE_INSTALL_LIBDIR=lib \
+    -DCMAKE_BUILD_TYPE=Release -DENABLE_SHARED=OFF -DENABLE_STATIC=ON -DWITH_SIMD=OFF -DWITH_TURBOJPEG=OFF -DCMAKE_C_FLAGS="$CFLAGS" \
+  && cmake --build _build -j$N && cmake --install _build )
 echo "== libffi"; [ -f $S/libffi.tar.gz ] || curl -Lfs -o $S/libffi.tar.gz https://github.com/libffi/libffi/releases/download/v3.5.2/libffi-3.5.2.tar.gz
 echo "f3a3082a23b37c293a4fcd1053147b371f2ff91fa7ea1b2a52e335676bac82dc  $S/libffi.tar.gz" | sha256sum -c - >/dev/null
 rm -rf $S/libffi && mkdir -p $S/libffi && tar xzf $S/libffi.tar.gz -C $S/libffi --strip-components=1
