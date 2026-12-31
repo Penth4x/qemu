@@ -1182,6 +1182,7 @@ static int cap_jpg_decode(void)
 }
 #else
 int frn_jpg_analyze(const FrnJpgState *j) { (void)j; return -1; }
+int frn_jpg_encode(const FrnJpgState *j) { (void)j; return -1; }
 int frn_jpg_decode(const FrnJpgState *j) { (void)j; return -1; }
 #endif /* CONFIG_VNC_JPEG */
 

@@ -1514,8 +1514,50 @@ static void k100d_draw_panel(uint8_t *dst, int stride)
     k100d_rect(dst, stride, 286, vy + 9, 8, 8, k100d_lcd_bit(LSEG(15,1)) ? K100D_VF_ON : K100D_VF_OFF);
 }
 
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+/* Browser build: in the browser SDL's keyboard events do not reach the input handler, so the page
+ * (contrib/k10d-web/index.html) calls k100d_web_key() from the browser main thread, as for the K10D
+ * (k10d_web_key in k10d_display.c). It only pushes into this ring; the display refresh, which runs in QEMU's
+ * main loop under the BQL, applies the presses through k100d_key like the live window and FRN_INPUT do.
+ * Key ids index k100d_web_keys; the page uses the same order. */
+static const char *const k100d_web_keys[] = {
+    "up", "down", "left", "right", "ok",       /* 0-4: 4-way pad, OK */
+    "comma", "dot", "pgup", "pgdn",             /* 5-8: e-dial -/+, mode dial */
+    "m", "s", "spc", "e", "w", "i", "d", "delete", "z", "f",   /* 9-18: MENU, shutter half/full, AE-L, preview,
+                                                                *       INFO, playback, delete, Av, Fn */
+    "u", "x", "a", "c",                         /* 19-22: flash, SR, AF/MF, card door */
+};
+static uint16_t k100d_web_ring[64];
+static unsigned k100d_web_w, k100d_web_r;
+
+int k100d_web_key(int id, int down);   /* exported to the page */
+EMSCRIPTEN_KEEPALIVE int k100d_web_key(int id, int down)
+{
+    if (id < 0 || id >= (int)ARRAY_SIZE(k100d_web_keys)) return 0;
+    unsigned w = __atomic_load_n(&k100d_web_w, __ATOMIC_RELAXED);
+    if (w - __atomic_load_n(&k100d_web_r, __ATOMIC_ACQUIRE) >= ARRAY_SIZE(k100d_web_ring)) return 0;
+    k100d_web_ring[w % ARRAY_SIZE(k100d_web_ring)] = (uint16_t)(id << 1 | !!down);
+    __atomic_store_n(&k100d_web_w, w + 1, __ATOMIC_RELEASE);
+    return 1;
+}
+
+static void k100d_web_key_drain(void)
+{
+    unsigned r = k100d_web_r;
+    while (r != __atomic_load_n(&k100d_web_w, __ATOMIC_ACQUIRE)) {
+        uint16_t e = k100d_web_ring[r % ARRAY_SIZE(k100d_web_ring)];
+        k100d_key(k100d_web_keys[e >> 1], e & 1);
+        __atomic_store_n(&k100d_web_r, ++r, __ATOMIC_RELEASE);
+    }
+}
+#endif
+
 static bool k100d_display_update(void *opaque)
 {
+#ifdef __EMSCRIPTEN__
+    k100d_web_key_drain();
+#endif
     DisplaySurface *s = qemu_console_surface(k100d_con);
     k100d_compose(surface_data(s), surface_stride(s));
     k100d_draw_panel(surface_data(s), surface_stride(s));
