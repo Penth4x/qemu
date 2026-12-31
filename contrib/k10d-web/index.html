@@ -7,7 +7,10 @@
  #setup{border:1px dashed #555;border-radius:6px;padding:16px;max-width:640px;margin:8px 0}
  #setup.drag{border-color:#9c9;background:#1a221a}
  #setup label{margin-right:16px} select,button{background:#333;color:#ddd;border:1px solid #555;border-radius:4px;padding:4px 9px}
- #pad{margin:8px 0} #pad button{margin:1px}
+ #pad{margin:8px 0} #pad button{margin:1px;user-select:none;touch-action:none}
+ #pad button.down,#pad button:active{background:#9c9;color:#111;border-color:#cfc}
+ #pad button.switch{border-radius:12px;min-width:7em} #pad button.switch.on{background:#365;border-color:#9c9}
+ details{margin-top:8px;color:#888} summary{cursor:pointer}
  #help{color:#aaa} #log{white-space:pre-wrap;font:12px monospace;color:#888;max-height:12em;overflow:auto}
  .warn{color:#e96}
 </style>
@@ -24,13 +27,16 @@
  <label>Camera <select id="machine"><option value="k10d">Pentax K10D</option><option value="k100d">Pentax K100D</option></select></label>
  <label>Firmware <input type="file" id="pick"></label> <span id="drop">(or drop the file here)</span>
  <div id="check"></div>
+ <p><label>SD card <select id="cardsel"><option value="blank">blank 32 MB card</option><option value="file">load a card image…</option></select></label>
+  <input type="file" id="cardpick" hidden> <span id="cardinfo"></span></p>
  <p><button id="start" disabled>Start</button></p>
 </div>
 <canvas id="canvas" width="640" height="552" tabindex="0" hidden></canvas>
 <div id="status">loading…</div>
 <div id="help"></div>
 <div id="pad"></div>
-<div id="log"></div>
+<details><summary>Emulator messages</summary><div id="log"></div></details>
+<p id="cardbar" hidden><button id="savecard">Save card image</button> <span id="cardnote"></span></p>
 <script type="module">
 import Module from './qemu-system-frn.js';
 const $ = (id) => document.getElementById(id);
@@ -44,7 +50,7 @@ const log = (s) => { logEl.textContent += s + '\n'; logEl.scrollTop = logEl.scro
 const MACHINES = {
   k10d: {
     name: 'K10D', size: 0x840000, w: 640, h: 552, call: '_k10d_web_key',
-    env: { FRN_ENTRY: '100F0000', FRN_COMPANION: '1', FRN_CAP_MODEL: '1' },
+    env: { FRN_ENTRY: '100F0000', FRN_COMPANION: '1', FRN_CAP_MODEL: '1', FRN_SD: '/sd.img', FRN_CARD_SLOT: '1' },
     keys: { ArrowUp: 0, ArrowDown: 1, ArrowLeft: 2, ArrowRight: 3, Enter: 4, ',': 5, '.': 6, '[': 7, ']': 8,
             PageUp: 9, PageDown: 10, m: 11, i: 23, v: 24, f: 25, Delete: 26 },
     help: '<kbd>←↑→↓</kbd> 4-way pad · <kbd>Enter</kbd> OK · <kbd>,</kbd>/<kbd>.</kbd> front e-dial · ' +
@@ -55,17 +61,21 @@ const MACHINES = {
   },
   k100d: {
     name: 'K100D', size: 0x440000, w: 320, h: 340, call: '_k100d_web_key',
-    env: {},
+    env: { FRN_SD: '/sd.img' },
     keys: { ArrowUp: 0, ArrowDown: 1, ArrowLeft: 2, ArrowRight: 3, Enter: 4, ',': 5, '.': 6, PageUp: 7, PageDown: 8,
             m: 9, s: 10, ' ': 11, e: 12, w: 13, i: 14, d: 15, Delete: 16, z: 17, f: 18, u: 19, x: 20, a: 21, c: 22 },
     help: '<kbd>←↑→↓</kbd> 4-way pad · <kbd>Enter</kbd> OK · <kbd>,</kbd>/<kbd>.</kbd> e-dial · ' +
           '<kbd>PgUp</kbd>/<kbd>PgDn</kbd> mode dial · <kbd>S</kbd> half-press · <kbd>Space</kbd> shutter (hold S) · ' +
           '<kbd>M</kbd> MENU · <kbd>D</kbd> playback · <kbd>I</kbd> INFO · <kbd>F</kbd> Fn · <kbd>Z</kbd> Av± · ' +
           '<kbd>E</kbd> AE-L · <kbd>W</kbd> preview · <kbd>U</kbd> flash · <kbd>Del</kbd> delete · ' +
-          'switches (toggle): <kbd>X</kbd> SR · <kbd>A</kbd> AF/MF · <kbd>C</kbd> card door',
+          'switches (each press moves it): <kbd>X</kbd> SR · <kbd>A</kbd> focus AF/MF · <kbd>C</kbd> card door',
     pad: [['MENU', 9], ['INFO', 14], ['PLAY', 15], ['DELETE', 16], ['Fn', 18], null, ['▲', 0], ['◀', 2], ['OK', 4],
           ['▶', 3], ['▼', 1], null, ['dial −', 5], ['dial +', 6], ['mode ↺', 7], ['mode ↻', 8], null,
-          ['half-press', 10], ['shutter', 11], ['flash', 19], null, ['SR', 20], ['AF/MF', 21]],
+          ['half-press', 10], ['shutter', 11], ['flash', 19]],
+    /* slide switches on the body: the emulator latches them (hw/frn/k100d.c k100d_key); the page only shows where they
+     * are, starting where the emulated body starts */
+    switches: [{ label: 'SR', id: 20, pos: ['off', 'on'] }, { label: 'Focus', id: 21, pos: ['MF', 'AF'] },
+               { label: 'Card door', id: 22, pos: ['closed', 'open'] }],
   },
 };
 
@@ -109,6 +119,35 @@ if (params.get('fw')) {
   const r = await fetch(params.get('fw')).catch(() => null);
   if (r && r.ok) { fw = new Uint8Array(await r.arrayBuffer()); checkFirmware(); }
 }
+/* SD card: by default a blank 32 MiB card made here (MBR, one FAT16 partition at sector 63, 4 KiB clusters, as
+ * scripts/frn_k100d_check.sh makes with sfdisk + mformat), or a card image the user loads. The emulator writes to it
+ * in memory; "Save card image" downloads it afterwards. */
+function blankCard() {
+  const SEC = 512, TOTAL = 65536, START = 63, PART = TOTAL - START, SPC = 4, FATS = 2, ROOTENT = 512, FATSZ = 64;
+  const img = new Uint8Array(TOTAL * SEC), dv = new DataView(img.buffer);
+  const mbr = 446;   /* partition 1: CHS of LBA 63 = cylinder 0, head 1, sector 1; end CHS at the maximum */
+  img.set([0x00, 0x01, 0x01, 0x00, 0x06, 0xfe, 0xff, 0xff], mbr);
+  dv.setUint32(mbr + 8, START, true); dv.setUint32(mbr + 12, PART, true);
+  img[510] = 0x55; img[511] = 0xaa;
+  const b = START * SEC;   /* FAT16 boot sector */
+  img.set([0xeb, 0x3c, 0x90], b); img.set([...'MSWIN4.1'].map((c) => c.charCodeAt(0)), b + 3);
+  dv.setUint16(b + 11, SEC, true); img[b + 13] = SPC; dv.setUint16(b + 14, 1, true); img[b + 16] = FATS;
+  dv.setUint16(b + 17, ROOTENT, true); dv.setUint16(b + 19, PART, true); img[b + 21] = 0xf8;
+  dv.setUint16(b + 22, FATSZ, true); dv.setUint16(b + 24, 63, true); dv.setUint16(b + 26, 16, true);
+  dv.setUint32(b + 28, START, true); img[b + 36] = 0x80; img[b + 38] = 0x29; dv.setUint32(b + 39, 0x4b313030, true);
+  img.set([...'NO NAME    FAT16   '].map((c) => c.charCodeAt(0)), b + 43);
+  img[b + 510] = 0x55; img[b + 511] = 0xaa;
+  for (let f = 0; f < FATS; f++) img.set([0xf8, 0xff, 0xff, 0xff], b + SEC * (1 + f * FATSZ));   /* FAT[0], FAT[1] */
+  return img;
+}
+let card = null;
+$('cardsel').onchange = () => { $('cardpick').hidden = $('cardsel').value !== 'file'; if ($('cardsel').value === 'blank') { card = null; $('cardinfo').textContent = ''; } };
+$('cardpick').onchange = async () => {
+  const f = $('cardpick').files[0]; if (!f) return;
+  card = new Uint8Array(await f.arrayBuffer());
+  $('cardinfo').textContent = `${(card.length / 1048576).toFixed(1)} MB` + (card.length % 512 ? ' (not a whole number of 512-byte sectors: probably not a card image)' : '');
+};
+
 /* ?autostart=1 (with ?fw=) starts without the click, for scripted tests (test-headless.mjs) */
 if (!(fw && params.get('autostart'))) await new Promise((ok) => $('start').onclick = ok);
 
@@ -129,6 +168,7 @@ window.qemu = await Module({
   print: log, printErr: (s) => { if (!s.includes('unsupported syscall')) log(s); },
   preRun: [(mod) => {
     mod.FS.writeFile('/fw.bin', fw);
+    mod.FS.writeFile('/sd.img', card || blankCard());
     /* SDL's software renderer (canvas putImageData). Where WebGL exists SDL otherwise picks its GL renderer,
      * which fails on the emulator's worker thread: "GLctx is undefined" in createShader. */
     Object.assign(mod.ENV, M.env, { SDL_RENDER_DRIVER: 'software' });
@@ -143,19 +183,38 @@ $('help').innerHTML = M.help;
 
 /* Input goes straight to the camera's buttons through the machine's web-key export; SDL is used for the display
  * only. */
-const press = (id, down) => qemu[M.call](id, down ? 1 : 0);
+const buttons = {};   /* key id -> on-screen button, to show keyboard presses too */
+const press = (id, down) => { qemu[M.call](id, down ? 1 : 0); if (buttons[id]) buttons[id].classList.toggle('down', down); };
 for (const type of ['keydown', 'keyup']) addEventListener(type, (e) => {
   const id = M.keys[e.key.length === 1 ? e.key.toLowerCase() : e.key];
   if (id === undefined || (type === 'keydown' && e.repeat)) return;
   e.preventDefault(); e.stopPropagation(); press(id, type === 'keydown');
+  if (type === 'keydown' && switchState[id]) flipSwitch(id);
 }, true);
+const switchState = {};   /* key id -> {b, sw, on} for the body's slide switches */
+function showSwitch(id) { const t = switchState[id]; t.b.textContent = `${t.sw.label}: ${t.sw.pos[t.on ? 1 : 0]}`; t.b.classList.toggle('on', t.on); }
+function flipSwitch(id) { switchState[id].on = !switchState[id].on; showSwitch(id); }
+for (const sw of M.switches || []) {
+  const b = document.createElement('button'); b.className = 'switch'; switchState[sw.id] = { b, sw, on: false }; showSwitch(sw.id);
+  /* one move of the switch: the emulator toggles it on the key press */
+  b.addEventListener('click', () => { qemu[M.call](sw.id, 1); qemu[M.call](sw.id, 0); flipSwitch(sw.id); });
+  $('pad').append(b, ' ');
+}
+if (M.switches) $('pad').append(document.createElement('br'));
 for (const p of M.pad) {
   if (!p) { $('pad').append(' \u00a0 '); continue; }
-  const b = document.createElement('button'); b.textContent = p[0];
+  const b = document.createElement('button'); b.textContent = p[0]; buttons[p[1]] = b;
   b.addEventListener('pointerdown', (e) => { e.preventDefault(); press(p[1], true); });
   for (const t of ['pointerup', 'pointerleave']) b.addEventListener(t, () => press(p[1], false));
   $('pad').append(b, ' ');
 }
 canvas.focus();
+$('cardbar').hidden = false;
+$('cardnote').textContent = 'the card lives in this page: save it before closing to keep what the camera wrote';
+$('savecard').onclick = () => {
+  const data = qemu.FS.readFile('/sd.img'), a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([data], { type: 'application/octet-stream' }));
+  a.download = `${key}-card.img`; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+};
 </script>
 </body></html>
