@@ -25,20 +25,26 @@ static void k10d_tick(CPUFRNState *env)
         frn_bus_set_env(env); k10d_cap_set_mem(frn_bus_ld8, frn_bus_st8);
         k10d_cap_tick();
     }
-    k10d_cpucom_tick();                               /* timed companion-CPU messages */
+    /* When the companion CPU model is running, k10d_link/k10d_board/key-post never read k10d_cpucom. */
+    if (unlikely(!frn_mcu_env)) k10d_cpucom_tick();   /* timed black-box DSP messages */
     if (unlikely(k10d_usb_active)) k10d_usb_tick();   /* opt-in MB86S02 USB socket poll */
     if (unlikely(k10d_sd_eject_active)) k10d_sd_tick(); /* opt-in SDHCI card-eject poll */
 }
 
-/* FRN_JIT: k10d_tick with the capture model's no-op ticks skipped (k10d_cap_tick_lean) */
+/* FRN_JIT: k10d_tick with the capture model's no-op ticks skipped inline (k10d_cap_lean_skip) */
 static void k10d_tick_lean(CPUFRNState *env)
 {
     k10d_img_tick_fast();
     if (k10d_cap_enabled()) {
-        frn_bus_set_env(env); k10d_cap_set_mem(frn_bus_ld8, frn_bus_st8);
-        k10d_cap_tick_lean();
+        if (likely(k10d_cap_lean_skip > 0)) {
+            k10d_cap_lean_skip--;
+            k10d_cap_lean_owed++;
+        } else {
+            frn_bus_set_env(env); k10d_cap_set_mem(frn_bus_ld8, frn_bus_st8);
+            k10d_cap_tick_lean();
+        }
     }
-    k10d_cpucom_tick();
+    if (unlikely(!frn_mcu_env)) k10d_cpucom_tick();
     if (unlikely(k10d_usb_active)) k10d_usb_tick();
     if (unlikely(k10d_sd_eject_active)) k10d_sd_tick();
 }
@@ -66,7 +72,7 @@ static const char *const k10d_irq_name[KI_N] = {
 static int cpucom_attn;      /* companion-CPU attention line (vector 31), latched until taken */
 static int subcpu_rel_irq;   /* companion capture sync line (vector 30), latched until taken */
 
-static uint32_t k10d_irq_poll(CPUFRNState *e, int lean)
+static uint32_t __attribute__((noinline)) k10d_irq_poll_slow(CPUFRNState *e, int lean)
 {
     uint32_t m = 0;
     /* Companion-CPU attention line (k10d_body.c, or the k10d_cpucom.c message model): vector 31,
@@ -86,28 +92,16 @@ static uint32_t k10d_irq_poll(CPUFRNState *e, int lean)
     /* Resolution converters (k10d_imgproc.c): vectors 39 / 40. */
     if (k10d_rc_irq_fast(0)) m |= 1u << KI_RC0;
     if (k10d_rc_irq_fast(1)) m |= 1u << KI_RC1;
-    /* Milbeaut M-4 capture/develop/codec blocks (k10d_capture.c): opt-in (FRN_CAP_MODEL=1). */
-    if (k10d_cap_enabled()) {
-        if (lean) {
-            /* FRN_JIT: the same eight pure bank reads in one call (k10d_cap_irq_mask bit order) */
-            uint32_t c = k10d_cap_irq_mask();
-            if (c & 0x01) m |= 1u << KI_C34;
-            if (c & 0x02) m |= 1u << KI_C36;
-            if (c & 0x04) m |= 1u << KI_C37;
-            if (c & 0x08) m |= 1u << KI_C38;
-            if (c & 0x10) m |= 1u << KI_C41;
-            if (c & 0x20) m |= 1u << KI_C42;
-            if (c & 0x40) m |= 1u << KI_C44;
-        } else {
-            if (k10d_cap_irq34()) m |= 1u << KI_C34;
-            if (k10d_cap_irq36()) m |= 1u << KI_C36;
-            if (k10d_cap_irq37()) m |= 1u << KI_C37;
-            if (k10d_cap_irq38()) m |= 1u << KI_C38;
-            if (k10d_cap_irq41()) m |= 1u << KI_C41;
-            if (k10d_cap_irq42()) m |= 1u << KI_C42;
-            if (k10d_cap_irq44()) m |= 1u << KI_C44;
-            if (k10d_cap_irq47()) m |= 1u << KI_C47;
-        }
+    /* Milbeaut M-4 capture/develop/codec blocks (k10d_capture.c): event-driven cached mask. */
+    uint32_t c = k10d_cap_irq_mask();
+    if (unlikely(c)) {
+        if (c & 0x01) m |= 1u << KI_C34;
+        if (c & 0x02) m |= 1u << KI_C36;
+        if (c & 0x04) m |= 1u << KI_C37;
+        if (c & 0x08) m |= 1u << KI_C38;
+        if (c & 0x10) m |= 1u << KI_C41;
+        if (c & 0x20) m |= 1u << KI_C42;
+        if (c & 0x40) m |= 1u << KI_C44;
     }
     /* Unified event-driven level-IRQ summary (USB vec48, SDHCI vec49, PRIME vec43/50, CSIO vec53): single
      * global load on the hot path; zero out-of-line calls and zero per-channel checks when idle. */
@@ -120,6 +114,21 @@ static uint32_t k10d_irq_poll(CPUFRNState *e, int lean)
         if ((db & K10D_DEV_IRQ_CSIO_ANY) && k10d_csio_irq53()) m |= 1u << KI_CSIO;
     }
     return m;
+}
+
+static uint32_t k10d_irq_poll(CPUFRNState *e, int lean)
+{
+    if (likely(frn_mcu_env != NULL)) {
+        uint32_t any = (uint32_t)(cpucom_attn | subcpu_rel_irq | k10d_lk_irq31 | k10d_lk_irq30)
+                     | (uint32_t)(k10d_img_stat & 0x2cu)
+                     | (uint32_t)(k10d_rc_st_hi[0] | k10d_rc_st_lo[0] | k10d_rc_st_hi[1] | k10d_rc_st_lo[1])
+                     | k10d_cap_irq_cached
+                     | k10d_dev_irq_bits;
+        if (likely(!any)) {
+            return 0;
+        }
+    }
+    return k10d_irq_poll_slow(e, lean);
 }
 
 static void k10d_irq_taken(CPUFRNState *e, int src)

@@ -1292,18 +1292,75 @@ static void cap_log_wr(uint32_t a, uint32_t v, int sz, uint32_t pc, FILE *log)
  * zero.  The countdowns are armed only by the write handlers below, which settle first; the banks change only
  * when a countdown expires (a normal tick), so every reader sees exactly the per-instruction state.  Unused by
  * the default loop: there cap_lean_skip and cap_lean_owed stay 0 and the settle is a no-op. */
-static long cap_lean_skip, cap_lean_owed;
+long k10d_cap_lean_skip, k10d_cap_lean_owed;
+uint32_t k10d_cap_irq_cached;
+
+/* Recompute one bank's bit in k10d_cap_irq_cached whenever a CPU write or countdown expiry modifies
+ * that bank. 0x40100000 (B2Y LUT/ISP registers) has no IRQ bits and returns immediately. */
+static void cap_irq_update(uint32_t bank_hi)
+{
+    uint32_t bit = 0;
+    int on = 0;
+    switch (bank_hi) {
+    case 0x40120000u:
+        bit = 0x01u;
+        on = (b_rd16(bank_4012, 0x8002u) & b_rd16(bank_4012, 0x8004u) & 0x0301u) != 0;
+        break;
+    case 0x40000000u:
+        bit = 0x02u;
+        for (int i = 0; i < 4; i++) {
+            uint32_t en = b_rd16(bank_4000, 0xc210u + (uint32_t)i * 0x100u);
+            uint32_t st = b_rd16(bank_4000, 0xc212u + (uint32_t)i * 0x100u);
+            if ((en & st & 0x9800u) != 0) { on = 1; break; }
+        }
+        if (!on &&
+            ((((b_rd16(bank_4000, 0x4006u) >> 8) & b_rd16(bank_4000, 0x4006u) & 0xfcu) != 0) ||
+             (((b_rd16(bank_4000, 0x8006u) >> 8) & b_rd16(bank_4000, 0x8006u) & 0xfcu) != 0))) {
+            on = 1;
+        }
+        break;
+    case 0x400a0000u:
+        bit = 0x04u;
+        on = (b_rd16(bank_400a, 0x0030u) & b_rd16(bank_400a, 0x0032u) & 0x8000u) != 0;
+        break;
+    case 0x40030000u: {
+        bit = 0x08u;
+        uint16_t r402 = b_rd16(bank_4003, 0x0402u);
+        on = ((b_rd16(bank_4003, 0x0ff4u) & b_rd16(bank_4003, 0x0ff6u) & 0xe000u) != 0) ||
+             (((r402 >> 8) & r402 & 0xbcu) != 0) ||
+             ((bank_4003[0x000eu] & bank_4003[0x000fu]) != 0);
+        break;
+    }
+    case 0x40090000u:
+        bit = 0x10u;
+        on = (b_rd16(bank_4009, 0x0004u) & b_rd16(bank_4009, 0x0006u) & 0x8000u) != 0;
+        break;
+    case 0x400d0000u:
+        bit = 0x20u;
+        on = (b_rd16(bank_400d, 0x0004u) & b_rd16(bank_400d, 0x0006u) & 0x8000u) != 0;
+        break;
+    case 0x400e0000u:
+        bit = 0x40u;
+        on = (b_rd16(bank_400e, 0x0014u) & b_rd16(bank_400e, 0x0016u) & 0x8000u) != 0;
+        break;
+    default:
+        return;
+    }
+    if (on) k10d_cap_irq_cached |= bit;
+    else    k10d_cap_irq_cached &= ~bit;
+}
+
 static void cap_lean_settle(void)
 {
-    if (!cap_lean_owed) { cap_lean_skip = 0; return; }
-    for (int i = 0; i < 4; i++) if (ccd_cd[i] > 0) ccd_cd[i] -= (int)cap_lean_owed;
-    for (int i = 0; i < 2; i++) if (ob_cd[i] > 0) ob_cd[i] -= (int)cap_lean_owed;
-    if (deint_cd > 0) deint_cd -= (int)cap_lean_owed;
-    if (b2y_cd > 0) b2y_cd -= (int)cap_lean_owed;
-    if (flt_cd > 0) flt_cd -= (int)cap_lean_owed;
-    if (jpg_cd > 0) jpg_cd -= (int)cap_lean_owed;
-    if (raw_cd > 0) raw_cd -= (int)cap_lean_owed;
-    cap_lean_owed = 0; cap_lean_skip = 0;
+    if (!k10d_cap_lean_owed) { k10d_cap_lean_skip = 0; return; }
+    for (int i = 0; i < 4; i++) if (ccd_cd[i] > 0) ccd_cd[i] -= (int)k10d_cap_lean_owed;
+    for (int i = 0; i < 2; i++) if (ob_cd[i] > 0) ob_cd[i] -= (int)k10d_cap_lean_owed;
+    if (deint_cd > 0) deint_cd -= (int)k10d_cap_lean_owed;
+    if (b2y_cd > 0) b2y_cd -= (int)k10d_cap_lean_owed;
+    if (flt_cd > 0) flt_cd -= (int)k10d_cap_lean_owed;
+    if (jpg_cd > 0) jpg_cd -= (int)k10d_cap_lean_owed;
+    if (raw_cd > 0) raw_cd -= (int)k10d_cap_lean_owed;
+    k10d_cap_lean_owed = 0; k10d_cap_lean_skip = 0;
 }
 
 int k10d_cap_write8(uint32_t a, uint32_t v, uint32_t pc, FILE *log)
@@ -1325,9 +1382,11 @@ int k10d_cap_write8(uint32_t a, uint32_t v, uint32_t pc, FILE *log)
     if (a == 0x4003000fu) {
         /* W0C status byte (clear_mmio_byte_at_4003000f writes 0 to clear) */
         b[off] &= (uint8_t)(v & 0xffu);
+        cap_irq_update(0x40030000u);
         return 1;
     }
     b[off] = (uint8_t)v;
+    cap_irq_update(a & 0xffff0000u);
     /* 0x4010C000..CFFF write-broadcasts simultaneously to D000 (R), E000 (G), F000 (B) (Body #2 d364). */
     if (a >= 0x4010c000u && a <= 0x4010cfffu) {
         uint32_t idx = off - 0xc000u;
@@ -1405,6 +1464,7 @@ int k10d_cap_write16(uint32_t a, uint32_t v, uint32_t pc, FILE *log)
     if (a == 0x4000c212u || a == 0x4000c312u || a == 0x4000c412u || a == 0x4000c512u) {
         uint16_t cur = b_rd16(b, off);
         b_wr16(b, off, (uint16_t)(cur & ~val));
+        cap_irq_update(0x40000000u);
         return 1;
     }
     /* High-byte enable / low-byte W1C status: 0x40004006, 0x40008006, 0x40000006, 0x40030402 */
@@ -1413,6 +1473,7 @@ int k10d_cap_write16(uint32_t a, uint32_t v, uint32_t pc, FILE *log)
         uint16_t hi = val & 0xff00u;
         uint16_t lo = (cur & 0x00ffu) & ~(val & 0x00ffu);
         b_wr16(b, off, (uint16_t)(hi | lo));
+        cap_irq_update(a & 0xffff0000u);
         return 1;
     }
     /* Pure W1C status registers */
@@ -1420,10 +1481,12 @@ int k10d_cap_write16(uint32_t a, uint32_t v, uint32_t pc, FILE *log)
         a == 0x400e0016u || a == 0x40128004u) {
         uint16_t cur = b_rd16(b, off);
         b_wr16(b, off, (uint16_t)(cur & ~val));
+        cap_irq_update(a & 0xffff0000u);
         return 1;
     }
 
     b_wr16(b, off, val);
+    cap_irq_update(a & 0xffff0000u);
     if (a >= 0x4010c000u && a <= 0x4010cffeu) {
         uint32_t idx = off - 0xc000u;
         b_wr16(b, 0xd000u + idx, val); b_wr16(b, 0xe000u + idx, val); b_wr16(b, 0xf000u + idx, val);
@@ -1529,6 +1592,7 @@ int k10d_cap_write32(uint32_t a, uint32_t v, uint32_t pc, FILE *log)
     b[off + 1] = (uint8_t)(v >> 16);
     b[off + 2] = (uint8_t)(v >> 8);
     b[off + 3] = (uint8_t)(v & 0xffu);
+    cap_irq_update(a & 0xffff0000u);
     if (a >= 0x4010c000u && a <= 0x4010cffcu) {
         uint32_t idx = off - 0xc000u;
         for (uint32_t k = 0; k < 4u; k++) {
@@ -1591,6 +1655,7 @@ void k10d_cap_tick(void)
             ccd_cd[i] = -1;
             uint32_t o = 0xc212u + (uint32_t)i * 0x100u;
             b_wr16(bank_4000, o, (uint16_t)(b_rd16(bank_4000, o) | 0x1000u));
+            cap_irq_update(0x40000000u);
         }
     }
     for (int i = 0; i < 2; i++) {
@@ -1598,24 +1663,28 @@ void k10d_cap_tick(void)
             ob_cd[i] = -1;
             uint32_t o = (i == 0) ? 0x4006u : 0x8006u;
             b_wr16(bank_4000, o, (uint16_t)(b_rd16(bank_4000, o) | 0x0010u));
+            cap_irq_update(0x40000000u);
         }
     }
     if (deint_cd > 0 && --deint_cd == 0) {
         deint_cd = -1;
         cap_deint_exec();
         b_wr16(bank_400d, 0x0006u, (uint16_t)(b_rd16(bank_400d, 0x0006u) | 0x8000u));
+        cap_irq_update(0x400d0000u);
     }
     if (b2y_cd > 0 && --b2y_cd == 0) {
         b2y_cd = -1;
         cap_b2y_exec();
         b_wr16(bank_4012, 0x8100u, (uint16_t)(b_rd16(bank_4012, 0x8100u) & ~0x4000u));
         b_wr16(bank_4012, 0x8004u, (uint16_t)(b_rd16(bank_4012, 0x8004u) | 0x0100u));
+        cap_irq_update(0x40120000u);
     }
     if (flt_cd > 0 && --flt_cd == 0) {
         flt_cd = -1;
         cap_400a_exec();
         b_wr16(bank_400a, 0x0000u, (uint16_t)(b_rd16(bank_400a, 0x0000u) & ~0x4000u));
         b_wr16(bank_400a, 0x0032u, (uint16_t)(b_rd16(bank_400a, 0x0032u) | 0x8000u));
+        cap_irq_update(0x400a0000u);
     }
     if (jpg_cd > 0 && --jpg_cd == 0) {
         jpg_cd = -1;
@@ -1668,81 +1737,32 @@ void k10d_cap_tick(void)
                 b_wr16(bank_4003, 0x0402u, (uint16_t)(en402 | 0x0080u));   /* rejected: operation-done (bit7) only */
             }
         }
+        cap_irq_update(0x40030000u);
     }
     if (raw_cd > 0 && --raw_cd == 0) {
         raw_cd = -1;
         cap_raw_exec();
         b_wr16(bank_4009, 0x0002u, (uint16_t)(b_rd16(bank_4009, 0x0002u) & ~0x4000u));
         b_wr16(bank_4009, 0x0006u, (uint16_t)(b_rd16(bank_4009, 0x0006u) | 0x8000u));
+        cap_irq_update(0x40090000u);
     }
     (void)cap_ld8;
     (void)cap_st8;
 }
 
-int k10d_cap_irq34(void)
-{
-    if (!k10d_cap_enabled()) return 0;
-    return (b_rd16(bank_4012, 0x8002u) & b_rd16(bank_4012, 0x8004u) & 0x0301u) != 0;
-}
-
-int k10d_cap_irq36(void)
-{
-    if (!k10d_cap_enabled()) return 0;
-    for (int i = 0; i < 4; i++) {
-        uint32_t en = b_rd16(bank_4000, 0xc210u + (uint32_t)i * 0x100u);
-        uint32_t st = b_rd16(bank_4000, 0xc212u + (uint32_t)i * 0x100u);
-        if ((en & st & 0x9800u) != 0) return 1;
-    }
-    if ((((b_rd16(bank_4000, 0x4006u) >> 8) & b_rd16(bank_4000, 0x4006u) & 0xfcu) != 0) ||
-        (((b_rd16(bank_4000, 0x8006u) >> 8) & b_rd16(bank_4000, 0x8006u) & 0xfcu) != 0)) {
-        return 1;
-    }
-    return 0;
-}
-
-int k10d_cap_irq37(void)
-{
-    if (!k10d_cap_enabled()) return 0;
-    return (b_rd16(bank_400a, 0x0030u) & b_rd16(bank_400a, 0x0032u) & 0x8000u) != 0;
-}
-
-int k10d_cap_irq38(void)
-{
-    if (!k10d_cap_enabled()) return 0;
-    if ((b_rd16(bank_4003, 0x0ff4u) & b_rd16(bank_4003, 0x0ff6u) & 0xe000u) != 0) return 1;
-    uint16_t r402 = b_rd16(bank_4003, 0x0402u);
-    if (((r402 >> 8) & r402 & 0xbcu) != 0) return 1;
-    if ((bank_4003[0x000eu] & bank_4003[0x000fu]) != 0) return 1;
-    return 0;
-}
-
-int k10d_cap_irq41(void)
-{
-    if (!k10d_cap_enabled()) return 0;
-    return (b_rd16(bank_4009, 0x0004u) & b_rd16(bank_4009, 0x0006u) & 0x8000u) != 0;
-}
-
-int k10d_cap_irq42(void)
-{
-    if (!k10d_cap_enabled()) return 0;
-    return (b_rd16(bank_400d, 0x0004u) & b_rd16(bank_400d, 0x0006u) & 0x8000u) != 0;
-}
-
-int k10d_cap_irq44(void)
-{
-    if (!k10d_cap_enabled()) return 0;
-    return (b_rd16(bank_400e, 0x0014u) & b_rd16(bank_400e, 0x0016u) & 0x8000u) != 0;
-}
-
-int k10d_cap_irq47(void)
-{
-    return 0;
-}
+int k10d_cap_irq34(void) { return (k10d_cap_irq_cached & 0x01u) != 0; }
+int k10d_cap_irq36(void) { return (k10d_cap_irq_cached & 0x02u) != 0; }
+int k10d_cap_irq37(void) { return (k10d_cap_irq_cached & 0x04u) != 0; }
+int k10d_cap_irq38(void) { return (k10d_cap_irq_cached & 0x08u) != 0; }
+int k10d_cap_irq41(void) { return (k10d_cap_irq_cached & 0x10u) != 0; }
+int k10d_cap_irq42(void) { return (k10d_cap_irq_cached & 0x20u) != 0; }
+int k10d_cap_irq44(void) { return (k10d_cap_irq_cached & 0x40u) != 0; }
+int k10d_cap_irq47(void) { return 0; }
 
 /* FRN_JIT: k10d_cap_tick with the no-op calls between countdown expiries skipped (see cap_lean_settle). */
 void k10d_cap_tick_lean(void)
 {
-    if (cap_lean_skip > 0) { cap_lean_skip--; cap_lean_owed++; return; }
+    if (k10d_cap_lean_skip > 0) { k10d_cap_lean_skip--; k10d_cap_lean_owed++; return; }
     cap_lean_settle();
     k10d_cap_tick();
     int m = 0;
@@ -1753,14 +1773,5 @@ void k10d_cap_tick_lean(void)
 #undef CAP_MIN
     /* the m-th call from now is the one where the smallest countdown reaches zero; the m-1 before it only
      * decrement.  No countdown armed: every call is a no-op until a write handler arms one (and settles). */
-    cap_lean_skip = m ? m - 1 : (1L << 62);
-}
-
-/* FRN_JIT: k10d_cap_irq34..47 in one call -- the same pure bank reads, bit i = 34,36,37,38,41,42,44,47. */
-uint32_t k10d_cap_irq_mask(void)
-{
-    if (!k10d_cap_enabled()) return 0;
-    return (uint32_t)k10d_cap_irq34() | (uint32_t)k10d_cap_irq36() << 1 | (uint32_t)k10d_cap_irq37() << 2 |
-           (uint32_t)k10d_cap_irq38() << 3 | (uint32_t)k10d_cap_irq41() << 4 | (uint32_t)k10d_cap_irq42() << 5 |
-           (uint32_t)k10d_cap_irq44() << 6;
+    k10d_cap_lean_skip = m ? m - 1 : (1L << 62);
 }

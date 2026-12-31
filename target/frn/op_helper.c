@@ -2264,25 +2264,36 @@ static inline void go(CPUFRNState *e, uint32_t target, int delayed) {
     if (delayed) { e->delay_armed = 1; e->delay_pc = target; }
     else { e->pc = target; }
 }
-/* The RTOS current-task halfword, read on every instruction by the call clock. When it lies in the board's plain
- * RAM at address 0 (onchip_host), read it there directly: the same bytes frn_ld16 would fetch through the MMU. */
-static inline uint32_t frn_taskvar16(CPUFRNState *e)
+/* The RTOS current-task halfword, read on every instruction by the call clock. Resolve the backing plain-RAM
+ * host pointer once (onchip_host or non-ROMD window; both are fixed at machine init) so the hot path is a
+ * single inline pointer read with no out-of-line call. */
+static CPUFRNState *frn_tv_env;
+static uint32_t frn_tv_addr;
+static const uint8_t *frn_tv_host;
+
+static uint32_t __attribute__((noinline)) frn_taskvar16_slow(CPUFRNState *e)
 {
     uint32_t a = frn_clk_taskvar;
-    if (e->onchip_host && e->onchip_size >= 2 && a <= e->onchip_size - 2)
-        return (uint32_t)e->onchip_host[a] << 8 | e->onchip_host[a + 1];
-    /* in a plain-RAM window (the K10D's work RAM): resolve the window once instead of walking e->win[] on every
-     * instruction; windows are installed once, at machine init. Flash windows (ROMD can switch off) are not cached. */
-    static CPUFRNState *tv_env; static uint32_t tv_addr; static const uint8_t *tv_host;
-    if (e == tv_env && a == tv_addr && tv_host) return (uint32_t)tv_host[0] << 8 | tv_host[1];
+    if (e->onchip_host && e->onchip_size >= 2 && a <= e->onchip_size - 2) {
+        frn_tv_env = e; frn_tv_addr = a; frn_tv_host = e->onchip_host + a;
+        return (uint32_t)frn_tv_host[0] << 8 | frn_tv_host[1];
+    }
     for (int i = 0; i < e->nwin; i++) {
         const FrnMemWindow *w = &e->win[i];
         if (a - w->base <= w->span - 2 && w->host && !w->romd && a - w->base + 2 <= w->size) {
-            tv_env = e; tv_addr = a; tv_host = w->host + (a - w->base);
-            return (uint32_t)tv_host[0] << 8 | tv_host[1];
+            frn_tv_env = e; frn_tv_addr = a; frn_tv_host = w->host + (a - w->base);
+            return (uint32_t)frn_tv_host[0] << 8 | frn_tv_host[1];
         }
     }
     return frn_ld16(e, a);
+}
+
+static inline __attribute__((always_inline)) uint32_t frn_taskvar16(CPUFRNState *e)
+{
+    uint32_t a = frn_clk_taskvar;
+    if (likely(e == frn_tv_env && a == frn_tv_addr && frn_tv_host))
+        return (uint32_t)frn_tv_host[0] << 8 | frn_tv_host[1];
+    return frn_taskvar16_slow(e);
 }
 static inline bool frn_taskvar_is_idle(uint32_t v)
 {

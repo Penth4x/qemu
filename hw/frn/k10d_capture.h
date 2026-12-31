@@ -28,8 +28,13 @@ void k10d_dma_account(int engine, double ns);
 /* [STRICT SDRAM-COHERENCY]: a hardware DMA operation reads (wr = 0) or writes (wr = 1) the SDRAM
  * range [addr, addr + len); checked against the CPU's non-snooped write / read line buffers. */
 void k10d_dma_touch(uint32_t addr, uint32_t len, int wr, const char *who);
+extern long k10d_cap_lean_skip, k10d_cap_lean_owed;
 void k10d_cap_tick_lean(void);      /* FRN_JIT lean loop: skips no-op ticks between countdown expiries */
-uint32_t k10d_cap_irq_mask(void);  /* FRN_JIT: k10d_cap_irq34..47 as bits 0..7 */
+extern uint32_t k10d_cap_irq_cached; /* event-driven cached k10d_cap_irq34..44 mask (bits 0..6) */
+static inline uint32_t k10d_cap_irq_mask(void)
+{
+    return k10d_cap_irq_cached;
+}
 
 /* MMIO intercepts for 0x40000000..0x400fffff (outside 0x4002/0x4006/0x400f) */
 int  k10d_cap_read8(uint32_t a, uint32_t *v);
