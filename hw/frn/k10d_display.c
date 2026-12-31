@@ -104,13 +104,22 @@ static int osd_strict(void)   /* UNCONDITIONAL (d361): the Layer-B alpha-bit0 bl
 static unsigned g_osd_compose_n;
 static int g_osd_blink_logged;
 
-/* compose the visible screen (layer A, layer B blended by its alpha plane) into rows of 0x00RRGGBB */
-static void k10d_compose(uint8_t *dst, int stride)
+/* compose the visible screen (layer A, layer B blended by its alpha plane) into rows of 0x00RRGGBB.
+ * incremental (the live window only, which keeps its frame between calls): rows whose source bytes -- both layers'
+ * Y and chroma and the alpha plane -- and whose global state are unchanged since the previous call keep what dst
+ * already holds, so a mostly static screen costs a compare per row instead of a colour conversion per pixel. Rows
+ * with blinking overlay pixels are composed every time (the blink phase alternates per call). FRN_FRAMES composes
+ * in full. */
+static void k10d_compose_inc(uint8_t *dst, int stride, bool incremental);
+static void k10d_compose(uint8_t *dst, int stride) { k10d_compose_inc(dst, stride, false); }
+static bool k10d_inc_valid;
+static void k10d_compose_inc(uint8_t *dst, int stride, bool incremental)
 {
     /* Respect OSDC timing generator enable (0x40040004 bit 14, lcd_timing_enable/disable_output) */
     uint16_t timing = rd16(0x40040004);
     if ((timing & 0x4000u) == 0) {
         k10d_blank(dst, stride);
+        if (incremental) k10d_inc_valid = false;
         return;
     }
 
@@ -125,6 +134,7 @@ static void k10d_compose(uint8_t *dst, int stride)
         uint8_t port4 = rd8(0x50000104);
         if (!k10d_lcd_panel_is_on() || !(port3 & 0x04u) || (port4 & 0x01u)) {
             k10d_blank(dst, stride);
+            if (incremental) k10d_inc_valid = false;
             return;
         }
         bright_delta = k10d_lcd_brightness_offset() * 6;
@@ -136,6 +146,7 @@ static void k10d_compose(uint8_t *dst, int stride)
     { static int _d=0; if(getenv("FRN_LCD_DBG") && (_d++ & 0x3f)==0) fprintf(stderr,"[lcd] t04=%04x latch=%04x 300=%04x 320=%04x 308=%08x(base_a=%08x) 328=%08x(base_b=%08x) 334=%08x panel=%d br=%d\n",timing,latch,rd16(0x40040300),rd16(0x40040320),rd32(0x40040308),base_a,rd32(0x40040328),base_b,rd32(0x40040334),k10d_lcd_panel_is_on(),k10d_lcd_brightness_offset()); }
     if (!base_a && !base_b) {
         k10d_blank(dst, stride);
+        if (incremental) k10d_inc_valid = false;
         return;
     }
     if (base_a) address_space_read(&address_space_memory, 0x80000000u | base_a, MEMTXATTRS_UNSPECIFIED, frame_a, FRAME);
@@ -146,8 +157,23 @@ static void k10d_compose(uint8_t *dst, int stride)
     else memset(alpha_b, base_b ? 0xff : 0, sizeof alpha_b);
     g_osd_compose_n++;   /* per-frame phase for the [STRICT OSD-BLINK] alpha-bit0 blink model */
     int blink_px = 0;    /* Layer B pixels with the blink bit set this frame */
+    static uint8_t prev_a[FRAME], prev_b[FRAME], prev_al[(W / 2) * H], row_blinks[H];
+    static uint32_t prev_key[7];
+    uint32_t key[7] = { timing, latch, (uint32_t)bright_delta, base_a, base_b, base_al, (uint32_t)osd_strict() };
+    bool full = !incremental || !k10d_inc_valid || memcmp(key, prev_key, sizeof key);
     for (int y = 0; y < H; y++) {
         uint32_t *row = (uint32_t *)(dst + y * stride);
+        if (!full && !row_blinks[y]) {
+            int cy = (y / 2) * (W / 2);
+            if (!memcmp(frame_a + y * W, prev_a + y * W, W) && !memcmp(frame_b + y * W, prev_b + y * W, W) &&
+                !memcmp(frame_a + CB_OFF + cy, prev_a + CB_OFF + cy, W / 2) &&
+                !memcmp(frame_a + CR_OFF + cy, prev_a + CR_OFF + cy, W / 2) &&
+                !memcmp(frame_b + CB_OFF + cy, prev_b + CB_OFF + cy, W / 2) &&
+                !memcmp(frame_b + CR_OFF + cy, prev_b + CR_OFF + cy, W / 2) &&
+                !memcmp(alpha_b + y * (W / 2), prev_al + y * (W / 2), W / 2))
+                continue;
+        }
+        int blink_before = blink_px;
         for (int x = 0; x < W; x++) {
             int c = (y / 2) * (W / 2) + x / 2;
             uint32_t pa = base_a ? yuv2rgb(frame_a[y * W + x], frame_a[CB_OFF + c], frame_a[CR_OFF + c]) : 0;
@@ -181,6 +207,11 @@ static void k10d_compose(uint8_t *dst, int stride)
             }
             row[x] = px;
         }
+        row_blinks[y] = blink_px != blink_before;
+    }
+    if (incremental) {
+        memcpy(prev_a, frame_a, FRAME); memcpy(prev_b, frame_b, FRAME); memcpy(prev_al, alpha_b, sizeof prev_al);
+        memcpy(prev_key, key, sizeof key); k10d_inc_valid = true;
     }
     /* Stock blinks small warning icons on purpose (battery / card / AF, odd nibble 0xF; Keel d362), so a
      * single blinking pixel is normal. The d361 bug set the whole Layer B to blink; report only when
@@ -384,7 +415,7 @@ static bool k10d_display_update(void *opaque)
     /* Compose into a private frame and hand the window only the rows that changed: most refreshes change nothing,
      * and then the display front end (SDL) neither copies nor redraws, so the refresh holds the main lock briefly. */
     static uint32_t frame[W * (H + PANEL_H)];
-    k10d_compose((uint8_t *)frame, W * 4);
+    k10d_compose_inc((uint8_t *)frame, W * 4, true);
     k10d_draw_panel((uint8_t *)frame, W * 4);
     DisplaySurface *s = qemu_console_surface(con);
     uint8_t *dst = surface_data(s);

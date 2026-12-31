@@ -2271,6 +2271,17 @@ static inline uint32_t frn_taskvar16(CPUFRNState *e)
     uint32_t a = frn_clk_taskvar;
     if (e->onchip_host && e->onchip_size >= 2 && a <= e->onchip_size - 2)
         return (uint32_t)e->onchip_host[a] << 8 | e->onchip_host[a + 1];
+    /* in a plain-RAM window (the K10D's work RAM): resolve the window once instead of walking e->win[] on every
+     * instruction; windows are installed once, at machine init. Flash windows (ROMD can switch off) are not cached. */
+    static CPUFRNState *tv_env; static uint32_t tv_addr; static const uint8_t *tv_host;
+    if (e == tv_env && a == tv_addr && tv_host) return (uint32_t)tv_host[0] << 8 | tv_host[1];
+    for (int i = 0; i < e->nwin; i++) {
+        const FrnMemWindow *w = &e->win[i];
+        if (a - w->base <= w->span - 2 && w->host && !w->romd && a - w->base + 2 <= w->size) {
+            tv_env = e; tv_addr = a; tv_host = w->host + (a - w->base);
+            return (uint32_t)tv_host[0] << 8 | tv_host[1];
+        }
+    }
     return frn_ld16(e, a);
 }
 static inline bool frn_taskvar_is_idle(uint32_t v)
