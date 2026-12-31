@@ -379,10 +379,23 @@ static bool k10d_display_update(void *opaque)
 #ifdef __EMSCRIPTEN__
     k10d_web_key_drain();
 #endif
+    /* Compose into a private frame and hand the window only the rows that changed: most refreshes change nothing,
+     * and then the display front end (SDL) neither copies nor redraws, so the refresh holds the main lock briefly. */
+    static uint32_t frame[W * (H + PANEL_H)];
+    k10d_compose((uint8_t *)frame, W * 4);
+    k10d_draw_panel((uint8_t *)frame, W * 4);
     DisplaySurface *s = qemu_console_surface(con);
-    k10d_compose(surface_data(s), surface_stride(s));
-    k10d_draw_panel(surface_data(s), surface_stride(s));
-    qemu_console_update_full(con);
+    uint8_t *dst = surface_data(s);
+    int stride = surface_stride(s), y0 = -1, y1 = -1;
+    for (int y = 0; y < H + PANEL_H; y++) {
+        uint32_t *row = (uint32_t *)(dst + (size_t)y * stride);
+        if (memcmp(row, frame + y * W, W * 4)) {
+            memcpy(row, frame + y * W, W * 4);
+            if (y0 < 0) y0 = y;
+            y1 = y;
+        }
+    }
+    if (y0 >= 0) qemu_console_update(con, 0, y0, W, y1 - y0 + 1);
     return true;
 }
 
