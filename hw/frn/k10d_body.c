@@ -48,6 +48,9 @@ static uint16_t brd_ee_out;
 static uint8_t brd_ee_do = 1;
 static uint8_t brd_asic[16], brd_asic_reg, brd_sw_row[3] = { 0xff, 0xff, 0xff };
 static bool brd_k100d_mode;
+static bool k10d_lens_on = true;             /* K10D default: Tamron 28-80mm KAF lens mounted (FRN_LENS=none disables) */
+static int k10d_lens_zoom = 1;               /* 0=28mm, 1=50mm (default 52.5mm), 2=80mm */
+static inline bool brd_af_active(void) { return brd_k100d_mode || k10d_lens_on; }
 static bool k100d_flash_up;                  /* built-in flash head popped up -> ASIC reg 1 bit 5 (FLPOP) LOW */
 static bool k100d_adc2_override;             /* user set FRN_COMPANION_ADC=2:... */
 static uint32_t k100d_flash_cap_q8 = 0xa000; /* 8.8 flash capacitor ADC level (thresholds 0xbb/0xc4/0xcd) */
@@ -79,12 +82,13 @@ static uint8_t brd_af_xfer(void *opaque, uint8_t tx)
     return 0xff;
 }
 
-/* K100D SAFOX VIII AF module on UART 2 (0x70, CS = P2.3 low, 0xd0908 cmd / 0xd09e4 4-byte status):
- * Integration completion (P5.7 low) is driven by ASIC reg 0x0e (0xd0a96), not by UART 2 command bytes.
- * 0xd09e4 reads 4 status bytes into 0x3cf00..0x3cf03 (0xeee4fc40 = all 18 lines done, bit 0 error = 0). */
+/* K10D/K100D SAFOX VIII AF module on UART 2 (0x70, CS = P2.3 low, 4-byte status into 0x3cf00..0x3cf03):
+ * Integration completion (P5.7 low) is driven by ASIC reg 0x0e, not by UART 2 command bytes.
+ * 0xeee4fc40 = all 18 lines done (K10D shutter_mirror_ops_6.c mask -0x111b03c0, K100D 0xd09e4), bit 0 error = 0. */
 uint8_t k100d_af_uart_xfer(void *opaque, uint8_t tx)
 {
     static const uint8_t status[4] = { 0xee, 0xe4, 0xfc, 0x40 };
+    if (!brd_af_active()) return 0xff;
     return (tx == 0xff && k100d_af_rx_idx < 4) ? status[k100d_af_rx_idx++] : 0xff;
 }
 
@@ -123,9 +127,10 @@ static inline __attribute__((always_inline)) void brd_cam_tick(void)
     static long per = -1;
     if (per < 0) { const char *e = getenv("FRN_COMPANION_CAM_PHI"); per = e && atol(e) > 0 ? atol(e) : 300; }
     uint8_t drive = (frn_mcu_io[0x05] | ~frn_mcu_io[0x405]) & 0x18;            /* undriven pins float high */
-    /* K100D multiplexes Port 5 bits 4-3 via Port F bits 4-3: 01 = mirror/charge cam (0xebbf0),
-     * 00 = AF lens motor (0xccb88 / 0xcccc2). */
-    if (brd_k100d_mode && (frn_mcu_io[0x0f] & frn_mcu_io[0x40f] & 0x18) != 0x08) drive = 0;
+    /* K10D and K100D both multiplex Port 5 bits 4-3 via Port F bits 4-3: 01 = mirror/charge cam
+     * (K10D motor_eeprom_ops_5.c:838, K100D 0xebbf0), 00 = AF lens motor (K10D shutter_mirror_ops_2.c:343,
+     * K100D 0xccb88 / 0xcccc2). */
+    if (brd_af_active() && (frn_mcu_io[0x0f] & frn_mcu_io[0x40f] & 0x18) != 0x08) drive = 0;
     if (drive == 0x10)
         for (brd_cam_acc += frn_mcu_cpi; brd_cam_acc >= (uint32_t)per; brd_cam_acc -= per)
             if (++brd_cam_pos >= 360) brd_cam_pos = 0;
@@ -271,8 +276,8 @@ static void brd_port_written(uint32_t a)
             if (r == 0x0e) { brd_af_busy = 40; brd_af_ready = false; }
             if (r == 0x07) {
                 brd_beeper(brd_asic[7] & (brd_k100d_mode ? 0x03 : 0x01));
-                if (brd_k100d_mode && (brd_asic[7] & 0xf0u) == 0xe0u && (brd_asic7_prev & 0xf0u) != 0xe0u)
-                    k100d_lens_idx = 0;      /* K100D KAF lens CS asserted (0xdfbcc: ASIC 7 hi 0xf0 -> 0xe0) */
+                if (brd_af_active() && (brd_asic[7] & 0xf0u) == 0xe0u && (brd_asic7_prev & 0xf0u) != 0xe0u)
+                    k100d_lens_idx = 0;      /* KAF lens CS asserted (ASIC 7 hi 0xf0 -> 0xe0) */
                 brd_asic7_prev = brd_asic[7];
             }
             if (brd_k100d_mode && r == 0x09) {
@@ -397,11 +402,23 @@ static void k100d_eeprom_defaults(void)
 
 static void brd_init(void)
 {
+    k10d_lens_on = true;
+    k10d_lens_zoom = 1;
+    const char *lens_env = getenv("FRN_LENS");
+    if (lens_env && *lens_env) {
+        if (!strcmp(lens_env, "none") || !strcmp(lens_env, "0") || !strcmp(lens_env, "off"))
+            k10d_lens_on = false;
+        else if (!strcmp(lens_env, "28") || !strcmp(lens_env, "28mm"))
+            k10d_lens_zoom = 0;
+        else if (!strcmp(lens_env, "80") || !strcmp(lens_env, "80mm"))
+            k10d_lens_zoom = 2;
+    }
     /* input pins idle high (pull-ups); port 1 bit 2 low = power switch ON; port 5 bits 0-2 are the
      * main CPU's request/power/busy lines (low until it drives them) */
     memset(brd_pin_in, 0xff, sizeof(brd_pin_in));
     brd_pin_in[1] = 0xfb & brd_slot_mask();
     if (brd_k100d_mode) brd_pin_in[3] &= ~0x40;                /* K100D charge cam idle 0 (0xe49fe / 0xede28) */
+    else if (k10d_lens_on) brd_pin_in[3] = (brd_pin_in[3] | 0x10) & ~0x80;  /* K10D KAF contacts b1=1, b2=0 */
     brd_pin_in[5] &= ~0x07;
     /* FRN_COMPANION_PINS=port:value,... overrides input pin levels (hex port 0-F, byte value) */
     for (const char *e = getenv("FRN_COMPANION_PINS"); e && *e; ) {
@@ -420,6 +437,10 @@ static void brd_init(void)
         brd_asic[9] &= ~0xfcu;                                 /* K100D: AF-point LEDs off at reset (keep bit 1 = 1) */
     } else {
         brd_asic[3] &= ~0x90;                                  /* K10D: power OK + AC */
+        if (k10d_lens_on) {
+            brd_asic[2] &= ~0x20;                              /* K10D KAF aperture ring in 'A' position (0x3c129.b0 = 0) */
+            brd_asic[4] = (brd_asic[4] & ~0x70) | 0x30;        /* K10D KAF contacts b6..4 = 0x30 -> 0x3c129 = 0x32 */
+        }
     }
     /* FRN_COMPANION_ASIC=reg:value,... overrides initial ASIC register values (hex reg 0-F, byte value) */
     for (const char *e = getenv("FRN_COMPANION_ASIC"); e && *e; ) {
@@ -432,7 +453,7 @@ static void brd_init(void)
     brd_asic7_prev = brd_asic[7];
     brd_asic9_prev = brd_asic[9];
     brd_asicb_prev = brd_asic[0x0b];
-    if (brd_k100d_mode) k100d_eeprom_defaults();
+    if (brd_af_active()) k100d_eeprom_defaults();
     brd_eeprom[0x3e0] = brd_eeprom[0x3e1] = brd_eeprom[0x3e2] = 0x0505;
     const char *e = getenv("FRN_COMPANION_EEPROM");
     FILE *f = e ? fopen(e, "rb") : NULL;
@@ -626,16 +647,31 @@ static uint8_t lcd_xfer(void *opaque, uint8_t tx)
     static int log = -1;
     if (log < 0) log = getenv("FRN_LCDLOG") ? 1 : 0;
     if (!lcd_sel) {
-        if (brd_k100d_mode && (brd_asic[7] & 0xf0u) == 0xe0u) {
-            /* Emulated 50 mm KAF lens reply using the K100D companion ROM's own built-in 16-byte KAF
-             * reference packet (0xe022a..0xe027a), NOT data read from a physical lens:
-             * 0x18 header (2-of-5 popcount=2, classic KAF 0x0008), 0x41 (non-KAF2), 0xfb trailer (2-of-3). */
-            static const uint8_t kaf_rom[19] = {
-                0x18, 0xd4, 0x2d, 0xb5, 0x86, 0x03, 0x4f, 0x41,
-                0x51, 0x28, 0x89, 0x3c, 0x01, 0x11, 0xa6, 0xfb,
-                0x00, 0x00, 0x00,
+        if (brd_af_active() && (brd_asic[7] & 0xf0u) == 0xe0u) {
+            if (brd_k100d_mode) {
+                /* Emulated 50 mm KAF lens reply using the K100D companion ROM's own built-in 16-byte KAF
+                 * reference packet (0xe022a..0xe027a), NOT data read from a physical lens:
+                 * 0x18 header (2-of-5 popcount=2, classic KAF 0x0008), 0x41 (non-KAF2), 0xfb trailer (2-of-3). */
+                static const uint8_t kaf_rom[19] = {
+                    0x18, 0xd4, 0x2d, 0xb5, 0x86, 0x03, 0x4f, 0x41,
+                    0x51, 0x28, 0x89, 0x3c, 0x01, 0x11, 0xa6, 0xfb,
+                    0x00, 0x00, 0x00,
+                };
+                return k100d_lens_idx < (int)sizeof(kaf_rom) ? kaf_rom[k100d_lens_idx++] : 0xff;
+            }
+            /* Real KAF packets captured via CPUCOM cmd 0x60 from physical K10D Body #1 (38BA18BB)
+             * with a Tamron AF 28-80mm f/3.5-5.6 mounted (lens_id 0x83, contacts 0x32, word8 53):
+             *   [0] 28.1 mm (inf), [1] 52.5 mm (inf, default), [2] 80.0 mm. */
+            static const uint8_t tamron_kaf[3][19] = {
+                { 0x28, 0x94, 0x43, 0x5e, 0xa3, 0x86, 0x95, 0x51,
+                  0xb4, 0x78, 0x72, 0x44, 0x01, 0x39, 0x52, 0x03, 0xff, 0xff, 0xff },
+                { 0x28, 0x94, 0x43, 0x81, 0x84, 0x66, 0x90, 0x51,
+                  0x55, 0x9a, 0x69, 0x34, 0x01, 0x46, 0x63, 0xfb, 0xff, 0xff, 0xff },
+                { 0x28, 0x94, 0x46, 0xfc, 0x72, 0x26, 0xee, 0x51,
+                  0x81, 0xab, 0x60, 0x28, 0x01, 0x51, 0x63, 0xfb, 0xff, 0xff, 0xff },
             };
-            return k100d_lens_idx < (int)sizeof(kaf_rom) ? kaf_rom[k100d_lens_idx++] : 0xff;
+            const uint8_t *pkt = tamron_kaf[k10d_lens_zoom];
+            return k100d_lens_idx < 19 ? pkt[k100d_lens_idx++] : 0xff;
         }
         return 0xff;
     }
@@ -784,7 +820,7 @@ static inline uint8_t k100d_ee_byte(unsigned off)
  * FRN_AF_DEFOCUS=<signed_steps> overrides the initial lens position (0 = in focus, <0 = back-focus). */
 static int k100d_af_pos = 512;
 static int k100d_af_target;
-static int k100d_af_gain_q8 = 1;    /* 1/256 px per encoder step (~256 steps/px, matching 50 mm KAF ROM 0x451/4px) */
+static int k10d_af_slack = -1;      /* barrel coupling slack position in [0, backlash]; -1 = engaged on first move */
 static uint32_t k100d_af_acc;
 
 static uint16_t k100d_bar_sample(int x_q8)
@@ -830,7 +866,12 @@ static uint16_t k100d_safox_adc(void)
         else if (tmr < b_start && tmr >= b_start - len) { idx = b_start - 1 - tmr; half = 1; }
     }
     if (idx < 0) return 0x380;                                 /* dark reference / guard band */
-    int defocus_q8 = (k100d_af_pos - k100d_af_target) * k100d_af_gain_q8;
+    /* Lens focus-screw sensitivity (encoder steps per SAFOX pixel of defocus), matching each mounted
+     * lens's KAF ROM K-value: K100D 50 mm ROM = 256 steps/px; Body #1 Tamron AF 28-80mm = 356 (28.1 mm),
+     * 184 (52.5 mm), 95 (80.0 mm) from Body #1's KAF packets. */
+    static const int tamron_steps_per_px[3] = { 356, 184, 95 };
+    int steps_per_px = brd_k100d_mode ? 256 : tamron_steps_per_px[k10d_lens_zoom];
+    int defocus_q8 = ((k100d_af_pos - k100d_af_target) * 256) / steps_per_px;
     if (defocus_q8 > 10 * 256) defocus_q8 = 10 * 256;
     if (defocus_q8 < -10 * 256) defocus_q8 = -10 * 256;
     /* Per 0xfb12c (20-window A/B pointer table): lines 0..2 clock out A then B (B = A + 232 B),
@@ -856,7 +897,8 @@ static inline void k100d_af_motor_tick(void)
             idle_phi += frn_mcu_cpi;
             if (idle_phi >= 200000u) {                         /* >12 ms idle -> end of move (past PWM brake/coast) */
                 if (af_log) {
-                    fprintf(stderr, "[k100d-af] stop  pulses=%d pos=%d err=%d\n",
+                    fprintf(stderr, "[%s] stop  pulses=%d pos=%d err=%d\n",
+                            brd_k100d_mode ? "k100d-af" : "k10d-af",
                             run_pulses, k100d_af_pos, k100d_af_pos - k100d_af_target);
                 }
                 active_dir = 0;
@@ -867,22 +909,54 @@ static inline void k100d_af_motor_tick(void)
         return;
     }
     idle_phi = 0;
+    /* KAF packet byte 1 bit 6 (0x3c101 & 0x40) encodes the lens's mechanical screwdrive direction
+     * (K10D shutter_mirror_ops_2.c:340): 1 = standard (K100D ROM 0xd4), 0 = reversed (Body #1 Tamron 0x94). */
     int dir = (drive == 0x08) ? -1 : +1;
+    if (!brd_k100d_mode) dir = -dir;
     if (dir != active_dir) {
         if (af_log && run_pulses) {
-            fprintf(stderr, "[k100d-af] stop  pulses=%d pos=%d err=%d\n",
+            fprintf(stderr, "[%s] stop  pulses=%d pos=%d err=%d\n",
+                    brd_k100d_mode ? "k100d-af" : "k10d-af",
                     run_pulses, k100d_af_pos, k100d_af_pos - k100d_af_target);
         }
         active_dir = dir;
         run_pulses = 0;
     }
-    static const uint32_t af_step_phi = 8000;                  /* 250 FRT1 ticks (~0.48 ms/pulse @ 16.5 MHz) */
+    /* Screw-drive barrel backlash (encoder pulses absorbed before the focus barrel engages after a
+     * drive-direction reversal), taken directly from K10D's own backlash formula in
+     * shutter_mirror_ops_4.c:337 (0x000cdc12):
+     *   N = (ee[0x3f2c0] + (kaf[7] & 0x0f) * 4) * ee16[0x3f2c8] >> 8
+     * For Body #1's EEPROM (0x3f2c0=0x0a body gearbox, 0x3f2c8=0x0200 encoder scale) and Body #1's
+     * Tamron AF 28-80mm KAF packet byte 7 (0x51 -> low nibble 1 * 4 = 4), N = (10 + 4) * 2 = 28 pulses.
+     * Note: N is the firmware's estimate from EEPROM + KAF pkt[7], not a direct mechanical measurement
+     * of the physical Tamron's lash (worth measuring on Body #1).  Without this deadband, any slight
+     * reversal (e.g. 28 mm) turns the firmware's 28-pulse backlash take-up into real optical motion
+     * and creates a limit cycle. */
+    int backlash = 0;
+    if (!brd_k100d_mode) {
+        int scale = (k100d_ee_byte(0x6c8) << 8) | k100d_ee_byte(0x6c9);
+        int base = k100d_ee_byte(0x6c0) + (0x51 & 0x0f) * 4;   /* Body #1 Tamron KAF pkt[7] = 0x51 */
+        backlash = scale ? ((base * scale) >> 8) : base;
+    }
+    static const uint32_t af_step_phi = 8000;                  /* ~0.48 ms/pulse @ 16.5 MHz */
     for (k100d_af_acc += frn_mcu_cpi; k100d_af_acc >= af_step_phi; k100d_af_acc -= af_step_phi) {
         if (af_log && run_pulses == 0) {
-            fprintf(stderr, "[k100d-af] start drive=0x%02x dir=%+d pos=%d err=%d\n",
+            fprintf(stderr, "[%s] start drive=0x%02x dir=%+d pos=%d err=%d\n",
+                    brd_k100d_mode ? "k100d-af" : "k10d-af",
                     drive, dir, k100d_af_pos, k100d_af_pos - k100d_af_target);
         }
-        k100d_af_pos += dir;
+        if (backlash > 0) {
+            if (k10d_af_slack < 0) k10d_af_slack = (dir > 0) ? backlash : 0;
+            if (dir > 0) {
+                if (k10d_af_slack < backlash) k10d_af_slack++;
+                else k100d_af_pos++;
+            } else {
+                if (k10d_af_slack > 0) k10d_af_slack--;
+                else k100d_af_pos--;
+            }
+        } else {
+            k100d_af_pos += dir;
+        }
         run_pulses++;
         frn_mcu_af_pulse();
     }
@@ -891,8 +965,8 @@ static inline void k100d_af_motor_tick(void)
 /* the A/D inputs: FRN_COMPANION_ADC=ch:value,... (10-bit), else 0x300 (channel 1: 0x080) */
 static uint16_t k10d_adc(int ch)
 {
-    if (brd_k100d_mode && (ch & 15) == 1 && (frn_mcu_io[0x79] & 0x0cu) == 0x04u)
-        return k100d_safox_adc();                              /* K100D SAFOX VIII external pixel-clock readout */
+    if (brd_af_active() && (ch & 15) == 1 && (frn_mcu_io[0x79] & 0x0cu) == 0x04u)
+        return k100d_safox_adc();                              /* SAFOX VIII external pixel-clock readout */
     if (brd_k100d_mode && (ch & 15) == 2 && !k100d_adc2_override)
         return (uint16_t)(k100d_flash_cap_q8 >> 8);            /* K100D flash cap 8-bit voltage (0xdaf44) */
     return k10d_adc_in[ch & 15];
@@ -901,6 +975,7 @@ static uint16_t k10d_adc(int ch)
 static void k10d_body_init(void)
 {
     brd_init();
+    k10d_af_slack = -1;
     const char *df = getenv("FRN_AF_DEFOCUS");
     if (df) k100d_af_pos = atoi(df);
     for (int i = 0; i < 16; i++) k10d_adc_in[i] = 0x300;
@@ -951,8 +1026,8 @@ static void k10d_body_tick(void)
 {
     brd_key_tick();
     brd_cam_tick();
+    if (brd_af_active()) k100d_af_motor_tick();
     if (brd_k100d_mode) {
-        k100d_af_motor_tick();
         /* K100D flash capacitor charger: Port B bit 1 output HIGH (0xdb020) ramps ADC ch 2 toward full
          * (0xd8 > ROM default full threshold 0xcd at 0xe28c0) in ~110 ms (~900k companion ticks). */
         if ((frn_mcu_io[0x0b] & frn_mcu_io[0x40b] & 0x02) && k100d_flash_cap_q8 < 0xd800) {
@@ -972,8 +1047,9 @@ static const FrnMcuBody k10d_body = {
     .adc_in = k10d_adc,
     .tick = k10d_body_tick,
     .uart = {
-        [0] = { .xfer = lcd_xfer },        /* the top-LCD driver */
-        [1] = { .xfer = brd_af_xfer },     /* the AF module */
+        [0] = { .xfer = lcd_xfer },        /* the top-LCD driver + KAF lens */
+        [1] = { .xfer = brd_af_xfer },     /* UART1 */
+        [2] = { .xfer = k100d_af_uart_xfer }, /* SAFOX VIII UART2 (0x70) */
         [3] = { .xfer = lk_xfer },         /* the link to the main CPU */
     },
 };

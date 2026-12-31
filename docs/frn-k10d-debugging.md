@@ -100,6 +100,7 @@ and the emulator exits with status 0 — treat an unexpected exit 0 as a crash, 
 | `FRN_TRACE_CALLS`, `FRN_TRACE_IRQ`, `FRN_CALL*` | text call / IRQ logs |
 | `FRN_SNAP*`, `FRN_TCB_DUMP*`, `FRN_DUMP_*`, `FRN_FB_DUMP` | state dumps (memory ranges, RTOS TCBs, companion registry, framebuffer) |
 | `FRN_SPI_*`, `FRN_CPUCOM_*`, `FRN_DSP_*`, `FRN_IMG_*`, `FRN_SD*`, `FRN_P67*` | device-model logging and overrides (companion CPU, DSP, image processor, SD card, body controller) |
+| `FRN_LENS`, `FRN_AF_DEFOCUS`, `FRN_AF_LOG` | K10D KAF lens (`50mm` default / `28mm` / `80mm` from Body #1 Tamron AF 28–80mm, or `none` for body-only), initial AF focus error in encoder steps (default `+512`), and AF motor start/stop log |
 | `FRN_POKE*`, `FRN_WAKE*`, `FRN_SETFLG`, `FRN_FORCE`, `FRN_STEER*` | experimental state injection — not for comparisons with stock |
 
 The effect trace plus state-triggered input supersede these for finding where a recompile diverges.
