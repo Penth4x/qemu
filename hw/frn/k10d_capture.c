@@ -38,6 +38,7 @@ static void (*cap_st8)(uint32_t, uint8_t);
 static uint8_t *sraw_buf = NULL;
 static size_t sraw_len = 0;
 static int sraw_loaded = 0;
+static int sraw_shift = 0; /* per-file right-shift for 14-bit (2) / 16-bit (4) u16 LE inputs */
 
 /* Sparse 64 KiB register banks for Milbeaut M-4 capture/develop/codec blocks */
 #define CAP_BANK_SIZE 0x10000u
@@ -156,7 +157,13 @@ static void cap_load_sraw_once(void)
         sraw_buf = g_malloc((size_t)sz);
         if (fread(sraw_buf, 1, (size_t)sz, f) == (size_t)sz) {
             sraw_len = (size_t)sz;
-            fprintf(stderr, "[cap] loaded FRN_SRAW %s (%zu bytes)\n", p, sraw_len);
+            uint16_t max_u16 = 0;
+            for (size_t i = 0; i + 1u < sraw_len; i += 2u) {
+                uint16_t v = (uint16_t)(sraw_buf[i] | ((uint16_t)sraw_buf[i + 1u] << 8));
+                if (v > max_u16) max_u16 = v;
+            }
+            sraw_shift = (max_u16 > 16383u) ? 4 : (max_u16 > 4095u) ? 2 : 0;
+            fprintf(stderr, "[cap] loaded FRN_SRAW %s (%zu bytes, u16_shift=%d)\n", p, sraw_len, sraw_shift);
         } else {
             g_free(sraw_buf);
             sraw_buf = NULL;
@@ -234,8 +241,7 @@ void frn_sraw_row_u16(uint32_t y, uint32_t w, uint32_t h, uint16_t *out)
         const uint8_t *src = sraw_buf + (size_t)y * w * 2u;
         for (uint32_t x = 0; x < w; x++) {
             uint16_t p = (uint16_t)(src[x * 2u] | ((uint16_t)src[x * 2u + 1u] << 8));
-            if (p > 4095u) p >>= 2;
-            out[x] = p;
+            out[x] = (uint16_t)(p >> sraw_shift);
         }
         return;
     }
@@ -249,22 +255,24 @@ void frn_sraw_row_u16(uint32_t y, uint32_t w, uint32_t h, uint16_t *out)
         return;
     }
     if (sraw_buf && (sraw_len == k_u16 || sraw_len == k_p12)) {
-        uint32_t sy = ((y * kh / h) & ~1u) | (y & 1u);
-        if (sy >= kh) sy -= 2u;
+        /* K10D 3936x2624 raw carries OB/clamp columns at x>=3896 and dark OB rows at y>=2616;
+         * resample from the active 3896x2616 region only, preserving RGGB Bayer phase. */
+        const uint32_t kaw = 3896u, kah = 2616u;
+        uint32_t sy = ((y * kah / h) & ~1u) | (y & 1u);
+        if (sy >= kah) sy -= 2u;
         if (sraw_len == k_u16) {
             const uint8_t *src = sraw_buf + (size_t)sy * kw * 2u;
             for (uint32_t x = 0; x < w; x++) {
-                uint32_t sx = ((x * kw / w) & ~1u) | (x & 1u);
-                if (sx >= kw) sx -= 2u;
+                uint32_t sx = ((x * kaw / w) & ~1u) | (x & 1u);
+                if (sx >= kaw) sx -= 2u;
                 uint16_t p = (uint16_t)(src[sx * 2u] | ((uint16_t)src[sx * 2u + 1u] << 8));
-                if (p > 4095u) p >>= 2;
-                out[x] = p;
+                out[x] = (uint16_t)(p >> sraw_shift);
             }
         } else {
             const uint8_t *src = sraw_buf + (size_t)sy * k_p12_str;
             for (uint32_t x = 0; x < w; x++) {
-                uint32_t sx = ((x * kw / w) & ~1u) | (x & 1u);
-                if (sx >= kw) sx -= 2u;
+                uint32_t sx = ((x * kaw / w) & ~1u) | (x & 1u);
+                if (sx >= kaw) sx -= 2u;
                 uint32_t o = (sx >> 1) * 3u;
                 out[x] = (sx & 1u) == 0
                     ? (uint16_t)(((uint16_t)src[o] << 4) | (src[o + 1u] >> 4))
@@ -315,10 +323,8 @@ static void cap_deint_exec(void)
         } else if (use_u16_sraw) {
             const uint8_t *src = sraw_buf + (size_t)y * w * 2u;
             for (uint32_t x = 0; x + 1 < w; x += 2) {
-                uint16_t p0 = (uint16_t)(src[x * 2] | (src[x * 2 + 1] << 8));
-                uint16_t p1 = (uint16_t)(src[x * 2 + 2] | (src[x * 2 + 3] << 8));
-                if (p0 > 4095u) p0 >>= 2;
-                if (p1 > 4095u) p1 >>= 2;
+                uint16_t p0 = (uint16_t)(src[x * 2] | (src[x * 2 + 1] << 8)) >> sraw_shift;
+                uint16_t p1 = (uint16_t)(src[x * 2 + 2] | (src[x * 2 + 3] << 8)) >> sraw_shift;
                 uint32_t o = (x >> 1) * 3u;
                 row[o]     = (uint8_t)(p0 >> 4);
                 row[o + 1] = (uint8_t)(((p0 & 0xfu) << 4) | (p1 >> 8));
