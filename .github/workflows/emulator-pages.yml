@@ -1,0 +1,89 @@
+# Build the browser emulator (qemu-system-frn for WebAssembly, contrib/k10d-web) and deploy it to GitHub Pages.
+# The page asks for the camera (K10D / K100D) and the user's own firmware file, which never leaves the browser:
+# no Pentax firmware is built in or hosted. Goes in .github/workflows/ on frn-publish; needs Settings -> Pages ->
+# Source: GitHub Actions.
+name: emulator-pages
+
+on:
+  push:
+    branches: [frn-publish]
+    paths: ['hw/frn/**', 'target/frn/**', 'contrib/k10d-web/**', '.github/workflows/emulator-pages.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: emulator-pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      EMSDK_DIR: ${{ github.workspace }}/emsdk
+      WASM_DEPS: ${{ github.workspace }}/wasm64-deps
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          submodules: false
+
+      - name: Host tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq meson ninja-build autoconf automake libtool pkg-config python3-venv bison flex
+
+      - name: emsdk 5.0.2
+        run: |
+          git clone -q --depth 1 https://github.com/emscripten-core/emsdk.git "$EMSDK_DIR"
+          cd "$EMSDK_DIR" && ./emsdk install 5.0.2 && ./emsdk activate 5.0.2
+
+      # zlib / libffi / pixman / glib for wasm64 take a long time: keep them until build-deps.sh changes
+      - name: Cache wasm64 dependencies
+        id: deps
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.WASM_DEPS }}/target
+          key: wasm64-deps-${{ hashFiles('contrib/k10d-web/build-deps.sh') }}-emsdk-5.0.2
+
+      - name: Build wasm64 dependencies
+        if: steps.deps.outputs.cache-hit != 'true'
+        run: bash contrib/k10d-web/build-deps.sh
+
+      - name: Expose dependency pkg-config files to emscripten
+        run: |
+          P="$EMSDK_DIR/upstream/emscripten/cache/sysroot/local/lib/pkgconfig"
+          mkdir -p "$P" && ln -sf "$WASM_DEPS"/target/lib/pkgconfig/*.pc "$P"/
+
+      - name: Build qemu-system-frn.wasm
+        run: bash contrib/k10d-web/build.sh
+
+      - name: Assemble site
+        run: |
+          mkdir -p _site
+          cp contrib/k10d-web/index.html build-wasm/qemu-system-frn.js build-wasm/qemu-system-frn.wasm _site/
+          # GitHub Pages cannot send COOP/COEP headers; coi-serviceworker (MIT) adds them after one reload.
+          # Pinned by version and SHA-256, as on the k10d-web site.
+          mkdir -p coi && (cd coi && npm pack "coi-serviceworker@0.1.7" >/dev/null && tar xzf coi-serviceworker-0.1.7.tgz \
+            && echo "d12bd536e27e39a773d7dc7adb1a1167d24002293e97ac81c995fb00cf8d4d5a  package/coi-serviceworker.js" | sha256sum -c -)
+          cp coi/package/coi-serviceworker.js _site/
+          echo "built from ${GITHUB_SHA::10} on $(date -u +%Y-%m-%d)" > _site/BUILD.txt
+          ls -la _site
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
