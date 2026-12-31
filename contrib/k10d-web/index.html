@@ -53,12 +53,14 @@ const MACHINES = {
     name: 'K10D', size: 0x840000, w: 640, h: 552, call: '_k10d_web_key',
     env: { FRN_ENTRY: '100F0000', FRN_COMPANION: '1', FRN_CAP_MODEL: '1', FRN_SD: '/sd.img', FRN_CARD_SLOT: '1', FRN_JIT: '1' },
     keys: { ArrowUp: 0, ArrowDown: 1, ArrowLeft: 2, ArrowRight: 3, Enter: 4, ',': 5, '.': 6, '[': 7, ']': 8,
-            PageUp: 9, PageDown: 10, m: 11, i: 23, v: 24, f: 25, Delete: 26 },
+            PageUp: 9, PageDown: 10, m: 11, s: 12, ' ': 27, i: 23, v: 24, f: 25, Delete: 26 },
     help: '<kbd>←↑→↓</kbd> 4-way pad · <kbd>Enter</kbd> OK · <kbd>,</kbd>/<kbd>.</kbd> front e-dial · ' +
-          '<kbd>[</kbd>/<kbd>]</kbd> rear e-dial · <kbd>PgUp</kbd>/<kbd>PgDn</kbd> mode dial · <kbd>M</kbd> MENU · ' +
+          '<kbd>[</kbd>/<kbd>]</kbd> rear e-dial · <kbd>PgUp</kbd>/<kbd>PgDn</kbd> mode dial · <kbd>S</kbd> half-press · ' +
+          '<kbd>Space</kbd> shutter (hold S) · <kbd>M</kbd> MENU · ' +
           '<kbd>I</kbd> INFO · <kbd>V</kbd> playback · <kbd>F</kbd> Fn · <kbd>Del</kbd> delete',
     pad: [['MENU', 11], ['INFO', 23], ['PLAY', 24], ['DELETE', 26], null, ['▲', 0], ['◀', 2], ['OK', 4], ['▶', 3],
-          ['▼', 1], null, ['front −', 5], ['front +', 6], ['rear −', 7], ['rear +', 8], null, ['mode ↺', 9], ['mode ↻', 10]],
+          ['▼', 1], null, ['front −', 5], ['front +', 6], ['rear −', 7], ['rear +', 8], null, ['mode ↺', 9], ['mode ↻', 10],
+          null, ['half-press', 12], ['shutter', 27, 12]],
   },
   k100d: {
     name: 'K100D', size: 0x440000, w: 320, h: 340, call: '_k100d_web_key',
@@ -72,7 +74,7 @@ const MACHINES = {
           'switches (each press moves it): <kbd>X</kbd> SR · <kbd>A</kbd> focus AF/MF · <kbd>C</kbd> card door',
     pad: [['MENU', 9], ['INFO', 14], ['PLAY', 15], ['DELETE', 16], ['Fn', 18], null, ['▲', 0], ['◀', 2], ['OK', 4],
           ['▶', 3], ['▼', 1], null, ['dial −', 5], ['dial +', 6], ['mode ↺', 7], ['mode ↻', 8], null,
-          ['half-press', 10], ['shutter', 11], ['flash', 19]],
+          ['half-press', 10], ['shutter', 11, 10], ['flash', 19]],
     /* slide switches on the body: the emulator latches them (hw/frn/k100d.c k100d_key); the page only shows where they
      * are, starting where the emulated body starts */
     switches: [{ label: 'SR', id: 20, pos: ['off', 'on'] }, { label: 'Focus', id: 21, pos: ['MF', 'AF'] },
@@ -205,8 +207,18 @@ if (M.switches) $('pad').append(document.createElement('br'));
 for (const p of M.pad) {
   if (!p) { $('pad').append(' \u00a0 '); continue; }
   const b = document.createElement('button'); b.textContent = p[0]; buttons[p[1]] = b;
-  b.addEventListener('pointerdown', (e) => { e.preventDefault(); press(p[1], true); });
-  for (const t of ['pointerup', 'pointerleave']) b.addEventListener(t, () => press(p[1], false));
+  if (p[2] !== undefined) {
+    /* the shutter: one pointer cannot hold half-press and shutter together, so this button does both -- half-press,
+     * then the full press a moment later (the camera meters / focuses in between), released in reverse order */
+    let held = false, t = 0;
+    b.addEventListener('pointerdown', (e) => { e.preventDefault(); held = true; press(p[2], true);
+      t = setTimeout(() => { if (held) press(p[1], true); }, 400); });
+    for (const ev of ['pointerup', 'pointerleave']) b.addEventListener(ev, () => { if (!held) return; held = false;
+      clearTimeout(t); press(p[1], false); press(p[2], false); });
+  } else {
+    b.addEventListener('pointerdown', (e) => { e.preventDefault(); press(p[1], true); });
+    for (const t of ['pointerup', 'pointerleave']) b.addEventListener(t, () => press(p[1], false));
+  }
   $('pad').append(b, ' ');
 }
 canvas.focus();

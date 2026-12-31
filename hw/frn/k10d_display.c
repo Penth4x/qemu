@@ -348,6 +348,7 @@ static const char *const k10d_web_keys[] = {
     "bracket_left", "bracket_right",            /* 7-8: rear e-dial -/+ */
     "pgup", "pgdn",                             /* 9-10: mode dial */
     "m", "s", "a", "e", "g", "w", "c", "d", "z", "u", "r", "x", "i", "v", "f", "delete",
+    "spc",                                      /* 27: shutter full press (needs the companion modelled) */
 };
 static uint16_t web_key_ring[64];
 static unsigned web_key_w, web_key_r;
