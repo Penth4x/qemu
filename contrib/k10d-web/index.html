@@ -52,15 +52,23 @@ const MACHINES = {
   k10d: {
     name: 'K10D', size: 0x840000, w: 640, h: 552, call: '_k10d_web_key',
     env: { FRN_ENTRY: '100F0000', FRN_COMPANION: '1', FRN_CAP_MODEL: '1', FRN_SD: '/sd.img', FRN_CARD_SLOT: '1', FRN_JIT: '1' },
+    /* every control hw/frn/k10d_display.c maps (k10d_key_apply), ids = indexes into k10d_web_keys */
     keys: { ArrowUp: 0, ArrowDown: 1, ArrowLeft: 2, ArrowRight: 3, Enter: 4, ',': 5, '.': 6, '[': 7, ']': 8,
-            PageUp: 9, PageDown: 10, m: 11, s: 12, ' ': 27, i: 23, v: 24, f: 25, Delete: 26 },
+            PageUp: 9, PageDown: 10, m: 11, s: 12, a: 13, e: 14, g: 15, w: 16, d: 18, z: 19, u: 20, r: 21,
+            i: 23, v: 24, f: 25, Delete: 26, Backspace: 26, ' ': 27, F5: 28, F6: 29 },
     help: '<kbd>←↑→↓</kbd> 4-way pad · <kbd>Enter</kbd> OK · <kbd>,</kbd>/<kbd>.</kbd> front e-dial · ' +
           '<kbd>[</kbd>/<kbd>]</kbd> rear e-dial · <kbd>PgUp</kbd>/<kbd>PgDn</kbd> mode dial · <kbd>S</kbd> half-press · ' +
-          '<kbd>Space</kbd> shutter (hold S) · <kbd>M</kbd> MENU · ' +
-          '<kbd>I</kbd> INFO · <kbd>V</kbd> playback · <kbd>F</kbd> Fn · <kbd>Del</kbd> delete',
-    pad: [['MENU', 11], ['INFO', 23], ['PLAY', 24], ['DELETE', 26], null, ['▲', 0], ['◀', 2], ['OK', 4], ['▶', 3],
-          ['▼', 1], null, ['front −', 5], ['front +', 6], ['rear −', 7], ['rear +', 8], null, ['mode ↺', 9], ['mode ↻', 10],
-          null, ['half-press', 12], ['shutter', 27, 12]],
+          '<kbd>Space</kbd> shutter (hold S) · <kbd>M</kbd> MENU · <kbd>I</kbd> INFO · <kbd>V</kbd> playback · <kbd>F</kbd> Fn · ' +
+          '<kbd>G</kbd> GREEN · <kbd>E</kbd> AE-L · <kbd>A</kbd> AF · <kbd>W</kbd> preview · <kbd>Z</kbd> AV± · ' +
+          '<kbd>R</kbd> RAW · <kbd>U</kbd> flash · <kbd>Del</kbd> delete · <kbd>F5</kbd> metering lever · ' +
+          '<kbd>F6</kbd> AF-point lever · switches below: SR, card door',
+    pad: [['MENU', 11], ['INFO', 23], ['PLAY', 24], ['Fn', 25], ['DELETE', 26], null, ['▲', 0], ['◀', 2], ['OK', 4],
+          ['▶', 3], ['▼', 1], null, ['front −', 5], ['front +', 6], ['rear −', 7], ['rear +', 8], null,
+          ['mode ↺', 9], ['mode ↻', 10], null, ['half-press', 12], ['shutter', 27, 12], ['GREEN', 15], ['AE-L', 14],
+          ['AF', 13], ['preview', 16], ['AV±', 19], ['RAW', 21], ['flash', 20], null, ['metering lever', 28],
+          ['AF-point lever', 29]],
+    /* body slide switches; the K10D model reads them as momentary keys, so a switch that is 'on' holds its key down */
+    switches: [{ label: 'SR', id: 22, pos: ['off', 'on'], hold: true }, { label: 'Card door', id: 17, pos: ['closed', 'open'], hold: true }],
   },
   k100d: {
     name: 'K100D', size: 0x440000, w: 320, h: 340, call: '_k100d_web_key',
@@ -74,7 +82,7 @@ const MACHINES = {
           'switches (each press moves it): <kbd>X</kbd> SR · <kbd>A</kbd> focus AF/MF · <kbd>C</kbd> card door',
     pad: [['MENU', 9], ['INFO', 14], ['PLAY', 15], ['DELETE', 16], ['Fn', 18], null, ['▲', 0], ['◀', 2], ['OK', 4],
           ['▶', 3], ['▼', 1], null, ['dial −', 5], ['dial +', 6], ['mode ↺', 7], ['mode ↻', 8], null,
-          ['half-press', 10], ['shutter', 11, 10], ['flash', 19]],
+          ['half-press', 10], ['shutter', 11, 10], ['AE-L', 12], ['preview', 13], ['AV±', 17], ['flash', 19]],
     /* slide switches on the body: the emulator latches them (hw/frn/k100d.c k100d_key); the page only shows where they
      * are, starting where the emulated body starts */
     switches: [{ label: 'SR', id: 20, pos: ['off', 'on'] }, { label: 'Focus', id: 21, pos: ['MF', 'AF'] },
@@ -200,7 +208,12 @@ function flipSwitch(id) { switchState[id].on = !switchState[id].on; showSwitch(i
 for (const sw of M.switches || []) {
   const b = document.createElement('button'); b.className = 'switch'; switchState[sw.id] = { b, sw, on: false }; showSwitch(sw.id);
   /* one move of the switch: the emulator toggles it on the key press */
-  b.addEventListener('click', () => { qemu[M.call](sw.id, 1); qemu[M.call](sw.id, 0); flipSwitch(sw.id); });
+  /* one move of the switch: K100D-style latching switches toggle on a key press; 'hold' switches keep the key down
+   * while they are on */
+  b.addEventListener('click', () => {
+    if (sw.hold) { flipSwitch(sw.id); qemu[M.call](sw.id, switchState[sw.id].on ? 1 : 0); }
+    else { qemu[M.call](sw.id, 1); qemu[M.call](sw.id, 0); flipSwitch(sw.id); }
+  });
   $('pad').append(b, ' ');
 }
 if (M.switches) $('pad').append(document.createElement('br'));

@@ -349,6 +349,7 @@ static const char *const k10d_web_keys[] = {
     "pgup", "pgdn",                             /* 9-10: mode dial */
     "m", "s", "a", "e", "g", "w", "c", "d", "z", "u", "r", "x", "i", "v", "f", "delete",
     "spc",                                      /* 27: shutter full press (needs the companion modelled) */
+    "f5", "f6",                                 /* 28-29: metering lever, AF-point lever (each press = next position) */
 };
 static uint16_t web_key_ring[64];
 static unsigned web_key_w, web_key_r;
@@ -545,7 +546,7 @@ static void k10d_key_apply(int q, bool down)
     case Q_KEY_CODE_BACKSPACE: case Q_KEY_CODE_DELETE:
                            byte = 5; bit = 0x40; break;   /* ERASE */
     case Q_KEY_CODE_I:     byte = 2; bit = 0x10; break;   /* INFO (opens the shooting-info screen from idle) */
-    case Q_KEY_CODE_V:     byte = 2; bit = 0x20; break;   /* DISP (SWITCH TEST; was a playback guess) */
+    case Q_KEY_CODE_V:     byte = 2; bit = 0x20; break;   /* playback (SWITCH TEST labels the bit DISP) */
     case Q_KEY_CODE_F:     byte = 5; bit = 0x08; break;   /* Fn (opens the Fn menu from idle) */
     case Q_KEY_CODE_P:
         if (down) {
