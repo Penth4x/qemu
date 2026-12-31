@@ -630,10 +630,10 @@ static void k100d_bus_write(CPUFRNState *e, uint32_t a, int size, uint32_t v, in
                     k100d_jpg_pend_cmd = 0;
                 } else if ((v & 0x02u) && (k100d_jpg_core[0x000] & 0x08u)) {
                     k100d_jpg_pend_cmd = 2;
-                    k100d_jpg_due_ns = frn_clock_ns() + 10000LL;
+                    k100d_jpg_due_ns = frn_clock_ns() + 100000LL;
                 } else if ((v & 0x01u) && (k100d_jpg_core[0x000] & 0x08u)) {
                     k100d_jpg_pend_cmd = 1;
-                    k100d_jpg_due_ns = frn_clock_ns() + 10000LL;
+                    k100d_jpg_due_ns = frn_clock_ns() + 100000LL;
                 }
             }
         }
@@ -723,6 +723,7 @@ static bool k100d_key(const char *name, bool down)
     else if (!strcmp(name, "up"))                                                 { byte = 3; bit = 0x08; }
     else if (!strcmp(name, "u") || !strcmp(name, "flpop"))                        { byte = 3; bit = 0x20; }
     else if (!strcmp(name, "z") || !strcmp(name, "xv") || !strcmp(name, "av"))    { byte = 3; bit = 0x80; }
+    else if (!strcmp(name, "f") || !strcmp(name, "fn") || !strcmp(name, "func"))  { byte = 6; bit = 0x80; }
     else return false;
 
     k100d_keyrec_init();
@@ -973,6 +974,7 @@ static void k100d_init(MachineState *machine)
     static FrnMcuBody body_k10d_inputs;
     const FrnMcuBody *body = &k100d_body;
     if (!getenv("FRN_K100D_BODY") || strcmp(getenv("FRN_K100D_BODY"), "minimal")) {
+        k10d_companion_set_k100d_mode(true);
         body_k10d_inputs = *k10d_body_ops();
         body_k10d_inputs.uart[3] = k100d_body.uart[3];
         body = &body_k10d_inputs;

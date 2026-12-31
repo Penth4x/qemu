@@ -21,6 +21,7 @@ void k10d_companion_button_row(int row, uint8_t active_low);   /* switch-matrix 
 void k10d_companion_dial(int dial, int detents);               /* e-dial 0 = front, 1 = rear; detents +/- */
 uint8_t k10d_lcd_ram(int i);                         /* the top-LCD driver's display memory, bytes 0-15 */
 void k10d_companion_post_key_record(const uint8_t *rec);  /* 9-byte switch record */
+void k10d_companion_set_k100d_mode(bool on);              /* K100D ASIC reg 3 layout (bit 7 = FUNC, bit 5 = AFMD) */
 
 /* the main CPU's side of the link (target/frn/op_helper.c) */
 uint8_t k10d_companion_link_lines(uint8_t stored);   /* main reads 0x50000106 */

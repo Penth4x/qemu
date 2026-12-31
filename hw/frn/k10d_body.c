@@ -47,6 +47,12 @@ static uint32_t brd_ee_in;
 static uint16_t brd_ee_out;
 static uint8_t brd_ee_do = 1;
 static uint8_t brd_asic[16], brd_asic_reg, brd_sw_row[3] = { 0xff, 0xff, 0xff };
+static bool brd_k100d_mode;
+
+void k10d_companion_set_k100d_mode(bool on)
+{
+    brd_k100d_mode = on;
+}
 static uint8_t brd_p0_prev, brd_p2_prev;
 static int brd_af_busy;                   /* instructions until the AF module is ready */
 static bool brd_af_ready;                 /* port 5 bit 7 low */
@@ -91,6 +97,7 @@ static uint32_t brd_cam_pos, brd_cam_acc;
 
 static inline __attribute__((always_inline)) void brd_cam_tick(void)
 {
+    if (brd_k100d_mode) return;  /* K100D ASIC reg 3 bit 7 is FUNC, bit 5 is AFMD (not K10D charge/mirror) */
     static long per = -1;
     if (per < 0) { const char *e = getenv("FRN_COMPANION_CAM_PHI"); per = e && atol(e) > 0 ? atol(e) : 300; }
     uint8_t drive = (frn_mcu_io[0x05] | ~frn_mcu_io[0x405]) & 0x18;            /* undriven pins float high */
@@ -119,6 +126,7 @@ static inline __attribute__((always_inline)) void brd_key_tick(void)
     brd_pin_in[1] = off ? 0xff : (r[0] & 0xfb & brd_slot_mask());
     brd_asic[0] = r[2];
     brd_asic[1] = r[3];
+    if (brd_k100d_mode) brd_asic[3] = (brd_asic[3] & ~0x80) | (r[6] & 0x80);
     brd_asic[5] = (brd_asic[5] & 0xf0) | (r[4] & 0x0f);
     brd_sw_row[0] = r[3];
     brd_sw_row[1] = r[4];
@@ -299,7 +307,7 @@ static void brd_init(void)
         e = (*x == ',') ? x + 1 : x;
     }
     memset(brd_asic, 0xff, sizeof(brd_asic));
-    brd_asic[3] &= ~0x90;                                      /* power OK, AC adapter */
+    brd_asic[3] &= brd_k100d_mode ? ~0x10 : ~0x90;             /* K10D: power OK + AC; K100D: bit 7 is FUNC (idle high) */
     brd_eeprom[0x3e0] = brd_eeprom[0x3e1] = brd_eeprom[0x3e2] = 0x0505;
     const char *e = getenv("FRN_COMPANION_EEPROM");
     FILE *f = e ? fopen(e, "rb") : NULL;
