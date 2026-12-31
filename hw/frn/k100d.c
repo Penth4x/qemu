@@ -117,50 +117,62 @@ static void k100d_display_frames(void)
 static uint16_t k100d_irq_summary(void) { return (dc_ist & ((dc_ien & 0x400) | 0x0004)) ? 0x10 : 0; }
 
 /*
- * The main/companion link, wired as on the K10D (k10d_body.c), with the K100D's own pins (found in both programs):
+ * The main/companion link: the K10D's CPUCOM protocol (full-duplex [cmd][len][payload] frames, the same per-byte
+ * request/busy handshake; the companion program's routines and RAM are the K10D's at shifted addresses), with the
+ * K100D's own pins, read from both programs:
  *  - power: the main runs only once the companion has powered it -- companion port A bit 2 (k100d_main_powered);
- *  - serial: the companion's UART 3 (0xC0..) clocks one byte each way per transfer with the main's serial port at
- *    0x60 (status: RDRF bit 4, TDRE bit 3) / 0x61 (data); the companion's UART 0 drives the top LCD, as on the K10D;
- *  - main -> companion: port 3 bit 3 = wake (companion port 5 bit 1: the main raises it at power-up and drops it
- *    when the companion acknowledges), port 3 bit 5 = companion port 5 bit 2, port 4 bit 2 = companion port 1
- *    bit 2 (the main raises it after the acknowledgement; the companion waits for it), and "a byte is loaded in the
- *    main's serial port" = companion port 5 bit 0 and its rising-edge interrupt (the companion's byte routine
- *    waits for it high before clocking and low after; the main's driver touches no pin per byte, so this is taken
- *    to be the serial port's own line). Port 4 bit 0 (the driver's frame request, active low) reaches no companion
- *    input in this model;
- *  - companion -> main: port A bit 7 (acknowledge) = main port 3 bit 0; port A bit 6 rising outside a transfer
- *    (a message) = main vector 31.
- * With this, the power-up handshake completes and messages flow both ways; the companion still stops answering
- * after about a hundred bytes.
+ *  - serial: the companion's UART 3 (0xC0..) with the main's serial channel 1 at 0x68 (status: RDRF bit 4, TDRE
+ *    bit 3) / 0x69 (data), driver 0x1019fb44. The companion's UART 0 drives the top LCD, as on the K10D. (The main's
+ *    channel 0 at 0x60, driver 0x101468dc, only streams set-up tables to another chip and receives nothing.)
+ *  - main -> companion, on port 3: bit 4 = request, set after each byte is loaded (0x1019fbde) and cleared after
+ *    the companion drops busy (0x1019fcd2) -> companion port 5 bit 0 and its rising-edge interrupt; bit 3 = wake
+ *    (raised at power-up, dropped on the acknowledgement) -> port 5 bit 1; bit 5 -> port 5 bit 2. Port 4 bit 2
+ *    (raised after the acknowledgement) -> companion port 1 bit 2, which the companion waits for;
+ *  - companion -> main: port A bit 7 (acknowledge) = main port 3 bit 0 and external interrupt channel 5 (vector
+ *    21); port A bit 6 (busy) = main port 3 bit 1, its rising edge outside a transfer (a message) = external
+ *    interrupt channel 6 (vector 22). Both are taken only while the main enables them (ENIR 0x41 bits 5 / 6).
+ *  - 0x6c000060 (control) / 0x6c000064 (reload) is a 16-bit reload timer the driver uses for its per-byte
+ *    time-outs and delays: underflow (bit 2) after reload + 1 microseconds.
+ * Found with Keel (K10D CPUCOM decompile).
  */
-static int lk_attn;
+static int lk_attn, lk_ack_irq;
 static uint8_t lk_rx, lk_tx, lk_p3, lk_p4;
 static bool lk_rdrf, lk_tx_full;
+static uint16_t tmr60_csr, tmr60_rlr;
+static bool tmr60_run;
+static int64_t tmr60_end_ns;
 
 static void k100d_link_lines(void)
 {
     if (!frn_mcu_env) return;
-    k10d_companion_link_main_write((uint8_t)(((unsigned)lk_tx_full << 6) | (((lk_p3 >> 3) & 1u) << 5) |
+    k10d_companion_link_main_write((uint8_t)((((lk_p3 >> 4) & 1u) << 6) | (((lk_p3 >> 3) & 1u) << 5) |
                                              (((lk_p3 >> 5) & 1u) << 7)));
     k10d_companion_set_pin(1, 2, (lk_p4 >> 2) & 1);
 }
 
-/* board interrupt sources: 0 = the SoC interrupt summary on vector 18, 1 = the companion's message line */
-static const uint8_t k100d_irq_vec[2] = { 18, 31 };
-static const char *const k100d_irq_name[2] = { "soc-summary", "companion" };
+/* board interrupt sources: 0 = SoC interrupt summary (vec 18), 1 = companion busy PA6 (vec 22 / dev 0xb6), 2 = companion ack PA7 (vec 21 / dev 0xb5) */
+static const uint8_t k100d_irq_vec[3] = { 18, 22, 21 };
+static const char *const k100d_irq_name[3] = { "soc-summary", "companion-busy", "companion-ack" };
 static uint32_t k100d_irq_poll(CPUFRNState *env, int lean)
 {
     k100d_display_frames();
     if (!lk_attn && frn_mcu_env && k10d_companion_link_irq31()) lk_attn = 1;
-    return (k100d_irq_summary() ? 1u : 0) | (lk_attn ? 2u : 0);
+    if (!lk_ack_irq && frn_mcu_env && k10d_companion_link_irq30()) lk_ack_irq = 1;
+    uint8_t enir = cpu_ldub_data(env, 0x41u);
+    return (k100d_irq_summary() ? 1u : 0) |
+           ((lk_attn && (enir & 0x40u)) ? 2u : 0) |
+           ((lk_ack_irq && (enir & 0x20u)) ? 4u : 0);
 }
-static void k100d_irq_taken(CPUFRNState *env, int src) { if (src == 1) lk_attn = 0; }
+static void k100d_irq_taken(CPUFRNState *env, int src)
+{
+    if (src == 1) lk_attn = 0;
+    if (src == 2) lk_ack_irq = 0;
+}
 
 static uint8_t k100d_link_xfer(void *opaque, uint8_t from_companion)
 {
     uint8_t to_companion = lk_tx_full ? lk_tx : 0xff;
     lk_tx_full = false;
-    k100d_link_lines();
     lk_rx = from_companion;
     lk_rdrf = true;
     if (getenv("FRN_LINK_LOG"))
@@ -179,38 +191,60 @@ static uint8_t k100d_link_xfer(void *opaque, uint8_t from_companion)
 static bool k100d_bus_read(CPUFRNState *e, uint32_t a, int size, uint32_t *v)
 {
     if (a == 0x50060080u && size == 2) { *v = dc_out; return true; }
-    if (a == 0x70000103u && size == 1 && frn_mcu_env) {                    /* port 3: bit 0 = companion acknowledge */
-        *v = (cpu_ldub_data(e, a) & ~0x01u) | (k10d_companion_link_lines(0) & 0x01u);
+    if (a == 0x70000103u && size == 1 && frn_mcu_env) {                    /* port 3: bit 0 = PA7 ack, bit 1 = PA6 busy */
+        *v = (cpu_ldub_data(e, a) & ~0x03u) | (k10d_companion_link_lines(0) & 0x03u);
         return true;
     }
     if (a == 0x50060010u && size == 2) { *v = dc_ien; return true; }        /* display interrupt enable */
     if (a == 0x50060012u && size == 2) { *v = dc_ist; return true; }        /* display interrupt status */
     if (a == 0x70000012u && size == 2) { *v = k100d_irq_summary(); return true; }   /* SoC interrupt summary */
-    if (size == 1 && a == 0x60u) {           /* link status: RDRF, TDRE; control bits as stored */
+    if (size == 1 && a == 0x60u) {           /* serial ch0 (dev 0xcc, AFE/TG init 0x101468dc): instant ready */
+        *v = (cpu_ldub_data(e, a) & 0x07u) | 0x18u;
+        return true;
+    }
+    if (size == 1 && a == 0x68u) {           /* serial ch1 (dev 0xcd, CPUCOM link): RDRF bit 4, TDRE bit 3 */
         *v = (cpu_ldub_data(e, a) & 0x07u) | (lk_rdrf ? 0x10u : 0) | (lk_tx_full ? 0 : 0x08u);
         return true;
     }
-    if (size == 1 && a == 0x61u) {           /* link receive data: reading takes it */
+    if (size == 1 && a == 0x69u) {           /* link receive data: reading takes it */
         *v = lk_rx;
         lk_rdrf = false;
         return true;
     }
-    if (size == 2 && a == 0x6c000060u) {     /* serial port control: transfer done (bit 2) at once */
-        *v = cpu_lduw_be_data(e, a) | 0x0004u;
+    if (size == 2 && a == 0x6c000060u) {     /* 16-bit reload timer (dev 0xc3) TMCSR */
+        if (tmr60_run && frn_clock_ns() >= tmr60_end_ns) {
+            tmr60_csr |= 0x0004u;
+            if (!(tmr60_csr & 0x0010u)) tmr60_run = false;
+        }
+        *v = tmr60_csr;
         return true;
     }
     return false;
 }
 static void k100d_bus_write(CPUFRNState *e, uint32_t a, int size, uint32_t v, int phase)
 {
-    if (size == 1 && a == 0x61u && phase == FRN_BUS_AFTER_STORE) {               /* link send */
+    if (size == 1 && a == 0x69u && phase == FRN_BUS_AFTER_STORE) {               /* link send (serial ch1) */
         lk_tx = v;
         lk_tx_full = true;
-        k100d_link_lines();
     }
     if (size == 1 && (a == 0x70000103u || a == 0x70000104u) && phase == FRN_BUS_AFTER_STORE) {   /* link lines */
         if (a == 0x70000103u) lk_p3 = (uint8_t)v; else lk_p4 = (uint8_t)v;
         k100d_link_lines();
+    }
+    if (size == 2 && a == 0x6c000064u && phase == FRN_BUS_AFTER_STORE) {
+        tmr60_rlr = (uint16_t)v;
+    }
+    if (size == 2 && a == 0x6c000060u && phase == FRN_BUS_AFTER_STORE) {
+        uint16_t w = (uint16_t)v;
+        if (!(w & 0x0004u)) tmr60_csr &= ~0x0004u;
+        tmr60_csr = (tmr60_csr & 0x0004u) | (w & ~0x0005u);
+        if ((w & 0x0003u) == 0x0003u) {
+            tmr60_csr &= ~0x0004u;
+            tmr60_run = true;
+            tmr60_end_ns = frn_clock_ns() + ((int64_t)tmr60_rlr + 1) * 1000LL;
+        } else if (!(w & 0x0002u)) {
+            tmr60_run = false;
+        }
     }
     if (size == 2 && a == 0x50060010u && phase == FRN_BUS_AFTER_STORE) {
         if (getenv("FRN_LCD_LOG") && v != dc_ien) fprintf(stderr, "[disp] interrupt enable 0x%04x\n", v & 0xffff);
@@ -250,7 +284,7 @@ static const FrnBoard k100d_board = {
     .tick_lean = k100d_tick,
     .irq_vec = k100d_irq_vec,
     .irq_name = k100d_irq_name,
-    .n_irq = 2,
+    .n_irq = 3,
     .irq_poll = k100d_irq_poll,
     .irq_taken = k100d_irq_taken,
     .bus_read = k100d_bus_read,
