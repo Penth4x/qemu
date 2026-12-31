@@ -1163,65 +1163,156 @@ static void k100d_compose(uint8_t *dst, int stride)
 }
 
 /*
- * Top LCD, drawn as a strip under the screen on the live window only (FRN_FRAMES stays 320x240). Its 16 bytes of
- * display memory are what the companion sends on its UART 0 (k10d_lcd_ram; companion RAM 0x3c4a0..0x3c4af). The
- * K100D's glass differs from the K10D's: the segment map below is solved from the K100D companion program's own glyph
- * tables (each table's value for digit 0..9 is ORed into one display byte; a bit lit for digits {0,2,3,5,6,7,8,9} is
- * segment a, and so on -- the K100D's 7 carries segment f). Digit groups by their glyph code:
- *   shutter speed, 4 digits (0xc691e, also 0xc7a6e / 0xc7e08; leading digit on bytes 2/6/10/14). The leading digit's
- *     e bit (5.4) is also lit for 3 -- kept as e;
- *   aperture, 2 digits (0xc655e);
- *   shots remaining, on bytes 2-3 / 6-7 / 10-11 / 14-15 (0xc6c84 / 0xc709c; clamped to 999 at 0xc72f0, its hundreds
- *     digit shares the shutter's leading-digit position; shows the EV compensation while Av+/- is held);
- *   the viewfinder's 2-digit EV compensation / burst-remaining readout, bytes 0/4/8/12 bits 4-7 (0xc74d0, 0xc7592,
- *     0xc71d8) -- the same 16 bytes also drive the viewfinder strip. (Identified by Keel.)
- * every other bit (icons, bars) only in the raw grid on the right: one column per byte, bit 7 at the top.
+ * Top LCD and viewfinder LCD strip, drawn under the rear screen on the live window only (FRN_FRAMES stays 320x240).
+ * Both panels are driven by the same 16 bytes of display memory sent by the companion on UART 0 (k10d_lcd_ram;
+ * companion RAM 0x3c4a0..0x3c4af -> driver addresses 0x70..0x7f via 0xdf522/0xfc704). The K100D's glass differs
+ * from the K10D's; every digit and icon bit below is solved directly from the K100D companion ROM (FWDC156B.BIN
+ * offset 0x400000, base 0xc0000):
+ *   Top LCD (9 digits):
+ *     shutter speed, 4 digits (0xc691e, tables 0xfa7e4..0xfa8b2; leading digit on 2/6/10/14; dec 1.2, seconds " 13.4,
+ *       Tv arrow 2.2; trailing digit's e bit 5.4 is also lit for 3 -- kept as e);
+ *     aperture, F (1.6) + 2 digits (0xc655e, tables 0xfa8c0..0xfa91b; dec 0.0, Av arrow 1.0);
+ *     shots remaining / EV comp, 3 digits (0xc709c / 0xc6c84): hundreds 3/7/11/15 b4-5 (0xfaa1c..3d; seg g 7.4 doubles
+ *       as EV minus sign), tens 3/7/11/15 b6-7 (0xfa9f0..aa11), ones 2/6/10/14 b0-1 (0xfa9c4..e5), EV dec 14.0, +/- 0.4;
+ *     icons: 7 scene modes (6.5, 10.5, 14.5, 10.4, 14.4, 6.4, 2.4; 0xc62da), flash (7.0/11.0/3.1/7.1; 0xc633a),
+ *       drive/bracket (11.1/15.2/11.2/7.2/3.2; 0xc63b6), metering (3.3/7.3; 0xc6414), AF area (11.3/15.3; 0xc6f9a),
+ *       MF (6.3) / AF.C (10.3; 0xc6ee6), ISO warning (2.5; 0xc6e2c), battery outline + 2 bars (6.2/10.2/14.2; 0xc786c).
+ *   Viewfinder LCD strip (dark green backlit glass, lit while the meter is active):
+ *     3-digit counter / EV comp / M-mode meter deviation (0xc71d8 / 0xc739a / 0xc74d0 / 0xc7592): hundreds 0/4/8/12
+ *       b2-3 (0xfa990..b7; seg g 8.3 doubles as EV minus), tens b4-5 (0xfa95c..83), ones b6-7 (0xfa928..4f), dec 0.6;
+ *     icons: VF flash ready (14.3; 0xc64de), +/- (0.4), AE-L * (15.1; 0xc6f80), AF-confirm hexagon (0.2; 0xc6e10),
+ *       Shake Reduction SR (15.6; 0xc6f70), card/SD status (2.3; 0xdf4f0).
+ * Every byte/bit is also shown in the raw 16x8 grid on the right (one column per byte 0x70..0x7f, bit 7 at the top).
  */
-#define K100D_PANEL_H 72
+#define K100D_PANEL_H 100
 #define LSEG(b, bit) ((b) << 3 | (bit))
-static const uint8_t k100d_lcd_digits[10][7] = {   /* a b c d e f g */
+static const uint8_t k100d_top_digits[9][7] = {    /* a b c d e f g */
     { LSEG(14,7), LSEG(10,7), LSEG(6,7),  LSEG(2,7),  LSEG(6,6),  LSEG(14,6), LSEG(10,6) },   /* shutter 1 */
     { LSEG(13,1), LSEG(9,1),  LSEG(5,1),  LSEG(1,1),  LSEG(5,0),  LSEG(13,0), LSEG(9,0) },    /* shutter 2 */
     { LSEG(13,3), LSEG(9,3),  LSEG(5,3),  LSEG(1,3),  LSEG(5,2),  LSEG(13,2), LSEG(9,2) },    /* shutter 3 */
     { LSEG(13,5), LSEG(9,5),  LSEG(1,5),  LSEG(1,4),  LSEG(5,4),  LSEG(9,4),  LSEG(5,5) },    /* shutter 4 */
     { LSEG(13,6), LSEG(13,7), LSEG(5,7),  LSEG(1,7),  LSEG(5,6),  LSEG(9,6),  LSEG(9,7) },    /* aperture 1 */
     { LSEG(12,0), LSEG(12,1), LSEG(4,1),  LSEG(0,1),  LSEG(4,0),  LSEG(8,0),  LSEG(8,1) },    /* aperture 2 */
-    { LSEG(2,1),  LSEG(6,1),  LSEG(10,1), LSEG(14,1), LSEG(10,0), LSEG(2,0),  LSEG(6,0) },    /* shots left, tens */
-    { LSEG(3,7),  LSEG(7,7),  LSEG(11,7), LSEG(15,7), LSEG(11,6), LSEG(3,6),  LSEG(7,6) },    /* shots left, ones */
-    { LSEG(12,6), LSEG(12,7), LSEG(4,7),  LSEG(0,7),  LSEG(4,6),  LSEG(8,6),  LSEG(8,7) },    /* viewfinder 1 */
-    { LSEG(12,4), LSEG(12,5), LSEG(4,5),  LSEG(0,5),  LSEG(4,4),  LSEG(8,4),  LSEG(8,5) },    /* viewfinder 2 */
+    { LSEG(3,5),  LSEG(7,5),  LSEG(11,5), LSEG(15,5), LSEG(11,4), LSEG(3,4),  LSEG(7,4) },    /* shots left, hundreds */
+    { LSEG(3,7),  LSEG(7,7),  LSEG(11,7), LSEG(15,7), LSEG(11,6), LSEG(3,6),  LSEG(7,6) },    /* shots left, tens */
+    { LSEG(2,1),  LSEG(6,1),  LSEG(10,1), LSEG(14,1), LSEG(10,0), LSEG(2,0),  LSEG(6,0) },    /* shots left, ones */
+};
+static const uint8_t k100d_vf_digits[3][7] = {     /* a b c d e f g */
+    { LSEG(12,2), LSEG(12,3), LSEG(4,3),  LSEG(0,3),  LSEG(4,2),  LSEG(8,2),  LSEG(8,3) },    /* VF hundreds / EV sign */
+    { LSEG(12,4), LSEG(12,5), LSEG(4,5),  LSEG(0,5),  LSEG(4,4),  LSEG(8,4),  LSEG(8,5) },    /* VF tens / EV units */
+    { LSEG(12,6), LSEG(12,7), LSEG(4,7),  LSEG(0,7),  LSEG(4,6),  LSEG(8,6),  LSEG(8,7) },    /* VF ones / EV tenths */
 };
 #define K100D_LCD_ON  0x1a1a1a
 #define K100D_LCD_OFF 0xb6bea8
 #define K100D_LCD_BG  0xc4ccb4
+#define K100D_VF_ON   0x48ff58
+#define K100D_VF_OFF  0x162916
+#define K100D_VF_BG   0x0c180c
 static int k100d_lcd_bit(int s) { return (k10d_lcd_ram(s >> 3) >> (s & 7)) & 1; }
 static void k100d_rect(uint8_t *dst, int stride, int x0, int y0, int w, int h, uint32_t c)
 {
     for (int y = y0; y < y0 + h; y++)
         for (int x = x0; x < x0 + w; x++) ((uint32_t *)(dst + (size_t)y * stride))[x] = c;
 }
-static void k100d_lcd_digit(uint8_t *dst, int stride, int x, int y, const uint8_t *seg)
+static void k100d_lcd_digit(uint8_t *dst, int stride, int x, int y, int w, int h, int t,
+                            const uint8_t *seg, uint32_t on_c, uint32_t off_c)
 {
-    const int w = 11, h = 22, t = 2;
     const int r[7][4] = { { t, 0, w - 2 * t, t }, { w - t, t, t, h / 2 - t }, { w - t, h / 2 + 1, t, h / 2 - t - 1 },
                           { t, h - t, w - 2 * t, t }, { 0, h / 2 + 1, t, h / 2 - t - 1 }, { 0, t, t, h / 2 - t },
                           { t, h / 2 - 1, w - 2 * t, t } };
     for (int i = 0; i < 7; i++)
         k100d_rect(dst, stride, x + r[i][0], y + r[i][1], r[i][2], r[i][3],
-                   k100d_lcd_bit(seg[i]) ? K100D_LCD_ON : K100D_LCD_OFF);
+                   k100d_lcd_bit(seg[i]) ? on_c : off_c);
+}
+static void k100d_lcd_glyph(uint8_t *dst, int stride, int x, int y, int sc, const char *bits, uint32_t c)
+{
+    for (int i = 0; i < 15; i++)
+        if (bits[i] == '1') k100d_rect(dst, stride, x + (i % 3) * sc, y + (i / 3) * sc, sc, sc, c);
+}
+static void k100d_draw_plusminus(uint8_t *dst, int stride, int x, int y, uint32_t c)
+{
+    k100d_rect(dst, stride, x + 2, y, 2, 6, c);
+    k100d_rect(dst, stride, x, y + 2, 6, 2, c);
+    k100d_rect(dst, stride, x, y + 8, 6, 2, c);
 }
 static void k100d_draw_panel(uint8_t *dst, int stride)
 {
     const int y0 = K100D_H;
-    static const int dx[10] = { 12, 27, 42, 57, 92, 107, 142, 157, 186, 201 };
+    static const int dx[9] = { 10, 24, 38, 52, 88, 102, 146, 160, 174 };
+    static const uint8_t top_icons[] = {
+        LSEG(6,5), LSEG(10,5), LSEG(14,5), LSEG(10,4), LSEG(14,4), LSEG(6,4), LSEG(2,4), /* 7 scene modes */
+        LSEG(7,0), LSEG(11,0), LSEG(3,1),  LSEG(7,1),                                    /* flash */
+        LSEG(11,1), LSEG(15,2), LSEG(11,2), LSEG(7,2), LSEG(3,2),                        /* bracket / drive */
+        LSEG(3,3), LSEG(7,3),  LSEG(11,3), LSEG(15,3),                                   /* metering, AF area */
+        LSEG(6,3), LSEG(10,3), LSEG(2,5),                                                /* MF, AF.C, ISO */
+    };
     k100d_rect(dst, stride, 0, y0, K100D_W, K100D_PANEL_H, 0x101010);
-    k100d_rect(dst, stride, 4, y0 + 4, 212, 64, K100D_LCD_BG);
-    for (int d = 0; d < 10; d++) k100d_lcd_digit(dst, stride, dx[d], y0 + 24, k100d_lcd_digits[d]);
-    k100d_rect(dst, stride, 222, y0 + 4, 94, 64, K100D_LCD_BG);
+
+    /* Top LCD glass */
+    k100d_rect(dst, stride, 4, y0 + 4, 212, 62, K100D_LCD_BG);
+    for (unsigned i = 0; i < ARRAY_SIZE(top_icons); i++) {
+        int gx = (i >= 7) * 3 + (i >= 11) * 3 + (i >= 16) * 3 + (i >= 20) * 3;
+        k100d_rect(dst, stride, 8 + (int)i * 7 + gx, y0 + 7, 5, 5,
+                   k100d_lcd_bit(top_icons[i]) ? K100D_LCD_ON : K100D_LCD_OFF);
+    }
+    /* Battery outline (6.2) + 2 bars (10.2, 14.2) */
+    k100d_rect(dst, stride, 194, y0 + 7, 16, 8, k100d_lcd_bit(LSEG(6,2)) ? K100D_LCD_ON : K100D_LCD_OFF);
+    k100d_rect(dst, stride, 210, y0 + 9, 2, 4, k100d_lcd_bit(LSEG(6,2)) ? K100D_LCD_ON : K100D_LCD_OFF);
+    k100d_rect(dst, stride, 196, y0 + 9, 12, 4, K100D_LCD_BG);
+    k100d_rect(dst, stride, 197, y0 + 9, 4, 4, k100d_lcd_bit(LSEG(10,2)) ? K100D_LCD_ON : K100D_LCD_OFF);
+    k100d_rect(dst, stride, 203, y0 + 9, 4, 4, k100d_lcd_bit(LSEG(14,2)) ? K100D_LCD_ON : K100D_LCD_OFF);
+
+    /* Tv / Av dial arrows */
+    k100d_rect(dst, stride, 32, y0 + 18, 10, 3, k100d_lcd_bit(LSEG(2,2)) ? K100D_LCD_ON : K100D_LCD_OFF);
+    k100d_rect(dst, stride, 96, y0 + 18, 10, 3, k100d_lcd_bit(LSEG(1,0)) ? K100D_LCD_ON : K100D_LCD_OFF);
+
+    /* 9 Top-LCD digits: shutter (4), aperture (2), shots remaining / EV comp (3) */
+    for (int d = 0; d < 9; d++)
+        k100d_lcd_digit(dst, stride, dx[d], y0 + 25, 11, 22, 2, k100d_top_digits[d], K100D_LCD_ON, K100D_LCD_OFF);
+    k100d_rect(dst, stride, 35, y0 + 45, 2, 2, k100d_lcd_bit(LSEG(1,2)) ? K100D_LCD_ON : K100D_LCD_OFF);  /* shutter '.' */
+    k100d_rect(dst, stride, 65, y0 + 25, 2, 5, k100d_lcd_bit(LSEG(13,4)) ? K100D_LCD_ON : K100D_LCD_OFF); /* shutter '"' */
+    k100d_rect(dst, stride, 68, y0 + 25, 2, 5, k100d_lcd_bit(LSEG(13,4)) ? K100D_LCD_ON : K100D_LCD_OFF);
+    k100d_lcd_glyph(dst, stride, 79, y0 + 37, 2, "111100110100100",
+                    k100d_lcd_bit(LSEG(1,6)) ? K100D_LCD_ON : K100D_LCD_OFF);                             /* 'F' */
+    k100d_rect(dst, stride, 99, y0 + 45, 2, 2, k100d_lcd_bit(LSEG(0,0)) ? K100D_LCD_ON : K100D_LCD_OFF);  /* aperture '.' */
+    k100d_draw_plusminus(dst, stride, 134, y0 + 31, k100d_lcd_bit(LSEG(0,4)) ? K100D_LCD_ON : K100D_LCD_OFF);
+    k100d_rect(dst, stride, 171, y0 + 45, 2, 2, k100d_lcd_bit(LSEG(14,0)) ? K100D_LCD_ON : K100D_LCD_OFF);/* EV '.' */
+
+    /* Compact MF / AF.C / ISO text indicators along bottom of top LCD */
+    k100d_lcd_glyph(dst, stride, 12, y0 + 53, 1, "101111101101101", k100d_lcd_bit(LSEG(6,3)) ? K100D_LCD_ON : K100D_LCD_OFF);
+    k100d_lcd_glyph(dst, stride, 16, y0 + 53, 1, "111100110100100", k100d_lcd_bit(LSEG(6,3)) ? K100D_LCD_ON : K100D_LCD_OFF);
+    k100d_lcd_glyph(dst, stride, 28, y0 + 53, 1, "111010010010111", k100d_lcd_bit(LSEG(2,5)) ? K100D_LCD_ON : K100D_LCD_OFF);
+    k100d_lcd_glyph(dst, stride, 32, y0 + 53, 1, "111100111001111", k100d_lcd_bit(LSEG(2,5)) ? K100D_LCD_ON : K100D_LCD_OFF);
+    k100d_lcd_glyph(dst, stride, 36, y0 + 53, 1, "111101101101111", k100d_lcd_bit(LSEG(2,5)) ? K100D_LCD_ON : K100D_LCD_OFF);
+
+    /* Raw 16x8 LCD RAM grid (bytes 0x70..0x7f, bit 7 at top) */
+    k100d_rect(dst, stride, 220, y0 + 4, 96, 62, K100D_LCD_BG);
     for (int b = 0; b < 16; b++)
         for (int bit = 0; bit < 8; bit++)
-            k100d_rect(dst, stride, 227 + b * 5 + (b / 4) * 2, y0 + 10 + (7 - bit) * 6, 4, 5,
+            k100d_rect(dst, stride, 225 + b * 5 + (b / 4) * 2, y0 + 10 + (7 - bit) * 6, 4, 5,
                        k100d_lcd_bit(LSEG(b, bit)) ? K100D_LCD_ON : K100D_LCD_OFF);
+
+    /* Viewfinder LCD strip (dark backlit green glass) */
+    const int vy = y0 + 70;
+    k100d_rect(dst, stride, 4, vy, 312, 26, K100D_VF_BG);
+    /* VF flash ready (14.3) */
+    k100d_lcd_glyph(dst, stride, 16, vy + 8, 2, "011010111010100",
+                    k100d_lcd_bit(LSEG(14,3)) ? K100D_VF_ON : K100D_VF_OFF);
+    /* VF +/- (0.4), 3-digit counter / EV comp / M-mode meter (0/4/8/12 b2-7), VF EV '.' (0.6) */
+    k100d_draw_plusminus(dst, stride, 114, vy + 8, k100d_lcd_bit(LSEG(0,4)) ? K100D_VF_ON : K100D_VF_OFF);
+    for (int d = 0; d < 3; d++)
+        k100d_lcd_digit(dst, stride, 128 + d * 13, vy + 4, 9, 18, 2, k100d_vf_digits[d], K100D_VF_ON, K100D_VF_OFF);
+    k100d_rect(dst, stride, 151, vy + 20, 2, 2, k100d_lcd_bit(LSEG(0,6)) ? K100D_VF_ON : K100D_VF_OFF);
+    /* VF AE-L '*' (15.1), AF-confirm hexagon (0.2), Shake Reduction 'SR' (15.6), SD/card (2.3) */
+    k100d_lcd_glyph(dst, stride, 186, vy + 8, 2, "101010111010101",
+                    k100d_lcd_bit(LSEG(15,1)) ? K100D_VF_ON : K100D_VF_OFF);
+    k100d_lcd_glyph(dst, stride, 214, vy + 8, 2, "010111111111010",
+                    k100d_lcd_bit(LSEG(0,2)) ? K100D_VF_ON : K100D_VF_OFF);
+    k100d_lcd_glyph(dst, stride, 242, vy + 8, 2, "111100111001111",
+                    k100d_lcd_bit(LSEG(15,6)) ? K100D_VF_ON : K100D_VF_OFF);
+    k100d_lcd_glyph(dst, stride, 250, vy + 8, 2, "110101110101101",
+                    k100d_lcd_bit(LSEG(15,6)) ? K100D_VF_ON : K100D_VF_OFF);
+    k100d_rect(dst, stride, 286, vy + 9, 8, 8, k100d_lcd_bit(LSEG(2,3)) ? 0xff4030 : K100D_VF_OFF);
 }
 
 static bool k100d_display_update(void *opaque)
