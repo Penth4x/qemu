@@ -848,26 +848,36 @@ static void sub_wr8(uint32_t a, uint8_t v)
     if ((a >= 0x440 && a < 0x470) || a == 0x41 || a == 0xD1) sub_irq_update();  /* ICR, ENIR */
 }
 
-static uint64_t sub_io_read(void *o, hwaddr off, unsigned size)
+uint32_t frn_mcu_io_read(uint32_t off, unsigned size)
 {
     sub_lean_settle();
-    uint64_t v = 0;
+    uint32_t v = 0;
     for (unsigned i = 0; i < size; i++) v = (v << 8) | sub_rd8(off + i);
-    if (sub_iolog_left())
-        fprintf(stderr, "[companion] rd io 0x%03x sz%u = 0x%0*llx pc 0x%05x rp 0x%05x\n", (unsigned)off, size,
-                size * 2, (unsigned long long)v, frn_mcu_env ? frn_mcu_env->pc : 0,
+    if (unlikely(sub_iolog_left()))
+        fprintf(stderr, "[companion] rd io 0x%03x sz%u = 0x%0*x pc 0x%05x rp 0x%05x\n", off, size,
+                size * 2, v, frn_mcu_env ? frn_mcu_env->pc : 0,
                 frn_mcu_env ? frn_mcu_env->rp : 0);
     return v;
 }
 
-static void sub_io_write(void *o, hwaddr off, uint64_t v, unsigned size)
+void frn_mcu_io_write(uint32_t off, uint32_t v, unsigned size)
 {
     sub_lean_settle();
-    if (sub_iolog_left())
-        fprintf(stderr, "[companion] wr io 0x%03x sz%u = 0x%0*llx pc 0x%05x rp 0x%05x\n", (unsigned)off, size,
-                size * 2, (unsigned long long)v, frn_mcu_env ? frn_mcu_env->pc : 0,
+    if (unlikely(sub_iolog_left()))
+        fprintf(stderr, "[companion] wr io 0x%03x sz%u = 0x%0*x pc 0x%05x rp 0x%05x\n", off, size,
+                size * 2, v, frn_mcu_env ? frn_mcu_env->pc : 0,
                 frn_mcu_env ? frn_mcu_env->rp : 0);
     for (unsigned i = 0; i < size; i++) sub_wr8(off + i, v >> (8 * (size - 1 - i)));
+}
+
+static uint64_t sub_io_read(void *o, hwaddr off, unsigned size)
+{
+    return frn_mcu_io_read((uint32_t)off, size);
+}
+
+static void sub_io_write(void *o, hwaddr off, uint64_t v, unsigned size)
+{
+    frn_mcu_io_write((uint32_t)off, (uint32_t)v, size);
 }
 
 /*

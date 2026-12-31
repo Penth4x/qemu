@@ -22,6 +22,7 @@
 #include "system/runstate.h"
 #include "system/memory.h"
 #include "hw/frn/k10d_companion.h"
+#include "hw/frn/frn_mcu.h"
 #include "hw/frn/k10d_usb.h"
 #include "hw/frn/k10d_sd.h"
 #include "hw/frn/k10d_prime_irq.h"
@@ -248,7 +249,8 @@ static inline void frn_sdram_cpu(uint32_t a, int wr, unsigned size, uint32_t pc)
 }
 
 /* The CPU's direct memory (cpu.h FrnMemWindow): the host bytes for [a, a + n), or NULL if the access must go
- * through the address space (a device, the flash in command mode, a straddle). */
+ * through the address space (a device, the flash in command mode, a straddle). Also covers plain on-chip RAM
+ * above the FR60 I/O block [0x2000, onchip_size) when the board exposes onchip_host. */
 static inline const uint8_t *frn_host(CPUFRNState *e, uint32_t a, unsigned n)
 {
     for (int i = 0; i < e->nwin; i++) {
@@ -260,6 +262,9 @@ static inline const uint8_t *frn_host(CPUFRNState *e, uint32_t a, unsigned n)
             if (off >= w->size) { off &= w->size - 1u; if (off + n > w->size) return NULL; }
             return w->host + off;
         }
+    }
+    if (e->onchip_host && a >= 0x2000u && e->onchip_size >= n && a <= e->onchip_size - n) {
+        return e->onchip_host + a;
     }
     return NULL;
 }
@@ -284,6 +289,9 @@ static const uint8_t *__attribute__((noinline)) frn_fetch_host_slow(CPUFRNState 
             }
             return w->host + off;
         }
+    }
+    if (e->onchip_host && a >= 0x2000u && e->onchip_size >= n && a <= e->onchip_size - n) {
+        return e->onchip_host + a;
     }
     return NULL;
 }
@@ -342,10 +350,36 @@ static inline uint32_t frn_ld32(CPUFRNState *e, uint32_t a)
     const uint8_t *h = frn_host(e, a, 4);
     return h ? ((uint32_t)h[0] << 24 | h[1] << 16 | h[2] << 8 | h[3]) : cpu_ldl_be_data(e, a);
 }
-/* Low-RAM control registers read every instruction (timer 0x4e/0x4f, ICR 0x440-0x47f). */
+/* Low-RAM control registers read every instruction (timer 0x4e/0x4f, ICR 0x440-0x47f, BTM 0x50-0x5f). */
 static inline uint32_t frn_icr(CPUFRNState *e, uint32_t a)
 {
     return e->onchip_host ? e->onchip_host[a] : cpu_ldub_data(e, a);
+}
+static inline uint32_t frn_onchip_ld16(CPUFRNState *e, uint32_t a)
+{
+    return (e->onchip_host && a + 2u <= e->onchip_size)
+           ? lduw_be_p(e->onchip_host + a) : cpu_lduw_be_data(e, a);
+}
+static inline void frn_onchip_st16(CPUFRNState *e, uint32_t a, uint32_t v)
+{
+    if (e->onchip_host && a + 2u <= e->onchip_size) {
+        stw_be_p(e->onchip_host + a, (uint16_t)v);
+    } else {
+        cpu_stw_be_data(e, a, v);
+    }
+}
+static inline uint32_t frn_tmr_ld16(CPUFRNState *e, uint32_t a)
+{
+    return k10d_host_blk5c ? lduw_be_p(k10d_host_blk5c + (a - 0x5c000000u)) : cpu_lduw_be_data(e, a);
+}
+static inline uint32_t frn_tmr_ld32(CPUFRNState *e, uint32_t a)
+{
+    return k10d_host_blk5c ? ldl_be_p(k10d_host_blk5c + (a - 0x5c000000u)) : cpu_ldl_be_data(e, a);
+}
+static inline void frn_tmr_st16(CPUFRNState *e, uint32_t a, uint32_t v)
+{
+    if (k10d_host_blk5c) stw_be_p(k10d_host_blk5c + (a - 0x5c000000u), (uint16_t)v);
+    else cpu_stw_be_data(e, a, v);
 }
 uint32_t frn_irq_level(CPUFRNState *e, unsigned vec) { return frn_icr(e, 0x440 + (vec - 16)) & 0x1F; }
 /* FR60 on-chip interrupt lines that change only when their device does (event-driven, like the board's
@@ -1616,9 +1650,9 @@ static void __attribute__((noinline)) frn_tmr_poll_slow(CPUFRNState *e, int ch)
 {
     if (!frn_tmr_run[ch] || frn_now() < frn_tmr_deadline[ch]) return;
     frn_tmr_uf[ch] = 1;
-    uint32_t ctrl = cpu_lduw_be_data(e, FRN_TMR_BASE + ch * 0x10);
+    uint32_t ctrl = frn_tmr_ld16(e, FRN_TMR_BASE + ch * 0x10);
     if (ctrl & 0x10) {             /* reload mode: next period */
-        uint32_t rl = cpu_ldl_be_data(e, FRN_TMR_BASE + ch * 0x10 + 8);
+        uint32_t rl = frn_tmr_ld32(e, FRN_TMR_BASE + ch * 0x10 + 8);
         long per = ((long)rl + 1) * ((ctrl & 0x800) ? 16 : 1) * frn_tmr_ipt;
         frn_tmr_deadline[ch] += per > 0 ? per : 1;
     } else {
@@ -1650,16 +1684,16 @@ static void frn_tmr_ctrl_written(CPUFRNState *e, int ch, uint32_t v)
     if (!old) {
         if (!(v & 0x2)) { frn_tmr_run[ch] = 0; frn_tmr_active_update(ch); return; }
         if (!(v & 0x1) || (v & 0x1000)) { frn_tmr_active_update(ch); return; }
-        uint32_t rl = cpu_ldl_be_data(e, FRN_TMR_BASE + ch * 0x10 + 8);
+        uint32_t rl = frn_tmr_ld32(e, FRN_TMR_BASE + ch * 0x10 + 8);
         frn_tmr_deadline[ch] = frn_now() + ((long)rl + 1) * ((v & 0x800) ? 16 : 1) * frn_tmr_ipt;
         frn_tmr_run[ch] = 1;
         frn_tmr_active_update(ch);
-        cpu_stw_be_data(e, FRN_TMR_BASE + ch * 0x10, v & ~0x1u);   /* TRG is write-only */
+        frn_tmr_st16(e, FRN_TMR_BASE + ch * 0x10, v & ~0x1u);   /* TRG is write-only */
         return;
     }
     if (!(v & 0x1)) { frn_tmr_run[ch] = 0; frn_tmr_active_update(ch); return; }
     if (!frn_tmr_run[ch] && !(v & 0x1000)) {
-        uint32_t rl = cpu_ldl_be_data(e, FRN_TMR_BASE + ch * 0x10 + 8);
+        uint32_t rl = frn_tmr_ld32(e, FRN_TMR_BASE + ch * 0x10 + 8);
         frn_tmr_deadline[ch] = frn_now() + ((long)rl + 1) * ((v & 0x800) ? 16 : 1) * frn_tmr_ipt;
         frn_tmr_run[ch] = 1;
     }
@@ -1701,9 +1735,9 @@ static void frn_btm_poll(CPUFRNState *e, int ch)
 {
     if (!frn_btm_run[ch] || frn_now() < frn_btm_deadline[ch]) return;
     frn_btm_uf[ch] = 1;
-    uint32_t csr = cpu_lduw_be_data(e, 0x56u + ch * 8);
+    uint32_t csr = frn_onchip_ld16(e, 0x56u + ch * 8);
     if (csr & 0x10) {                                   /* RELD: next period from TMRLR */
-        long per = ((long)cpu_lduw_be_data(e, 0x50u + ch * 8) + 1) * frn_btm_div(csr) * frn_tmr_ipt;
+        long per = ((long)frn_onchip_ld16(e, 0x50u + ch * 8) + 1) * frn_btm_div(csr) * frn_tmr_ipt;
         frn_btm_deadline[ch] += per > 0 ? per : 1;
     } else frn_btm_run[ch] = 0;
 }
@@ -1716,11 +1750,11 @@ static void frn_btm_csr_written(CPUFRNState *e, int ch, uint32_t v)
     if (!(v & 0x4)) frn_btm_uf[ch] = 0;
     if (!(v & 0x2)) { frn_btm_run[ch] = 0; }
     else if (v & 0x1) {
-        long per = ((long)cpu_lduw_be_data(e, 0x50u + ch * 8) + 1) * frn_btm_div(v) * frn_tmr_ipt;
+        long per = ((long)frn_onchip_ld16(e, 0x50u + ch * 8) + 1) * frn_btm_div(v) * frn_tmr_ipt;
         frn_btm_deadline[ch] = frn_now() + (per > 0 ? per : 1);
         frn_btm_run[ch] = 1;
     }
-    cpu_stw_be_data(e, 0x56u + ch * 8, (v & ~0x5u) | (frn_btm_uf[ch] ? 0x4u : 0));   /* TRG reads 0 */
+    frn_onchip_st16(e, 0x56u + ch * 8, (v & ~0x5u) | (frn_btm_uf[ch] ? 0x4u : 0));   /* TRG reads 0 */
     frn_onchip_irq_set(ch ? FRN_ONCHIP_IRQ_BTM1 : FRN_ONCHIP_IRQ_BTM0,
                        (frn_btm_run[ch] || frn_btm_uf[ch]) && ((v & 0x8u) != 0));
 }
@@ -1730,7 +1764,7 @@ static uint32_t frn_btm_read(CPUFRNState *e, int ch, uint32_t off, uint32_t stor
     if (off == 6) return (stored & ~0x5u) | (frn_btm_uf[ch] ? 0x4u : 0);
     if (off == 2) {                                     /* TMR: counts left in the current period */
         if (!frn_btm_run[ch]) return stored;
-        uint32_t csr = cpu_lduw_be_data(e, 0x56u + ch * 8);
+        uint32_t csr = frn_onchip_ld16(e, 0x56u + ch * 8);
         long left = (frn_btm_deadline[ch] - frn_now()) / (frn_btm_div(csr) * frn_tmr_ipt);
         return left < 0 ? 0 : (uint32_t)(left > 0xffff ? 0xffff : left);
     }
@@ -1740,7 +1774,7 @@ static inline __attribute__((always_inline)) int frn_btm_irq(CPUFRNState *e, int
 {
     if (likely(!frn_btm_run[ch] && !frn_btm_uf[ch])) return 0;
     frn_btm_poll(e, ch);
-    return frn_btm_uf[ch] && (cpu_lduw_be_data(e, 0x56u + ch * 8) & 0x8);
+    return frn_btm_uf[ch] && (frn_onchip_ld16(e, 0x56u + ch * 8) & 0x8);
 }
 static inline __attribute__((always_inline)) int frn_tmr_irq(CPUFRNState *e)
 {
@@ -1969,10 +2003,10 @@ static inline uint32_t rd16_raw(CPUFRNState *e, uint32_t a)
     { uint32_t fv; if (frn_force_lookup(a, &fv)) return fv & 0xffff; }
     { uint32_t bv; if (e->board && e->board->bus_read(e, a, 2, &bv)) return bv & 0xffff; }   /* board devices */
     { int ch = frn_tmr_ch(a); if (ch >= 0) {
-        uint32_t r = frn_tmr_ctrl_read(e, ch, cpu_lduw_be_data(e, a));
+        uint32_t r = frn_tmr_ctrl_read(e, ch, frn_tmr_ld16(e, a));
         if (frn_ft_active) fprintf(frn_ft_fp, "  R2 @0x%08x =0x%08x\n", a, r);
         return r; } }
-    { int bc = frn_btm_ch(a); if (bc >= 0) return frn_btm_read(e, bc, a & 7, cpu_lduw_be_data(e, a)); }
+    { int bc = frn_btm_ch(a); if (bc >= 0) return frn_btm_read(e, bc, a & 7, frn_onchip_ld16(e, a)); }
     { uint32_t r = frn_ld16(e, a); frn_rbw_check(e, a, 2, r); return r; }
 }
 /*
@@ -3674,8 +3708,16 @@ static inline uint32_t rd8_jit(CPUFRNState *e, uint32_t a)
         v = e->ram0_host[off & e->ram0_mask];
     } else {
         const uint8_t *h = frn_host(e, a, 1);
-        if (unlikely(!h)) return rd8(e, a);
-        v = h[0];
+        if (likely(h != NULL)) {
+            v = h[0];
+        } else if (!e->board_main && a < FRN_MCU_IO_SIZE) {
+            return frn_mcu_io_read(a, 1);
+        } else if (e->board_main && e->board && a >= e->board->bus_read_min &&
+                   e->board->bus_read(e, a, 1, &v)) {
+            v &= 0xffu;
+        } else {
+            return rd8(e, a);
+        }
     }
     if (unlikely(etr_on > 0) && frn_main_active) etr_mem(e, 0, 1, a, v);
     return v;
@@ -3686,10 +3728,40 @@ static inline uint32_t rd16_jit(CPUFRNState *e, uint32_t a)
     uint32_t v, off = a - e->ram0_base;
     if (likely(off < e->ram0_span)) {
         v = lduw_be_p(e->ram0_host + (off & e->ram0_mask));
+    } else if (e->board_main && (a - 0x50u) < 0x10u) {
+        if (e->board && a >= e->board->bus_read_min &&
+            e->board->bus_read(e, a, 2, &v)) {
+            v &= 0xffffu;
+        } else {
+            int ch = (int)((a - 0x50u) >> 3);
+            if (likely((a & 7u) == 6u)) {
+                if (unlikely(frn_btm_run[ch] && frn_now() >= frn_btm_deadline[ch])) {
+                    frn_btm_poll(e, ch);
+                }
+                v = (frn_onchip_ld16(e, a) & ~0x5u) | (frn_btm_uf[ch] ? 0x4u : 0);
+            } else {
+                v = frn_btm_read(e, ch, a & 7u, frn_onchip_ld16(e, a));
+            }
+        }
     } else {
         const uint8_t *h = frn_host(e, a, 2);
-        if (unlikely(!h)) return rd16(e, a);
-        v = lduw_be_p(h);
+        if (likely(h != NULL)) {
+            v = lduw_be_p(h);
+        } else if (!e->board_main && a + 2u <= FRN_MCU_IO_SIZE) {
+            return frn_mcu_io_read(a, 2);
+        } else if (e->board_main && a >= 0x50u) {
+            int ch;
+            if (e->board && a >= e->board->bus_read_min &&
+                e->board->bus_read(e, a, 2, &v)) {
+                v &= 0xffffu;
+            } else if ((ch = frn_tmr_ch(a)) >= 0) {
+                v = frn_tmr_ctrl_read(e, ch, frn_tmr_ld16(e, a));
+            } else {
+                return rd16(e, a);
+            }
+        } else {
+            return rd16(e, a);
+        }
     }
     if (unlikely(etr_on > 0) && frn_main_active) etr_mem(e, 0, 2, a, v);
     return v;
@@ -3702,8 +3774,13 @@ static inline uint32_t rd32_jit(CPUFRNState *e, uint32_t a)
         v = ldl_be_p(e->ram0_host + (off & e->ram0_mask));
     } else {
         const uint8_t *h = frn_host(e, a, 4);
-        if (unlikely(!h)) return rd32(e, a);
-        v = ldl_be_p(h);
+        if (likely(h != NULL)) {
+            v = ldl_be_p(h);
+        } else if (!e->board_main && a + 4u <= FRN_MCU_IO_SIZE) {
+            return frn_mcu_io_read(a, 4);
+        } else {
+            return rd32(e, a);
+        }
     }
     if (unlikely(etr_on > 0) && frn_main_active) etr_mem(e, 0, 4, a, v);
     return v;
@@ -3716,8 +3793,17 @@ static inline void wr8_jit(CPUFRNState *e, uint32_t a, uint32_t v)
         p = e->ram0_host + (off & e->ram0_mask);
     } else {
         uint32_t off1 = a - e->ram1_base;
-        if (unlikely(off1 >= e->ram1_span)) { wr8(e, a, v); return; }
-        p = e->ram1_host + (off1 & e->ram1_mask);
+        if (likely(off1 < e->ram1_span)) {
+            p = e->ram1_host + (off1 & e->ram1_mask);
+        } else if (e->onchip_host && a >= 0x2000u && a < e->onchip_size) {
+            p = e->onchip_host + a;
+        } else if (!e->board_main && a < FRN_MCU_IO_SIZE) {
+            frn_mcu_io_write(a, v & 0xffu, 1);
+            return;
+        } else {
+            wr8(e, a, v);
+            return;
+        }
     }
     if (unlikely(etr_on > 0) && frn_main_active) etr_mem(e, 1, 1, a, v & 0xffu);
     *p = (uint8_t)v;
@@ -3732,8 +3818,17 @@ static inline void wr16_jit(CPUFRNState *e, uint32_t a, uint32_t v)
         p = e->ram0_host + (off & e->ram0_mask);
     } else {
         uint32_t off1 = a - e->ram1_base;
-        if (unlikely(off1 >= e->ram1_span)) { wr16(e, a, v); return; }
-        p = e->ram1_host + (off1 & e->ram1_mask);
+        if (likely(off1 < e->ram1_span)) {
+            p = e->ram1_host + (off1 & e->ram1_mask);
+        } else if (e->onchip_host && a >= 0x2000u && e->onchip_size >= 2u && a <= e->onchip_size - 2u) {
+            p = e->onchip_host + a;
+        } else if (!e->board_main && a + 2u <= FRN_MCU_IO_SIZE) {
+            frn_mcu_io_write(a, v & 0xffffu, 2);
+            return;
+        } else {
+            wr16(e, a, v);
+            return;
+        }
     }
     if (unlikely(etr_on > 0) && frn_main_active) etr_mem(e, 1, 2, a, v & 0xffffu);
     stw_be_p(p, (uint16_t)v);
@@ -3748,8 +3843,17 @@ static inline void wr32_jit(CPUFRNState *e, uint32_t a, uint32_t v)
         p = e->ram0_host + (off & e->ram0_mask);
     } else {
         uint32_t off1 = a - e->ram1_base;
-        if (unlikely(off1 >= e->ram1_span)) { wr32(e, a, v); return; }
-        p = e->ram1_host + (off1 & e->ram1_mask);
+        if (likely(off1 < e->ram1_span)) {
+            p = e->ram1_host + (off1 & e->ram1_mask);
+        } else if (e->onchip_host && a >= 0x2000u && e->onchip_size >= 4u && a <= e->onchip_size - 4u) {
+            p = e->onchip_host + a;
+        } else if (!e->board_main && a + 4u <= FRN_MCU_IO_SIZE) {
+            frn_mcu_io_write(a, v, 4);
+            return;
+        } else {
+            wr32(e, a, v);
+            return;
+        }
     }
     if (unlikely(etr_on > 0) && frn_main_active) etr_mem(e, 1, 4, a, v);
     stl_be_p(p, v);

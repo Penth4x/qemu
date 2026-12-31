@@ -49,6 +49,7 @@ typedef struct FrnBoard {
      * BEFORE -- where the K10D's device models have always run). size is 1, 2 or 4 bytes.
      */
     bool (*bus_read)(CPUFRNState *env, uint32_t a, int size, uint32_t *v);
+    uint32_t bus_read_min;   /* lowest address bus_read() ever handles (0 = any) */
     void (*bus_write)(CPUFRNState *env, uint32_t a, int size, uint32_t v, int phase);
 
     /* The main CPU runs only while this returns true (NULL: always) -- e.g. until a companion CPU powers it. */

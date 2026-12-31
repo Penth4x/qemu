@@ -262,6 +262,7 @@ const FrnBoard k10d_board = {
     .irq_poll = k10d_irq_poll,
     .irq_taken = k10d_irq_taken,
     .bus_read = k10d_bus_read,
+    .bus_read_min = 0x40000000u,
     .main_powered = k10d_main_powered,
     .run_others = frn_mcu_run,
     .key = k10d_key_inject,

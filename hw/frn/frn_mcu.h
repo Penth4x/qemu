@@ -79,6 +79,10 @@ extern MemoryRegion *frn_mcu_flash_mr;
 extern const uint8_t *frn_mcu_xrom_host;
 extern uint32_t frn_mcu_xrom_size;
 
+/* Direct on-chip I/O access for the companion CPU's lean interpreter path (0 <= off, off + size <= FRN_MCU_IO_SIZE). */
+uint32_t frn_mcu_io_read(uint32_t off, unsigned size);
+void frn_mcu_io_write(uint32_t off, uint32_t v, unsigned size);
+
 int frn_mcu_enabled(void);
 /* the companion program is the 256 KiB at prog_offset in the update image (K10D 0x800000, K100D 0x400000);
  * body may be NULL */
