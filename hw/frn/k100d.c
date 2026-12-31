@@ -36,6 +36,7 @@
 #include "hw/frn/k10d_lcd.h"
 #include "hw/frn/k10d_sd.h"
 #include "hw/frn/k10d_capture.h"
+#include "hw/frn/prime/prime_kernels.h"
 #include "ui/console.h"
 #include "ui/input.h"
 #include "qapi/qapi-types-ui.h"
@@ -99,7 +100,12 @@ static const MemoryRegionOps bg_ops = {
 
 /* ---- the board (target/frn/board.h) ---- */
 
-static uint16_t dc_ien, dc_ist;   /* display interrupt enable / status (+0x10 / +0x12), below */
+static uint16_t dc_ien, dc_ist;   /* display/DMA interrupt enable / status (+0x10 / +0x12), below */
+static uint16_t ccd_sro_ist, ccd_sro_cfg, ccd_sro_ien = 0xffff;
+static uint16_t ccd_dma_ctrl, b2y_ctrl, b2y_ien = 0x8000, b2y_ist, b2y_dma_ctrl, raw_dma_ctrl;
+static bool ccd_vd_armed, ccd_dma_active, b2y_pend, raw_dma_pend;
+static int64_t ccd_vd_due_ns, b2y_due_ns, raw_dma_due_ns;
+static uint32_t ccd_dma_addr, ccd_dma_active_addr, ccd_field0_addr;
 
 static uint32_t k100d_reg(uint32_t a, unsigned n)
 {
@@ -165,9 +171,11 @@ static void k100d_fill(uint32_t mode)
                 for (unsigned i = 0; i < cvp; i++)
                     if ((vmask >> (31u - i * 2u)) & 1u) cvm |= 1u << (31u - i);
             }
-            k100d_copy_plane(k100d_reg(0x5006019c, 4), sstr / 2, k100d_reg(0x500601a8, 4), stride / 2,
+            /* fmt == 0 copy converts 4:2:2 source -> 4:2:0 dest (step 2 source chroma rows = sstr bytes per dest row) */
+            unsigned csstr = (fmt == 0) ? sstr : (sstr / 2);
+            k100d_copy_plane(k100d_reg(0x5006019c, 4), csstr, k100d_reg(0x500601a8, 4), stride / 2,
                              w / 2, ch, chp, cvp, chm, cvm);
-            k100d_copy_plane(k100d_reg(0x500601a0, 4), sstr / 2, k100d_reg(0x500601ac, 4), stride / 2,
+            k100d_copy_plane(k100d_reg(0x500601a0, 4), csstr, k100d_reg(0x500601ac, 4), stride / 2,
                              w / 2, ch, chp, cvp, chm, cvm);
         }
         if (getenv("FRN_LCD_LOG"))
@@ -260,6 +268,30 @@ static void k100d_jpg_poll(void)
                     (k100d_jpg_dma[0x24] << 8) | k100d_jpg_dma[0x25]);
         k100d_jpg_core[0x00f] |= (rc == 0) ? 0x08u : 0x20u;
         k100d_jpg_core[0x403] |= 0x80u;
+    } else if (cmd == 3) {
+        int rc = frn_jpg_encode(&j);
+        uint32_t sz = ((uint32_t)k100d_jpg_core[0x00b] << 16) |
+                      ((uint32_t)k100d_jpg_core[0x00c] << 8) | k100d_jpg_core[0x00d];
+        if (getenv("FRN_CAP_LOG"))
+            fprintf(stderr, "[k100d-jpg] encode rc=%d %ux%u (dma %ux%u) Y=0x%08x -> strm=0x%08x %u bytes\n",
+                    rc,
+                    (k100d_jpg_core[9] << 8) | k100d_jpg_core[10],
+                    (k100d_jpg_core[7] << 8) | k100d_jpg_core[8],
+                    (k100d_jpg_dma[4] << 8) | k100d_jpg_dma[5],
+                    (k100d_jpg_dma[6] << 8) | k100d_jpg_dma[7],
+                    ((uint32_t)k100d_jpg_dma[0x10] << 24) | ((uint32_t)k100d_jpg_dma[0x11] << 16) |
+                    ((uint32_t)k100d_jpg_dma[0x12] << 8) | k100d_jpg_dma[0x13],
+                    ((uint32_t)k100d_jpg_dma[0x28] << 24) | ((uint32_t)k100d_jpg_dma[0x29] << 16) |
+                    ((uint32_t)k100d_jpg_dma[0x2a] << 8) | k100d_jpg_dma[0x2b], sz);
+        if (rc == 0) {
+            k100d_jpg_core[0x00f] |= 0x40u;
+            k100d_jpg_core[0x403] |= 0x80u;
+        } else if (rc == 1) {
+            k100d_jpg_core[0x403] |= 0x10u;   /* stream limit overflow */
+        } else {
+            k100d_jpg_core[0x00f] |= 0x20u;
+            k100d_jpg_core[0x403] |= 0x80u;
+        }
     }
 }
 static bool k100d_jpg_irq(void)
@@ -267,7 +299,7 @@ static bool k100d_jpg_irq(void)
     uint16_t r402 = ((uint16_t)k100d_jpg_core[0x402] << 8) | k100d_jpg_core[0x403];
     return (((r402 >> 8) & r402 & 0xbc) != 0);
 }
-static void k100d_tick(CPUFRNState *env) { }
+static void k100d_tick(CPUFRNState *env) {}
 
 /*
  * Display frame interrupt. The display controller's interrupt enable (+0x10) and status (+0x12, write 1 to
@@ -293,10 +325,176 @@ static void k100d_display_frames(void)
         if (dc_next_frame <= now) dc_next_frame = now + K100D_FRAME_NS;
     }
 }
+static void k100d_ccd_fill_field(uint32_t addr)
+{
+    unsigned h_half = k100d_reg(0x5006004cu, 2);
+    unsigned w = k100d_reg(0x5006004eu, 2);
+    unsigned stride = k100d_reg(0x50060050u, 2);
+    if (!w || !h_half || !stride || w > 8192u || h_half > 4096u) return;
+    unsigned parity = 0;
+    if (ccd_field0_addr && addr == ccd_field0_addr + stride) parity = 1;
+    else ccd_field0_addr = addr;
+    unsigned h_full = h_half * 2u;
+    uint32_t m = k100d_sdram_size - 1u;
+    for (unsigned r = 0; r < h_half; r++) {
+        unsigned y = r * 2u + parity;
+        uint32_t row_off = (addr + r * stride * 2u) & m;
+        if (row_off + w * 2u > k100d_sdram_size) continue;
+        uint8_t *dst = k100d_host_sdram + row_off;
+        for (unsigned x = 0; x < w; x++) {
+            uint16_t v = frn_synth_bayer(x, y, w, h_full);
+            dst[x * 2u] = (uint8_t)(v >> 8);
+            dst[x * 2u + 1u] = (uint8_t)(v & 0xffu);
+        }
+    }
+    if (getenv("FRN_CAP_LOG"))
+        fprintf(stderr, "[k100d-cap] CCD field %u -> 0x%08x (%ux%u stride=%u)\n", parity, addr, w, h_half, stride);
+}
+
+static inline int k100d_sxt10(uint32_t v)
+{
+    v &= 0x3ffu;
+    return (v & 0x200u) ? (int)(v | ~0x3ffu) : (int)v;
+}
+
+static void k100d_b2y_unpack_row(const PrimeB2y *p, uint32_t base, unsigned in_stride, unsigned in_w,
+                                 int sy, unsigned out_w, uint16_t *dst)
+{
+    if (sy < 0) sy = 0;
+    uint32_t m = k100d_sdram_size - 1u;
+    uint32_t row_off = (base + (uint32_t)sy * in_stride) & m;
+    for (unsigned i = 0; i < out_w + 4u; i++) {
+        int sx = (int)i - 2;
+        if (sx < 0) sx = 0;
+        if ((unsigned)sx >= in_w) sx = (int)in_w - 1;
+        uint32_t po = (row_off + (uint32_t)sx * 2u) & m;
+        int v = ((int)k100d_host_sdram[po] << 8) | k100d_host_sdram[(po + 1u) & m];
+        int site = ((sy & 1) << 1) | (sx & 1);
+        v = (v * p->gain[site] + 128) >> 8;
+        if (v < 0) v = 0;
+        if (v > p->pre_clip[site]) v = p->pre_clip[site];
+        dst[i] = (uint16_t)v;
+    }
+}
+
+/*
+ * Milbeaut M-3 B2Y Bayer -> planar YCbCr develop (core 0x50010000, DMA 0x500600c0..0x500600e0):
+ *   input 12-bit unpacked BE Bayer at +0xd0 (width +0xc4, stride = in_w * 2),
+ *   output Y/Cb/Cr at +0xd4/+0xd8/+0xdc (width +0xc6, height = (+0xc8 & 0x1fff)*64 + ((+0xc8 >> 13) & 3)*16,
+ *   chroma mode from +0xc2[1:0]: 1 = 4:2:2, 0 = 4:2:0, 2 = 4:4:4).
+ *   WB gains 0x5001002a..30 (R, B, Gr, Gb), 10-bit signed CCM 0x50010060..70 (/256), clip 0x50010082..86.
+ *   Shares prime_b2y_develop_row() / prime_srgb_lut() from hw/frn/prime/prime_kernels.c.
+ */
+static void k100d_b2y_exec(void)
+{
+    unsigned in_w = k100d_reg(0x500600c4u, 2);
+    unsigned out_w = k100d_reg(0x500600c6u, 2);
+    unsigned r_c8 = k100d_reg(0x500600c8u, 2);
+    unsigned out_h = (r_c8 & 0x1fffu) * 64u + ((r_c8 >> 13) & 3u) * 16u;
+    uint32_t in_addr = k100d_reg(0x500600d0u, 4);
+    uint32_t out_y = k100d_reg(0x500600d4u, 4);
+    uint32_t out_cb = k100d_reg(0x500600d8u, 4);
+    uint32_t out_cr = k100d_reg(0x500600dcu, 4);
+    if (!in_w || !out_w || !out_h || in_w > 8192u || out_w > 8192u || out_h > 8192u) return;
+
+    PrimeB2y p;
+    memset(&p, 0, sizeof p);
+    uint16_t gr = k100d_reg(0x5001002au, 2), gb = k100d_reg(0x5001002cu, 2);
+    uint16_t ggr = k100d_reg(0x5001002eu, 2), ggb = k100d_reg(0x50010030u, 2);
+    p.gain[0] = gr ? gr : 0x100;
+    p.gain[1] = ggr ? ggr : 0x100;
+    p.gain[2] = ggb ? ggb : 0x100;
+    p.gain[3] = gb ? gb : 0x100;
+    for (int i = 0; i < 4; i++) {
+        uint16_t cl = k100d_reg(0x50010032u + i * 2u, 2) & 0x0fffu;
+        p.pre_clip[i] = cl ? cl : 0x0fff;
+    }
+    int cc_sum = 0;
+    for (int i = 0; i < 9; i++) {
+        p.cc[i] = k100d_sxt10(k100d_reg(0x50010060u + i * 2u, 2));
+        cc_sum += p.cc[i] < 0 ? -p.cc[i] : p.cc[i];
+    }
+    p.ccm_on = (cc_sum != 0);
+    for (int i = 0; i < 3; i++) {
+        uint16_t cl = k100d_reg(0x50010082u + i * 2u, 2) & 0x0fffu;
+        p.rgb_clip[i] = cl ? cl : 0x0fff;
+    }
+    p.gamma_en = 1;
+    p.gamma_r = p.gamma_g = p.gamma_b = prime_srgb_lut();
+    p.ycbcr_en = 1;
+    p.cbcr_xor = 1;
+    static const int bt601[9] = { 77, 150, 29, -43, -85, 128, 128, -107, -21 };
+    memcpy(p.yc, bt601, sizeof bt601);
+    unsigned cfmt = k100d_reg(0x500600c2u, 2) & 3u;
+    p.chroma_mode = (cfmt == 0u) ? 2 : (cfmt == 2u) ? 1 : 0;   /* 0=4:2:2, 1=4:4:4, 2=4:2:0 */
+
+    unsigned in_stride = in_w * 2u;
+    unsigned c_str = (p.chroma_mode == 1) ? out_w : (out_w >> 1);
+    unsigned bw = out_w + 4u;
+    uint16_t *win = g_malloc((size_t)5u * bw * sizeof(uint16_t));
+    uint8_t *rcb = g_malloc(out_w), *rcr = g_malloc(out_w);
+    uint8_t *cb_drop = g_malloc(c_str), *cr_drop = g_malloc(c_str);
+    uint32_t m = k100d_sdram_size - 1u;
+
+    for (int d = 0; d < 5; d++)
+        k100d_b2y_unpack_row(&p, in_addr, in_stride, in_w, d - 2, out_w, win + (size_t)d * bw);
+    for (unsigned y = 0; y < out_h; y++) {
+        if (y > 0) {
+            memmove(win, win + bw, (size_t)4u * bw * sizeof(uint16_t));
+            k100d_b2y_unpack_row(&p, in_addr, in_stride, in_w, (int)y + 2, out_w, win + (size_t)4u * bw);
+        }
+        uint32_t yo = (out_y + y * out_w) & m;
+        uint32_t cy = (p.chroma_mode == 2) ? (y >> 1) : y;
+        uint32_t cbo = (out_cb + cy * c_str) & m;
+        uint32_t cro = (out_cr + cy * c_str) & m;
+        bool emit_c = (p.chroma_mode != 2) || ((y & 1u) == 0);
+        uint8_t *py = (yo + out_w <= k100d_sdram_size) ? k100d_host_sdram + yo : NULL;
+        uint8_t *pcb = (emit_c && cbo + c_str <= k100d_sdram_size) ? k100d_host_sdram + cbo : cb_drop;
+        uint8_t *pcr = (emit_c && cro + c_str <= k100d_sdram_size) ? k100d_host_sdram + cro : cr_drop;
+        if (py) prime_b2y_develop_row(&p, win, bw, 0, 0, y & 1u, out_w, py, pcb, pcr, rcb, rcr);
+    }
+    g_free(win); g_free(rcb); g_free(rcr); g_free(cb_drop); g_free(cr_drop);
+    if (getenv("FRN_CAP_LOG"))
+        fprintf(stderr, "[k100d-cap] B2Y develop %ux%u (in=%u fmt=%u wb=%x/%x/%x/%x) 0x%08x -> Y=0x%08x Cb=0x%08x Cr=0x%08x\n",
+                out_w, out_h, in_w, p.chroma_mode, p.gain[0], p.gain[1], p.gain[2], p.gain[3],
+                in_addr, out_y, out_cb, out_cr);
+}
+
+static void k100d_cap_poll(void)
+{
+    int64_t now = frn_clock_ns();
+    if (ccd_vd_armed && now >= ccd_vd_due_ns) {
+        if (ccd_dma_active) {
+            k100d_ccd_fill_field(ccd_dma_active_addr);
+            dc_ist |= 0x1800u;      /* in-flight field RAW DMA (0x1000) + stat DMA (0x0800) complete */
+        }
+        ccd_sro_ist |= 0x0010u;     /* CCD SRO VD (0x50000006 bit 4 -> 0x9001) */
+        ccd_dma_active = (ccd_dma_ctrl & 0x4000u) != 0;
+        ccd_dma_active_addr = ccd_dma_addr;
+        if (ccd_dma_active)
+            ccd_vd_due_ns = now + 500000000LL;
+        else
+            ccd_vd_armed = false;
+    }
+    if (raw_dma_pend && now >= raw_dma_due_ns) {
+        raw_dma_pend = false;
+        dc_ist |= 0x0002u;      /* 0x500601c0 2D RAW DMA complete */
+    }
+    if (b2y_pend && now >= b2y_due_ns) {
+        b2y_pend = false;
+        k100d_b2y_exec();
+        b2y_ist |= 0x8000u;
+        dc_ist |= 0x00c0u;      /* B2Y DMA complete (0x0080 | 0x0040) */
+    }
+}
 static uint16_t k100d_irq_summary(void)
 {
     k100d_jpg_poll();   /* a deferred codec completion must not wait for the next register read */
-    return ((dc_ist & dc_ien & 0x040cu) ? 0x0010u : 0u) | (k100d_jpg_irq() ? 0x0020u : 0u);
+    k100d_cap_poll();
+    bool sro_irq = ((ccd_sro_ist & ~ccd_sro_ien & 0x07ffu) != 0);
+    bool b2y_irq = ((b2y_ist & ~b2y_ien & 0x8000u) != 0);
+    return ((dc_ist & dc_ien) ? 0x0010u : 0u) | (k100d_jpg_irq() ? 0x0020u : 0u) |
+           (b2y_irq ? 0x0080u : 0u) | (sro_irq ? 0x0100u : 0u);
 }
 
 /*
@@ -337,6 +535,7 @@ static uint8_t k100d_p9_prev;
  */
 static uint8_t sdhc[0x100];
 static uint16_t sdhc_norm_st, sdhc_err_st;
+static uint32_t sdhc_wr_words_left;
 
 static uint64_t k100d_sdhc_read(void *opaque, hwaddr off, unsigned size)
 {
@@ -372,7 +571,16 @@ static uint64_t k100d_sdhc_read(void *opaque, hwaddr off, unsigned size)
 static void k100d_sdhc_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
 {
     if (off == 0x20 && size == 4 && k10d_sd_data_write32((uint32_t)val)) {
-        if (!k10d_sd_write_ready()) sdhc_norm_st |= 0x0002u;
+        if (sdhc_wr_words_left > 0 && --sdhc_wr_words_left == 0) {
+            if (k10d_sd_write_ready()) {
+                uint8_t r[16];
+                k10d_sd_command(0x0c00u, 0, r, 0);   /* SDHCI Auto-CMD12 / block-count end */
+            }
+            sdhc[0x06] = sdhc[0x07] = 0;
+            sdhc_norm_st |= 0x0002u;
+        } else if (!k10d_sd_write_ready()) {
+            sdhc_norm_st |= 0x0002u;
+        }
         return;
     }
     if (off == 0x30 && size == 2) {
@@ -406,9 +614,16 @@ static void k100d_sdhc_write(void *opaque, hwaddr off, uint64_t val, unsigned si
         k10d_sd_dbg_regs[1] = ((uint32_t)sdhc[0x0c] << 8) | sdhc[0x0d];
         k10d_sd_dbg_regs[2] = ((uint32_t)sdhc[0x06] << 8) | sdhc[0x07];
         int sd_r = k10d_sd_command(cmd, arg, &sdhc[0x10], blksz);
+        sdhc_wr_words_left = 0;
         if (sd_r <= 0) {
             sdhc_err_st |= 0x0001u;   /* CMD_TIMEOUT (no card or dead card) */
         } else {
+            uint8_t cidx = (uint8_t)(cmd >> 8);
+            if (cidx == 24) sdhc_wr_words_left = blksz / 4u;
+            else if (cidx == 25) {
+                uint32_t cnt = ((uint32_t)sdhc[0x06] << 8) | sdhc[0x07];
+                sdhc_wr_words_left = (cnt ? cnt : 1u) * (blksz / 4u);
+            }
             sdhc_norm_st |= 0x0001u;  /* Command Complete */
             if ((cmd & 0x03u) == 0x03u || ((cmd & 0x20u) && !k10d_sd_read_ready() && !k10d_sd_write_ready()))
                 sdhc_norm_st |= 0x0002u;  /* Transfer Complete (R1b busy done or zero-pending data) */
@@ -484,6 +699,14 @@ static bool k100d_bus_read(CPUFRNState *e, uint32_t a, int size, uint32_t *v)
         *v = r;
         return true;
     }
+    if (a == 0x50000006u && size == 2) { *v = (ccd_sro_cfg & 0xf800u) | (ccd_sro_ist & 0x07ffu); return true; }
+    if (a == 0x50000008u && size == 2) { *v = ccd_sro_ien; return true; }
+    if (a == 0x50010000u && size == 2) { *v = b2y_ctrl; return true; }
+    if (a == 0x50010008u && size == 2) { *v = b2y_ist; return true; }
+    if (a == 0x5001000au && size == 2) { *v = b2y_ien; return true; }
+    if (a == 0x50060040u && size == 2) { *v = ccd_dma_ctrl; return true; }
+    if (a == 0x500600c0u && size == 2) { *v = b2y_dma_ctrl; return true; }
+    if (a == 0x500601c0u && size == 2) { *v = raw_dma_ctrl; return true; }
     if (a == 0x50020000u && size == 2) { *v = k100d_reg(0x50020000u, 2) & ~0x0008u; return true; }
     if (a == 0x50060080u && size == 2) { *v = dc_out; return true; }
     if (a == 0x70000103u && size == 1 && frn_mcu_env) {                    /* port 3: bit 0 = PA7 ack, bit 1 = PA6 busy */
@@ -545,20 +768,27 @@ static void k100d_bus_write(CPUFRNState *e, uint32_t a, int size, uint32_t v, in
             k100d_oc_tmr.end_ns = frn_clock_ns() + ((int64_t)k100d_oc_tmr.rlr + 1) * 1000LL;
         }
     }
-    if (size == 4 && a == 0x220u && phase == FRN_BUS_BEFORE_STORE && (v & 0xa0000000u) == 0xa0000000u) {
-        /* FR60 on-chip DMAC channel 4 (SD 512 B block mover, 0x101e69f0 read / 0x101e6b04 write) */
-        uint32_t dmacb = cpu_ldl_be_data(e, 0x224u);
-        uint32_t src = cpu_ldl_be_data(e, 0x1020u), dst = cpu_ldl_be_data(e, 0x1024u);
+    if (size == 4 && a >= 0x200u && a < 0x240u && (a & 7u) == 0 &&
+        phase == FRN_BUS_BEFORE_STORE && (v & 0xa0000000u) == 0xa0000000u) {
+        /* FR60 on-chip DMAC channels 0..7 (ch 0 AWB/stat 0x1014ec04, ch 4 SD 0x101e69f0/0x101e6b04) */
+        uint32_t ch = (a - 0x200u) >> 3;
+        uint32_t dmacb = cpu_ldl_be_data(e, 0x204u + ch * 8u);
+        uint32_t src = cpu_ldl_be_data(e, 0x1000u + ch * 8u), dst = cpu_ldl_be_data(e, 0x1004u + ch * 8u);
         uint32_t tc = v & 0xffffu; if (!tc) tc = 0x10000u;
         uint32_t bc = (v >> 16) & 0xfu; if (!bc) bc = 1u;
-        uint32_t words = tc * bc;
-        bool sfix = dmacb & 0x0004u;
-        bool dfix = dmacb & 0x0400u;
-        for (uint32_t i = 0; i < words; i++) {
-            uint32_t w32 = frn_hw_ld32(e, sfix ? src : src + i * 4u);
-            frn_hw_st32(e, dfix ? dst : dst + i * 4u, w32);
+        uint32_t cnt = tc * bc;
+        uint32_t tw = (dmacb >> 26) & 3u;
+        uint32_t step = (tw == 2u) ? 4u : (tw == 1u) ? 2u : 1u;
+        bool sfix = !(dmacb & 0x0400u);   /* bit 10 = source increment enable (0x18000400 SD wr, 0x18000404 memcpy) */
+        bool dfix = !(dmacb & 0x0004u);   /* bit 2  = dest increment enable   (0x18000004 SD rd, 0x18000404 memcpy) */
+        for (uint32_t i = 0; i < cnt; i++) {
+            uint32_t sa = sfix ? src : src + i * step;
+            uint32_t da = dfix ? dst : dst + i * step;
+            if (step == 4u) frn_hw_st32(e, da, frn_hw_ld32(e, sa));
+            else if (step == 2u) cpu_stw_be_data(e, da, cpu_lduw_be_data(e, sa));
+            else cpu_stb_data(e, da, cpu_ldub_data(e, sa));
         }
-        cpu_stl_be_data(e, 0x224u, (dmacb & ~0x00070000u) | 0x00030000u);
+        cpu_stl_be_data(e, 0x204u + ch * 8u, (dmacb & ~0x00070000u) | 0x00030000u);
     }
     if (size == 1 && a == 0x70000109u && phase == FRN_BUS_AFTER_STORE) {
         if ((v & 0x20u) && !(k100d_p9_prev & 0x20u)) k100d_sd_led_cnt++;
@@ -592,6 +822,63 @@ static void k100d_bus_write(CPUFRNState *e, uint32_t a, int size, uint32_t v, in
     if (a >= 0x50060000u && a < 0x50070000u && phase == (size == 4 ? FRN_BUS_BEFORE_STORE : FRN_BUS_AFTER_STORE) &&
         getenv("FRN_LCD_LOG"))
         fprintf(stderr, "[disp] reg +0x%03x <- 0x%0*x (size %d)\n", a - 0x50060000u, size * 2, v, size);
+    if (size == 2 && a == 0x50000006u && phase == FRN_BUS_AFTER_STORE) {
+        ccd_sro_cfg = (uint16_t)(v & 0xf800u);
+        ccd_sro_ist &= (uint16_t)~(v & 0x07ffu);
+    }
+    if (size == 2 && a == 0x50000008u && phase == FRN_BUS_AFTER_STORE) {
+        ccd_sro_ien = (uint16_t)v;
+    }
+    if (size == 2 && a == 0x50010000u && phase == FRN_BUS_AFTER_STORE) {
+        /* bits 7:6: 01 = start (reads 11 while active), 00 = stop (reads 00), 11 = config latch strobe (self-clears) */
+        if ((v & 0x00c0u) == 0x0040u) b2y_ctrl = (uint16_t)(v | 0x00c0u);
+        else b2y_ctrl = (uint16_t)(v & ~0x00c0u);
+    }
+    if (size == 2 && a == 0x50010008u && phase == FRN_BUS_AFTER_STORE) {
+        b2y_ist &= ~(uint16_t)v;
+    }
+    if (size == 2 && a == 0x5001000au && phase == FRN_BUS_AFTER_STORE) {
+        b2y_ien = (uint16_t)v;
+    }
+    if (size == 4 && a == 0x50060048u && phase == FRN_BUS_BEFORE_STORE) {
+        ccd_dma_addr = v;
+        if (ccd_dma_active && (ccd_dma_ctrl & 0x4000u)) {
+            ccd_vd_due_ns = frn_clock_ns() + 20000000LL;
+        }
+    }
+    if (size == 2 && a == 0x50060040u && phase == FRN_BUS_AFTER_STORE) {
+        ccd_dma_ctrl = (uint16_t)((v & ~0xa000u) | ((v & 0x4000u) << 1) | ((v & 0x1000u) << 1));
+        if ((v & 0x4000u) && !ccd_vd_armed) {
+            ccd_vd_armed = true;
+            ccd_dma_active = false;
+            ccd_vd_due_ns = frn_clock_ns() + 20000000LL;
+            if (getenv("FRN_CAP_LOG"))
+                fprintf(stderr, "[k100d-cap] CCD DMA arm addr=0x%08x t=%lld ms\n",
+                        ccd_dma_addr, (long long)(frn_clock_ns() / 1000000LL));
+        } else if (!(v & 0x4000u) && ccd_dma_active) {
+            ccd_vd_due_ns = frn_clock_ns() + 20000000LL;
+        }
+    }
+    if (size == 2 && a == 0x500600c0u && phase == FRN_BUS_AFTER_STORE) {
+        uint16_t prev = b2y_dma_ctrl;
+        b2y_dma_ctrl = (uint16_t)((v & ~0x8000u) | ((v & 0x4000u) << 1));
+        if ((v & 0x4000u) && !(prev & 0x4000u)) {
+            b2y_pend = true;
+            b2y_due_ns = frn_clock_ns() + 200000LL;
+        } else if (!(v & 0x4000u)) {
+            b2y_pend = false;
+        }
+    }
+    if (size == 2 && a == 0x500601c0u && phase == FRN_BUS_AFTER_STORE) {
+        uint16_t prev = raw_dma_ctrl;
+        raw_dma_ctrl = (uint16_t)((v & ~0x8000u) | ((v & 0x4000u) << 1));
+        if ((v & 0x4000u) && !(prev & 0x4000u)) {
+            raw_dma_pend = true;
+            raw_dma_due_ns = frn_clock_ns() + 100000LL;
+        } else if (!(v & 0x4000u)) {
+            raw_dma_pend = false;
+        }
+    }
     if (size == 2 && a == 0x50060180u && phase == FRN_BUS_AFTER_STORE && (v & 0x4000u)) k100d_fill(v);
     if (size == 2 && a == 0x50020000u && phase == FRN_BUS_AFTER_STORE && (v & 0x0008u)) k100d_resize();
     if (a >= 0x50060100u && a + (uint32_t)size <= 0x50060130u &&
@@ -634,6 +921,9 @@ static void k100d_bus_write(CPUFRNState *e, uint32_t a, int size, uint32_t v, in
                 } else if ((v & 0x01u) && (k100d_jpg_core[0x000] & 0x08u)) {
                     k100d_jpg_pend_cmd = 1;
                     k100d_jpg_due_ns = frn_clock_ns() + 100000LL;
+                } else if ((v & 0x01u) && !(k100d_jpg_core[0x000] & 0x08u)) {
+                    k100d_jpg_pend_cmd = 3;
+                    k100d_jpg_due_ns = frn_clock_ns() + 100000LL;
                 }
             }
         }
@@ -660,7 +950,7 @@ static void k100d_bus_write(CPUFRNState *e, uint32_t a, int size, uint32_t v, in
  *   byte 6 (0x3c003hi | flags):  0x10 ACDET, 0x20 AFMD, 0x80 FUNC
  *   byte 7 (0x3c070 <- UDC ch0): signed e-dial delta (k10d_companion_dial(0, +/-1))
  */
-static uint8_t k100d_keyrec[9] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+static uint8_t k100d_keyrec[9] = { 0xff, 0xff, 0xf7, 0xff, 0xff, 0xff, 0xdf, 0xff, 0xff };
 
 static void k100d_keyrec_init(void)
 {
@@ -925,6 +1215,9 @@ static void k100d_init(MachineState *machine)
     memory_region_add_subregion_overlap(sysmem, 0, bg, -1);
     memory_region_init_ram(low, NULL, "k100d.low", K100D_LOW_SIZE, &error_fatal);
     memory_region_add_subregion(sysmem, 0, low);
+    MemoryRegion *sram = g_new(MemoryRegion, 1);
+    memory_region_init_ram(sram, NULL, "k100d.sram", 0x10000u, &error_fatal);   /* 64 KiB on-chip scratch SRAM at 0x7fff0000 (AWB 0x7fffe000) */
+    memory_region_add_subregion(sysmem, 0x7fff0000u, sram);
     memory_region_init_ram(rom, NULL, "k100d.rom", K100D_ROM_SIZE, &error_fatal);
     memory_region_add_subregion(sysmem, K100D_ROM_BASE, rom);
     if (getenv("FRN_SDRAM_SIZE")) {     /* bytes, a power of two up to the window */

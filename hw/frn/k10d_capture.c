@@ -166,7 +166,7 @@ static void cap_load_sraw_once(void)
 }
 
 /* ---- Synthetic 12-bit RGGB Bayer test chart (SMPTE bars + ramp + frame) ---- */
-static uint16_t cap_synth_bayer(uint32_t x, uint32_t y, uint32_t w, uint32_t h)
+uint16_t frn_synth_bayer(uint32_t x, uint32_t y, uint32_t w, uint32_t h)
 {
     /* Active 3872x2592 crop sits around x=[32..3904), y=[16..2608) */
     static const uint16_t bars[7][3] = {
@@ -254,8 +254,8 @@ static void cap_deint_exec(void)
             }
         } else {
             for (uint32_t x = 0; x + 1 < w; x += 2) {
-                uint16_t p0 = cap_synth_bayer(x, y, w, h_full);
-                uint16_t p1 = cap_synth_bayer(x + 1, y, w, h_full);
+                uint16_t p0 = frn_synth_bayer(x, y, w, h_full);
+                uint16_t p1 = frn_synth_bayer(x + 1, y, w, h_full);
                 uint32_t o = (x >> 1) * 3u;
                 row[o]     = (uint8_t)(p0 >> 4);
                 row[o + 1] = (uint8_t)(((p0 & 0xfu) << 4) | (p1 >> 8));
@@ -714,11 +714,11 @@ static void cap_jpg_err(j_common_ptr c)
     siglongjmp(((CapJerr *)c->err)->jb, 1);
 }
 
-static int cap_jpg_huffman_loaded(void)
+static int jpg_huffman_loaded(const uint8_t *core)
 {
     /*
      * Stock initialize_white_balance_tables (0x10500964) loads all 4 standard
-     * Annex K Huffman tables into 0x40030200..0x400303d1 via
+     * Annex K Huffman tables into +0x0200..+0x03d1 via
      * prime_jpeg_core_104536e2 (0x104536e2, cases 4..11) on every encode.
      * Verify all 4 bit-length count tables (Luma DC/AC, Chroma DC/AC) are non-zero.
      */
@@ -726,7 +726,7 @@ static int cap_jpg_huffman_loaded(void)
     for (int t = 0; t < 4; t++) {
         uint32_t sum = 0;
         for (uint32_t i = 0; i < 16u; i++) {
-            sum += bank_4003[offs[t] + i];
+            sum += core[offs[t] + i];
         }
         if (sum == 0) {
             return 0;
@@ -735,36 +735,55 @@ static int cap_jpg_huffman_loaded(void)
     return 1;
 }
 
-/* Returns 0 = OK, 1 = stream size limit overflow (lim > 0 && n > lim -> 0x40030ff6 |= 0x4000),
- * -1 = rejected/error (output byte count stays 0). */
-static int cap_jpg_encode(void)
+static uint8_t *jpg_sdram_ptr(const FrnJpgState *j, uint32_t addr, uint32_t len)
 {
-    /* Clear output byte count first so a rejected/failed encode never leaks stale length */
-    bank_4003[0x000bu] = 0;
-    bank_4003[0x000cu] = 0;
-    bank_4003[0x000du] = 0;
-    wr_4003[0x000bu] = wr_4003[0x000cu] = wr_4003[0x000du] = 1;
-
-    if (!cap_jpg_huffman_loaded()) {
+    if (!j || !j->sdram || !j->sdram_size) return NULL;
+    if (j->sdram_alias) {
+        addr &= j->sdram_size - 1u;
+    }
+    if (addr >= j->sdram_size || len > j->sdram_size - addr) {
         if (cap_log) {
             fprintf(stderr,
-                    "[cap] STRICT: JPEG encode rejected — Huffman tables 0x40030200..0x4003032f not loaded\n");
+                    "[cap] STRICT: DMA addr 0x%08x (len %u) outside %u MiB physical SDRAM\n",
+                    addr, len, j->sdram_size >> 20);
+        }
+        return NULL;
+    }
+    return j->sdram + addr;
+}
+
+/* Returns 0 = OK, 1 = stream size limit overflow (lim > 0 && n > lim -> 0x40030ff6 |= 0x4000),
+ * -1 = rejected/error (output byte count stays 0). */
+int frn_jpg_encode(const FrnJpgState *j)
+{
+    /* Clear output byte count first so a rejected/failed encode never leaks stale length */
+    j->core[0x000bu] = 0;
+    j->core[0x000cu] = 0;
+    j->core[0x000du] = 0;
+    if (j->core_wr) {
+        j->core_wr[0x000bu] = j->core_wr[0x000cu] = j->core_wr[0x000du] = 1;
+    }
+
+    if (!jpg_huffman_loaded(j->core)) {
+        if (cap_log) {
+            fprintf(stderr,
+                    "[cap] STRICT: JPEG encode rejected — Huffman tables +0x0200..+0x032f not loaded\n");
         }
         return -1;
     }
 
-    uint32_t dma_w = b_rd16(bank_4003, 0x0f04u);
-    uint32_t dma_h = b_rd16(bank_4003, 0x0f06u);
-    uint32_t ystr  = b_rd16(bank_4003, 0x0f02u);
-    uint32_t cstr  = b_rd16(bank_4003, 0x0f08u);
-    uint32_t ew    = b_rd16(bank_4003, 0x0009u);
-    uint32_t eh    = b_rd16(bank_4003, 0x0007u);
-    uint32_t lim   = (uint32_t)b_rd16(bank_4003, 0x0f24u) * 512u;
-    uint32_t ya    = b_rd32(bank_4003, 0x0f10u);
-    uint32_t cba   = b_rd32(bank_4003, 0x0f14u);
-    uint32_t cra   = b_rd32(bank_4003, 0x0f18u);
-    uint32_t sa    = b_rd32(bank_4003, 0x0f28u);
-    uint8_t  mode  = bank_4003[0x0000u];
+    uint32_t dma_w = b_rd16(j->dma, 0x04u);
+    uint32_t dma_h = b_rd16(j->dma, 0x06u);
+    uint32_t ystr  = b_rd16(j->dma, 0x02u);
+    uint32_t cstr  = b_rd16(j->dma, 0x08u);
+    uint32_t ew    = b_rd16(j->core, 0x0009u);
+    uint32_t eh    = b_rd16(j->core, 0x0007u);
+    uint32_t lim   = (uint32_t)b_rd16(j->dma, 0x24u) * 512u;
+    uint32_t ya    = b_rd32(j->dma, 0x10u);
+    uint32_t cba   = b_rd32(j->dma, 0x14u);
+    uint32_t cra   = b_rd32(j->dma, 0x18u);
+    uint32_t sa    = b_rd32(j->dma, 0x28u);
+    uint8_t  mode  = j->core[0x0000u];
     int      sub   = mode & 7; /* 0=4:4:4, 1=4:2:2, 2=4:2:0 */
 
     if (!dma_w || !dma_h || dma_w > 16384 || dma_h > 16384) return -1;
@@ -775,10 +794,10 @@ static int cap_jpg_encode(void)
     if (!ystr) ystr = dma_w;
     if (!cstr) cstr = (sub == 0) ? dma_w : (dma_w >> 1);
 
-    const uint8_t *pY  = cap_sdram_ptr(ya,  dma_h * ystr);
+    const uint8_t *pY  = jpg_sdram_ptr(j, ya,  dma_h * ystr);
     uint32_t ch = (sub == 2) ? ((dma_h + 1u) >> 1) : dma_h;
-    const uint8_t *pCb = cap_sdram_ptr(cba, ch * cstr);
-    const uint8_t *pCr = cap_sdram_ptr(cra, ch * cstr);
+    const uint8_t *pCb = jpg_sdram_ptr(j, cba, ch * cstr);
+    const uint8_t *pCr = jpg_sdram_ptr(j, cra, ch * cstr);
     if (!pY || !pCb || !pCr) return -1;
 
     struct jpeg_compress_struct c;
@@ -800,12 +819,12 @@ static int cap_jpg_encode(void)
     c.in_color_space = JCS_YCbCr;
     jpeg_set_defaults(&c);
 
-    /* Use firmware quant tables at 0x40030100 / 0x40030140 if non-zero */
+    /* Use firmware quant tables at +0x0100 / +0x0140 if non-zero */
     unsigned int q0[64], q1[64];
     int q_nz = 0;
     for (int i = 0; i < 64; i++) {
-        q0[i] = bank_4003[0x0100u + i];
-        q1[i] = bank_4003[0x0140u + i];
+        q0[i] = j->core[0x0100u + i];
+        q1[i] = j->core[0x0140u + i];
         if (q0[i] || q1[i]) q_nz = 1;
         if (q0[i] == 0) q0[i] = 1;
         if (q1[i] == 0) q1[i] = 1;
@@ -822,19 +841,21 @@ static int cap_jpg_encode(void)
     c.comp_info[1].v_samp_factor = 1;
     c.comp_info[2].h_samp_factor = 1;
     c.comp_info[2].v_samp_factor = 1;
-    /* Real Body #2 silicon (DA465C14): 0x40030005..06 big-endian DRI emits FF DD + FF D0..D7 */
+    /* Real Body #2 silicon (DA465C14): +0x0005..06 big-endian DRI emits FF DD + FF D0..D7 */
     {
-        uint16_t dri = b_rd16(bank_4003, 0x0005u);
+        uint16_t dri = b_rd16(j->core, 0x0005u);
         if (dri > 0) {
             c.restart_interval = dri;
         }
     }
 
     jpeg_start_compress(&c, TRUE);
-    k10d_dma_account(K10D_DMA_JPEG, 16.4 * dma_w * dma_h);   /* Body #1: 16.4 ns per input pixel */
-    k10d_dma_touch(ya,  ystr * dma_h, 0, "JPEG Y read");
-    k10d_dma_touch(cba, cstr * dma_h, 0, "JPEG Cb read");
-    k10d_dma_touch(cra, cstr * dma_h, 0, "JPEG Cr read");
+    if (!j->sdram_alias) {
+        k10d_dma_account(K10D_DMA_JPEG, 16.4 * dma_w * dma_h);   /* Body #1: 16.4 ns per input pixel */
+        k10d_dma_touch(ya,  ystr * dma_h, 0, "JPEG Y read");
+        k10d_dma_touch(cba, cstr * dma_h, 0, "JPEG Cb read");
+        k10d_dma_touch(cra, cstr * dma_h, 0, "JPEG Cr read");
+    }
     uint8_t *row = g_malloc((size_t)ew * 3u);
     JSAMPROW rp = row;
     while (c.next_scanline < eh) {
@@ -862,23 +883,33 @@ static int cap_jpg_encode(void)
 
     int overflow = (lim > 0 && n > lim) ? 1 : 0;
     uint32_t wlen = overflow ? lim : (uint32_t)n;
-    uint8_t *dst = cap_sdram_ptr(sa, wlen);
+    uint8_t *dst = jpg_sdram_ptr(j, sa, wlen);
     if (dst && wlen > 0) {
-        k10d_dma_touch(sa, wlen, 1, "JPEG stream write");
+        if (!j->sdram_alias) {
+            k10d_dma_touch(sa, wlen, 1, "JPEG stream write");
+        }
         memcpy(dst, out, wlen);
     }
-    /* Report full encoded byte count in 24-bit big-endian 0x4003000b..0x4003000d */
+    /* Report full encoded byte count in 24-bit big-endian +0x000b..+0x000d */
     uint32_t cnt = (n > 0xfffffful) ? 0xffffffu : (uint32_t)n;
-    bank_4003[0x000bu] = (uint8_t)(cnt >> 16);
-    bank_4003[0x000cu] = (uint8_t)(cnt >> 8);
-    bank_4003[0x000du] = (uint8_t)(cnt & 0xffu);
-    wr_4003[0x000bu] = wr_4003[0x000cu] = wr_4003[0x000du] = 1;
+    j->core[0x000bu] = (uint8_t)(cnt >> 16);
+    j->core[0x000cu] = (uint8_t)(cnt >> 8);
+    j->core[0x000du] = (uint8_t)(cnt & 0xffu);
+    if (j->core_wr) {
+        j->core_wr[0x000bu] = j->core_wr[0x000cu] = j->core_wr[0x000du] = 1;
+    }
     if (cap_log) {
         fprintf(stderr, "[cap] JPEG encode %ux%u (from %ux%u) -> 0x%08x %lu bytes (wrote %u, lim %u%s)\n",
                 ew, eh, dma_w, dma_h, sa, n, wlen, lim, overflow ? " OVERFLOW" : "");
     }
     free(out);
     return overflow;
+}
+
+static int cap_jpg_encode(void)
+{
+    FrnJpgState j = { k10d_host_sdram, CAP_SDRAM_SIZE, false, bank_4003, wr_4003, bank_4003 + 0x0f00u };
+    return frn_jpg_encode(&j);
 }
 
 /*
@@ -889,22 +920,6 @@ static int cap_jpg_encode(void)
  *   returns -1: missing SOI or corrupt/missing SOF -> 0x4003000f |= 0x04 (marker error)
  *   returns -2: valid SOI hit stream limit without SOF -> 0x40030ff6 |= 0x4000 (stream limit)
  */
-static uint8_t *jpg_sdram_ptr(const FrnJpgState *j, uint32_t addr, uint32_t len)
-{
-    if (!j || !j->sdram || !j->sdram_size) return NULL;
-    if (j->sdram_alias) {
-        addr &= j->sdram_size - 1u;
-    }
-    if (addr >= j->sdram_size || len > j->sdram_size - addr) {
-        if (cap_log) {
-            fprintf(stderr,
-                    "[cap] STRICT: DMA addr 0x%08x (len %u) outside %u MiB physical SDRAM\n",
-                    addr, len, j->sdram_size >> 20);
-        }
-        return NULL;
-    }
-    return j->sdram + addr;
-}
 
 int frn_jpg_analyze(const FrnJpgState *j)
 {

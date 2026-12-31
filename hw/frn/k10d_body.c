@@ -97,7 +97,6 @@ static uint32_t brd_cam_pos, brd_cam_acc;
 
 static inline __attribute__((always_inline)) void brd_cam_tick(void)
 {
-    if (brd_k100d_mode) return;  /* K100D ASIC reg 3 bit 7 is FUNC, bit 5 is AFMD (not K10D charge/mirror) */
     static long per = -1;
     if (per < 0) { const char *e = getenv("FRN_COMPANION_CAM_PHI"); per = e && atol(e) > 0 ? atol(e) : 300; }
     uint8_t drive = (frn_mcu_io[0x05] | ~frn_mcu_io[0x405]) & 0x18;            /* undriven pins float high */
@@ -107,6 +106,16 @@ static inline __attribute__((always_inline)) void brd_cam_tick(void)
     uint32_t c = brd_cam_pos;
     bool mirror = (c >= 20 && c < 60) || (c >= 140 && c < 180);
     bool charge = (c >= 200 && c < 270) || (c >= 300 && c < 355);
+    if (brd_k100d_mode) {
+        /* K100D wires the same cam contacts to companion Port 3: bit 5 = mirror (active low, 0xe9bbe),
+         * bit 6 = charge (active high, 0xe9c08 / 0xe49fe); ASIC reg 3 bit 7/5 are FUNC/AFMD instead. */
+        uint8_t p3 = (brd_pin_in[3] & ~0x60) | (mirror ? 0 : 0x20) | (charge ? 0x40 : 0);
+        if (p3 != brd_pin_in[3] && getenv("FRN_COMPANION_PWRLOG"))
+            fprintf(stderr, "[companion] k100d cam %u: p3 %02x -> %02x at %llu\n", c, brd_pin_in[3], p3,
+                    (unsigned long long)(frn_mcu_env ? frn_mcu_env->icount : 0));
+        brd_pin_in[3] = p3;
+        return;
+    }
     uint8_t r3 = (brd_asic[3] & ~0xa0) | (mirror ? 0 : 0x20) | (charge ? 0x80 : 0);
     if (r3 != brd_asic[3] && getenv("FRN_COMPANION_PWRLOG"))
         fprintf(stderr, "[companion] cam %u: asic reg 3 %02x -> %02x at %llu\n", c, brd_asic[3], r3,
@@ -126,7 +135,7 @@ static inline __attribute__((always_inline)) void brd_key_tick(void)
     brd_pin_in[1] = off ? 0xff : (r[0] & 0xfb & brd_slot_mask());
     brd_asic[0] = r[2];
     brd_asic[1] = r[3];
-    if (brd_k100d_mode) brd_asic[3] = (brd_asic[3] & ~0x80) | (r[6] & 0x80);
+    if (brd_k100d_mode) brd_asic[3] = (brd_asic[3] & ~0xa0) | (r[6] & 0xa0);
     brd_asic[5] = (brd_asic[5] & 0xf0) | (r[4] & 0x0f);
     brd_sw_row[0] = r[3];
     brd_sw_row[1] = r[4];
@@ -297,6 +306,7 @@ static void brd_init(void)
      * main CPU's request/power/busy lines (low until it drives them) */
     memset(brd_pin_in, 0xff, sizeof(brd_pin_in));
     brd_pin_in[1] = 0xfb & brd_slot_mask();
+    if (brd_k100d_mode) brd_pin_in[3] &= ~0x40;                /* K100D charge cam idle 0 (0xe49fe / 0xede28) */
     brd_pin_in[5] &= ~0x07;
     /* FRN_COMPANION_PINS=port:value,... overrides input pin levels (hex port 0-F, byte value) */
     for (const char *e = getenv("FRN_COMPANION_PINS"); e && *e; ) {
@@ -307,7 +317,12 @@ static void brd_init(void)
         e = (*x == ',') ? x + 1 : x;
     }
     memset(brd_asic, 0xff, sizeof(brd_asic));
-    brd_asic[3] &= brd_k100d_mode ? ~0x10 : ~0x90;             /* K10D: power OK + AC; K100D: bit 7 is FUNC (idle high) */
+    if (brd_k100d_mode) {
+        brd_asic[0] &= ~0x08;                                  /* K100D card door closed (0 = closed, 0xe5018) */
+        brd_asic[3] &= ~0x30;                                  /* K100D: AC (bit 4=0) + MF (bit 5=0); bit 7 FUNC=1, bit 6 cam=1 */
+    } else {
+        brd_asic[3] &= ~0x90;                                  /* K10D: power OK + AC */
+    }
     brd_eeprom[0x3e0] = brd_eeprom[0x3e1] = brd_eeprom[0x3e2] = 0x0505;
     const char *e = getenv("FRN_COMPANION_EEPROM");
     FILE *f = e ? fopen(e, "rb") : NULL;
