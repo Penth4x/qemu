@@ -117,14 +117,33 @@ static void k100d_display_frames(void)
 static uint16_t k100d_irq_summary(void) { return (dc_ist & ((dc_ien & 0x400) | 0x0004)) ? 0x10 : 0; }
 
 /*
- * The handshake lines between main and companion, as on the K10D (k10d_body.c: request / power / busy from the
- * main to companion port 5 and its request interrupt; the companion's port A back), found on the K100D by watching
- * its link driver: it pulses main port 4 (0x70000104) bit 0 before each byte it sends and waits on main port 3
- * (0x70000103) bit 0. Mapped to the K10D lines: port 4 bit 0 = request, bit 2 = power, bit 4 = busy (inferred from
- * the order the driver raises them); port 3 bit 0 = the companion's power-ack / ready line (port A bit 7). The
- * companion's message edge (port A bit 6 rising outside a transfer) is the main's vector 31, as on the K10D.
+ * The main/companion link, wired as on the K10D (k10d_body.c), with the K100D's own pins (found in both programs):
+ *  - power: the main runs only once the companion has powered it -- companion port A bit 2 (k100d_main_powered);
+ *  - serial: the companion's UART 3 (0xC0..) clocks one byte each way per transfer with the main's serial port at
+ *    0x60 (status: RDRF bit 4, TDRE bit 3) / 0x61 (data); the companion's UART 0 drives the top LCD, as on the K10D;
+ *  - main -> companion: port 3 bit 3 = wake (companion port 5 bit 1: the main raises it at power-up and drops it
+ *    when the companion acknowledges), port 3 bit 5 = companion port 5 bit 2, port 4 bit 2 = companion port 1
+ *    bit 2 (the main raises it after the acknowledgement; the companion waits for it), and "a byte is loaded in the
+ *    main's serial port" = companion port 5 bit 0 and its rising-edge interrupt (the companion's byte routine
+ *    waits for it high before clocking and low after; the main's driver touches no pin per byte, so this is taken
+ *    to be the serial port's own line). Port 4 bit 0 (the driver's frame request, active low) reaches no companion
+ *    input in this model;
+ *  - companion -> main: port A bit 7 (acknowledge) = main port 3 bit 0; port A bit 6 rising outside a transfer
+ *    (a message) = main vector 31.
+ * With this, the power-up handshake completes and messages flow both ways; the companion still stops answering
+ * after about a hundred bytes.
  */
 static int lk_attn;
+static uint8_t lk_rx, lk_tx, lk_p3, lk_p4;
+static bool lk_rdrf, lk_tx_full;
+
+static void k100d_link_lines(void)
+{
+    if (!frn_mcu_env) return;
+    k10d_companion_link_main_write((uint8_t)(((unsigned)lk_tx_full << 6) | (((lk_p3 >> 3) & 1u) << 5) |
+                                             (((lk_p3 >> 5) & 1u) << 7)));
+    k10d_companion_set_pin(1, 2, (lk_p4 >> 2) & 1);
+}
 
 /* board interrupt sources: 0 = the SoC interrupt summary on vector 18, 1 = the companion's message line */
 static const uint8_t k100d_irq_vec[2] = { 18, 31 };
@@ -137,21 +156,11 @@ static uint32_t k100d_irq_poll(CPUFRNState *env, int lean)
 }
 static void k100d_irq_taken(CPUFRNState *env, int src) { if (src == 1) lk_attn = 0; }
 
-/*
- * The main CPU's serial port at 0x60 (status SSR) / 0x61 (data), as a clock-synchronous slave of the companion's
- * UART 0: the companion (master) clocks one byte each way per transfer -- its byte arrives in the main's receive
- * register and sets RDRF (bit 4); the main's last written byte, or 0xff if none, goes back. Measured: the
- * companion sends 0x80, then clocks 0xff every ~3070 of its instructions; the main polls RDRF and sends nothing
- * first. (Status bits as on the FR UART: RDRF bit 4, TDRE bit 3; the Milbeaut's own layout is inferred from
- * the firmware's use.)
- */
-static uint8_t lk_rx, lk_tx;
-static bool lk_rdrf, lk_tx_full;
-
 static uint8_t k100d_link_xfer(void *opaque, uint8_t from_companion)
 {
     uint8_t to_companion = lk_tx_full ? lk_tx : 0xff;
     lk_tx_full = false;
+    k100d_link_lines();
     lk_rx = from_companion;
     lk_rdrf = true;
     if (getenv("FRN_LINK_LOG"))
@@ -170,7 +179,7 @@ static uint8_t k100d_link_xfer(void *opaque, uint8_t from_companion)
 static bool k100d_bus_read(CPUFRNState *e, uint32_t a, int size, uint32_t *v)
 {
     if (a == 0x50060080u && size == 2) { *v = dc_out; return true; }
-    if (a == 0x70000103u && size == 1 && frn_mcu_env) {                    /* port 3: bit 0 = companion ready */
+    if (a == 0x70000103u && size == 1 && frn_mcu_env) {                    /* port 3: bit 0 = companion acknowledge */
         *v = (cpu_ldub_data(e, a) & ~0x01u) | (k10d_companion_link_lines(0) & 0x01u);
         return true;
     }
@@ -194,9 +203,15 @@ static bool k100d_bus_read(CPUFRNState *e, uint32_t a, int size, uint32_t *v)
 }
 static void k100d_bus_write(CPUFRNState *e, uint32_t a, int size, uint32_t v, int phase)
 {
-    if (size == 1 && a == 0x61u && phase == FRN_BUS_AFTER_STORE) { lk_tx = v; lk_tx_full = true; }   /* link send */
-    if (size == 1 && a == 0x70000104u && phase == FRN_BUS_AFTER_STORE && frn_mcu_env)            /* port 4: lines */
-        k10d_companion_link_main_write((uint8_t)(((v & 0x01u) << 6) | (((v >> 2) & 1u) << 5) | (((v >> 4) & 1u) << 7)));
+    if (size == 1 && a == 0x61u && phase == FRN_BUS_AFTER_STORE) {               /* link send */
+        lk_tx = v;
+        lk_tx_full = true;
+        k100d_link_lines();
+    }
+    if (size == 1 && (a == 0x70000103u || a == 0x70000104u) && phase == FRN_BUS_AFTER_STORE) {   /* link lines */
+        if (a == 0x70000103u) lk_p3 = (uint8_t)v; else lk_p4 = (uint8_t)v;
+        k100d_link_lines();
+    }
     if (size == 2 && a == 0x50060010u && phase == FRN_BUS_AFTER_STORE) {
         if (getenv("FRN_LCD_LOG") && v != dc_ien) fprintf(stderr, "[disp] interrupt enable 0x%04x\n", v & 0xffff);
         dc_ien = v;
@@ -219,7 +234,17 @@ static void k100d_dump_state(FILE *f)
     fprintf(f, "rom=%016llx\n", (unsigned long long)frn_hash_bytes(k100d_host_rom, K100D_ROM_SIZE));
 }
 
+/* As on the K10D, the main CPU runs only once the companion has powered it: companion port A bit 2 (latched) */
+static bool k100d_main_powered(void)
+{
+    static bool on;
+    if (!frn_mcu_env || on) return true;
+    on = (frn_mcu_io[0x0A] & frn_mcu_io[0x40A] & 0x04) != 0;
+    return on;
+}
+
 static const FrnBoard k100d_board = {
+    .main_powered = k100d_main_powered,
     .name = "k100d",
     .tick = k100d_tick,
     .tick_lean = k100d_tick,
@@ -244,7 +269,7 @@ static const FrnBoard k100d_board = {
  * no port_pins hook -- and the A/D inputs read full scale (0x3ff), the chip's default with no adc_in hook.
  */
 static const FrnMcuBody k100d_body = {
-    .uart = { [0] = { .xfer = k100d_link_xfer } },
+    .uart = { [3] = { .xfer = k100d_link_xfer } },   /* the link to the main CPU, as on the K10D */
 };
 
 static void k100d_init(MachineState *machine)
@@ -295,14 +320,13 @@ static void k100d_init(MachineState *machine)
     /* The companion's body: the K10D body's inputs (switch matrix, slot and power pins, ADC values, EEPROM, AF
      * module) as the working hypothesis -- the two cameras are expected to be very similar, and with them the
      * K100D boots through the I2C RTC, the panel and display bring-up (with the bare body it stops at the first
-     * companion exchanges). UART 0 is the K100D's own link to the main CPU; the K10D's CSIO link (UART 3) does
-     * not exist here. FRN_K100D_BODY=minimal: the bare body (inputs pulled up, ADC full scale). */
+     * companion exchanges), with the K100D's link on UART 3 as on the K10D and the K10D's top-LCD driver on
+     * UART 0. FRN_K100D_BODY=minimal: the bare body (inputs pulled up, ADC full scale). */
     static FrnMcuBody body_k10d_inputs;
     const FrnMcuBody *body = &k100d_body;
     if (!getenv("FRN_K100D_BODY") || strcmp(getenv("FRN_K100D_BODY"), "minimal")) {
         body_k10d_inputs = *k10d_body_ops();
-        body_k10d_inputs.uart[0] = k100d_body.uart[0];
-        body_k10d_inputs.uart[3] = (FrnMcuUartPeer){ 0 };
+        body_k10d_inputs.uart[3] = k100d_body.uart[3];
         body = &body_k10d_inputs;
     }
     frn_mcu_init(machine->cpu_type, k100d_host_rom, sz, 0x00400000u, body);
