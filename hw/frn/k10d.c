@@ -1583,10 +1583,10 @@ static void k10d_init(MachineState *machine)
     /* the interpreter's direct memory, tried in this order: SDRAM (aliased above the backed size), the
      * flash (direct only in read-array mode), the plain upper ROM, work RAM; and the on-chip registers */
     const FrnMemWindow win[] = {
-        { K10D_SDRAM_BASE, K10D_SDRAM_SIZE, k10d_sdram_size, k10d_host_sdram, NULL, 0 },
-        { K10D_ROM_BASE, K10D_FLASH_SIZE, K10D_FLASH_SIZE, k10d_host_rom, k10d_flash_mr, FRN_WIN_FLASH16 },
-        { K10D_ROM_BASE + K10D_FLASH_SIZE, K10D_ROM_SIZE / 2, K10D_ROM_SIZE / 2, k10d_host_rom_hi, NULL, 0 },
-        { K10D_WRAM_BASE, K10D_WRAM_SIZE, K10D_WRAM_SIZE, k10d_host_wram, NULL, 0 },
+        { K10D_SDRAM_BASE, K10D_SDRAM_SIZE, k10d_sdram_size, k10d_host_sdram, NULL, 0, k10d_host_sdram },
+        { K10D_ROM_BASE, K10D_FLASH_SIZE, K10D_FLASH_SIZE, k10d_host_rom, k10d_flash_mr, FRN_WIN_FLASH16, NULL },
+        { K10D_ROM_BASE + K10D_FLASH_SIZE, K10D_ROM_SIZE / 2, K10D_ROM_SIZE / 2, k10d_host_rom_hi, NULL, 0, NULL },
+        { K10D_WRAM_BASE, K10D_WRAM_SIZE, K10D_WRAM_SIZE, k10d_host_wram, NULL, 0, k10d_host_wram },
     };
     frn_set_windows(&cpu->env, win, ARRAY_SIZE(win));
     frn_set_rtos_taskvar(0x6a003758u, 0);   /* stock firmware: the RTOS current-task variable (halfword; 0 = idle) */

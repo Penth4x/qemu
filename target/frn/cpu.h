@@ -23,9 +23,10 @@
  */
 typedef struct FrnMemWindow {
     uint32_t base, span, size;
-    const uint8_t *host;         /* read through it only: stores always take the address space */
+    const uint8_t *host;         /* direct host backing for reads */
     MemoryRegion *romd;
     uint32_t flags;
+    uint8_t *wr_host;            /* non-NULL only for plain writable RAM (direct stores in lean mode) */
 } FrnMemWindow;
 #define FRN_MAX_WIN 4
 /* The window is a ROM device (romd) on a 16-bit bus -- a flash chip: while it is out of ROM mode the CPU reads
@@ -107,6 +108,14 @@ typedef struct CPUArchState {
     FrnMemWindow win[FRN_MAX_WIN]; /* this CPU's direct memory, set by the board (frn_set_windows) */
     int nwin;
     int flash16_win;             /* 1 + index of the FRN_WIN_FLASH16 window, 0 = none */
+    /* Cached code-fetch window (frn_fetch_host) and fast-path writable RAM windows (lean rd/wr). */
+    uint32_t fetch_base, fetch_limit;
+    const uint8_t *fetch_host;
+    const MemoryRegion *fetch_romd;
+    uint32_t ram0_base, ram0_span, ram0_mask;
+    uint8_t *ram0_host;
+    uint32_t ram1_base, ram1_span, ram1_mask;
+    uint8_t *ram1_host;
     uint8_t *onchip_host;        /* the FR60 on-chip register block (ICR etc.) as plain RAM, or NULL */
     uint32_t onchip_size;        /* bytes of plain RAM at address 0 behind onchip_host (0: unknown) */
     uint32_t code_lo, code_hi;   /* valid interrupt / INT handler addresses [lo, hi) */

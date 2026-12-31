@@ -961,9 +961,9 @@ void frn_mcu_init(const char *cpu_type, const uint8_t *image, size_t image_len, 
     env->code_hi = code_end;
     /* the interpreter's direct memory: RAM, the flash (direct only in ROM mode), the extra code ROM */
     FrnMemWindow win[3] = {
-        { FRN_MCU_RAM_BASE, FRN_MCU_RAM_SIZE, FRN_MCU_RAM_SIZE, frn_mcu_ram_host, NULL, 0 },
-        { FRN_MCU_FLASH_BASE, FRN_MCU_FLASH_SIZE, FRN_MCU_FLASH_SIZE, frn_mcu_flash_host, frn_mcu_flash_mr, 0 },
-        { FRN_MCU_XROM_BASE, frn_mcu_xrom_size, frn_mcu_xrom_size, frn_mcu_xrom_host, NULL, 0 },
+        { FRN_MCU_RAM_BASE, FRN_MCU_RAM_SIZE, FRN_MCU_RAM_SIZE, frn_mcu_ram_host, NULL, 0, frn_mcu_ram_host },
+        { FRN_MCU_FLASH_BASE, FRN_MCU_FLASH_SIZE, FRN_MCU_FLASH_SIZE, frn_mcu_flash_host, frn_mcu_flash_mr, 0, NULL },
+        { FRN_MCU_XROM_BASE, frn_mcu_xrom_size, frn_mcu_xrom_size, frn_mcu_xrom_host, NULL, 0, NULL },
     };
     frn_set_windows(env, win, frn_mcu_xrom_size ? 3 : 2);
     object_property_set_link(obj, "memory", OBJECT(&sub_root), &error_fatal);

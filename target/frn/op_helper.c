@@ -263,14 +263,62 @@ static inline const uint8_t *frn_host(CPUFRNState *e, uint32_t a, unsigned n)
     }
     return NULL;
 }
+static const uint8_t *__attribute__((noinline)) frn_fetch_host_slow(CPUFRNState *e, uint32_t a, unsigned n)
+{
+    for (int i = 0; i < e->nwin; i++) {
+        const FrnMemWindow *w = &e->win[i];
+        uint32_t off = a - w->base;
+        if (off <= w->span - n) {
+            if (!w->host || (w->romd && !memory_region_is_romd(w->romd))) return NULL;
+            uint32_t slice = 0;
+            if (off >= w->size) {
+                slice = off & ~(w->size - 1u);
+                off &= w->size - 1u;
+                if (off + n > w->size) return NULL;
+            }
+            if (w->size >= 4) {
+                e->fetch_base = w->base + slice;
+                e->fetch_limit = w->size;
+                e->fetch_host = w->host;
+                e->fetch_romd = w->romd;
+            }
+            return w->host + off;
+        }
+    }
+    return NULL;
+}
+/* Cached instruction-fetch host lookup: avoids scanning e->win[] on every instruction while
+ * checking memory_region_is_romd() live so flash command-mode transitions take effect immediately. */
+static inline const uint8_t *frn_fetch_host(CPUFRNState *e, uint32_t a, unsigned n)
+{
+    uint32_t off = a - e->fetch_base;
+    if (likely(e->fetch_host && off <= e->fetch_limit - n)) {
+        if (likely(!e->fetch_romd || memory_region_is_romd(e->fetch_romd)))
+            return e->fetch_host + off;
+    }
+    return frn_fetch_host_slow(e, a, n);
+}
 void frn_set_windows(CPUFRNState *e, const FrnMemWindow *w, int n)
 {
     assert(n <= FRN_MAX_WIN);
     e->nwin = n;
     e->flash16_win = 0;
+    e->fetch_base = 0; e->fetch_limit = 0; e->fetch_host = NULL; e->fetch_romd = NULL;
+    e->ram0_base = 0; e->ram0_span = 0; e->ram0_mask = 0; e->ram0_host = NULL;
+    e->ram1_base = 0; e->ram1_span = 0; e->ram1_mask = 0; e->ram1_host = NULL;
     for (int i = 0; i < n; i++) {
         e->win[i] = w[i];
         if ((w[i].flags & FRN_WIN_FLASH16) && !e->flash16_win) e->flash16_win = i + 1;
+        if (w[i].wr_host && !w[i].romd &&
+            w[i].size >= 4 && (w[i].size & (w[i].size - 1u)) == 0) {
+            if (!e->ram0_host) {
+                e->ram0_base = w[i].base; e->ram0_span = w[i].span;
+                e->ram0_mask = w[i].size - 1u; e->ram0_host = w[i].wr_host;
+            } else if (!e->ram1_host) {
+                e->ram1_base = w[i].base; e->ram1_span = w[i].span;
+                e->ram1_mask = w[i].size - 1u; e->ram1_host = w[i].wr_host;
+            }
+        }
     }
 }
 /* inside the flash window (cpu.h FRN_WIN_FLASH16), whatever its mode */
@@ -1458,7 +1506,6 @@ static inline void ar_wr(CPUFRNState *e, int k, uint32_t v) {
 #define AR_W(k, v) ar_wr(env, (k), (v))
 static inline uint32_t rd8_raw(CPUFRNState *e, uint32_t a);
 static inline uint32_t rd16_raw(CPUFRNState *e, uint32_t a);
-static inline uint32_t rd32_raw(CPUFRNState *e, uint32_t a);
 static inline void wr8_raw(CPUFRNState *e, uint32_t a, uint32_t v);
 static inline void wr16_raw(CPUFRNState *e, uint32_t a, uint32_t v);
 static inline void wr32_raw(CPUFRNState *e, uint32_t a, uint32_t v);
@@ -3460,9 +3507,12 @@ static const char *const frn_lean_knobs[] = {
     "FRN_DUMP_SPI", "FRN_DUMP_FLAG", "FRN_DUMP_DEV2", "FRN_DUMP_FLG", "FRN_DUMP_TF",
     /* per-instruction hooks inside frn_exec_insn that the lean idle-spin path below skips */
     "FRN_COMP_FIRSTHIT", "FRN_MAIN_FIRSTHIT", "FRN_DISAS_LO", "FRN_GUARD_LO",
-    /* hooks the table-dispatched executor (frn_exec_insn_jit) omits, and knob-gated static state inside the
-     * opcode chain (its JIT copy is a separate set of statics, so those runs stay on the default copy) */
-    "FRN_ICALL_LO", "FRN_TRACE_IRQ", "FRN_INT40_SVC", "FRN_FIX_SETFLG", "FRN_CPUCOM_ACK", "FRN_LOG_UNK", NULL };
+    /* hooks the lean executor (frn_exec_insn_jit) omits, and knob-gated static state inside the
+     * opcode chain / memory fast paths (setting any of these falls back to the full diagnostic path) */
+    "FRN_ICALL_LO", "FRN_TRACE_IRQ", "FRN_INT40_SVC", "FRN_FIX_SETFLG", "FRN_CPUCOM_ACK", "FRN_LOG_UNK",
+    "FRN_ARITY", "FRN_IOCENSUS", "FRN_SDRAM_PROFILE", "FRN_UNINIT", "FRN_UNINIT_STACK",
+    "FRN_RDHIST", "FRN_WRHIST", "FRN_RDWATCH", "FRN_RDAT_PC", "FRN_WRWATCH", "FRN_WRVAL", "FRN_WRAT_PC",
+    "FRN_FORCE", "FRN_LOG_RBW", "FRN_ARGS", "FRN_MMIO_HIST", "FRN_IOLOG_WIN", NULL };
 
 static int frn_lean_ok(void)
 {
@@ -3535,7 +3585,7 @@ static void frn_interp_lean(CPUFRNState *env)
         static uint32_t prev_pc = 0xffffffffu;
         uint32_t cur = env->pc;
         if (cur == prev_pc && likely(!env->delay_armed)) {
-            const uint8_t *h = frn_host(env, cur, 2);
+            const uint8_t *h = frn_fetch_host(env, cur, 2);
             if (h && h[0] == 0xe0 && h[1] == 0xff) return;
         }
         prev_pc = cur;
@@ -3589,22 +3639,152 @@ static inline void main_fh_note(CPUFRNState *env, uint32_t pc)
     if (!*s) *s = (uint64_t)frn_now() + 1;
 }
 
+/* Lean-mode direct RAM/ROM data accesses (FRN_JIT=1, all watchpoint/forensic memory knobs verified off
+ * by frn_lean_ok()).  Writes go only to plain writable RAM windows (wr_host != NULL: SDRAM, K10D WRAM,
+ * companion RAM) -- never ROM or flash -- and directly update the host buffer that frn_fetch_host()
+ * reads live (the TCG translator in translate.c never caches decoded guest instructions, so
+ * copied/self-modifying code in SDRAM stays coherent automatically).  MMIO, on-chip I/O, and flash
+ * command accesses fall back to rd/wr. */
+static inline uint32_t rd8_jit(CPUFRNState *e, uint32_t a)
+{
+    uint32_t v, off = a - e->ram0_base;
+    if (likely(off < e->ram0_span)) {
+        v = e->ram0_host[off & e->ram0_mask];
+    } else {
+        const uint8_t *h = frn_host(e, a, 1);
+        if (unlikely(!h)) return rd8(e, a);
+        v = h[0];
+    }
+    if (unlikely(etr_on > 0) && frn_main_active) etr_mem(e, 0, 1, a, v);
+    return v;
+}
+static inline uint32_t rd16_jit(CPUFRNState *e, uint32_t a)
+{
+    a &= ~1u;
+    uint32_t v, off = a - e->ram0_base;
+    if (likely(off < e->ram0_span)) {
+        v = lduw_be_p(e->ram0_host + (off & e->ram0_mask));
+    } else {
+        const uint8_t *h = frn_host(e, a, 2);
+        if (unlikely(!h)) return rd16(e, a);
+        v = lduw_be_p(h);
+    }
+    if (unlikely(etr_on > 0) && frn_main_active) etr_mem(e, 0, 2, a, v);
+    return v;
+}
+static inline uint32_t rd32_jit(CPUFRNState *e, uint32_t a)
+{
+    a &= ~3u;
+    uint32_t v, off = a - e->ram0_base;
+    if (likely(off < e->ram0_span)) {
+        v = ldl_be_p(e->ram0_host + (off & e->ram0_mask));
+    } else {
+        const uint8_t *h = frn_host(e, a, 4);
+        if (unlikely(!h)) return rd32(e, a);
+        v = ldl_be_p(h);
+    }
+    if (unlikely(etr_on > 0) && frn_main_active) etr_mem(e, 0, 4, a, v);
+    return v;
+}
+static inline void wr8_jit(CPUFRNState *e, uint32_t a, uint32_t v)
+{
+    uint8_t *p;
+    uint32_t off = a - e->ram0_base;
+    if (likely(off < e->ram0_span)) {
+        p = e->ram0_host + (off & e->ram0_mask);
+    } else {
+        uint32_t off1 = a - e->ram1_base;
+        if (unlikely(off1 >= e->ram1_span)) { wr8(e, a, v); return; }
+        p = e->ram1_host + (off1 & e->ram1_mask);
+    }
+    if (unlikely(etr_on > 0) && frn_main_active) etr_mem(e, 1, 1, a, v & 0xffu);
+    *p = (uint8_t)v;
+    if (unlikely(etr_on > 0) && frn_main_active && a < etr_tv + etr_tvsz && a + 1u > etr_tv) etr_taskvar(e);
+}
+static inline void wr16_jit(CPUFRNState *e, uint32_t a, uint32_t v)
+{
+    a &= ~1u;
+    uint8_t *p;
+    uint32_t off = a - e->ram0_base;
+    if (likely(off < e->ram0_span)) {
+        p = e->ram0_host + (off & e->ram0_mask);
+    } else {
+        uint32_t off1 = a - e->ram1_base;
+        if (unlikely(off1 >= e->ram1_span)) { wr16(e, a, v); return; }
+        p = e->ram1_host + (off1 & e->ram1_mask);
+    }
+    if (unlikely(etr_on > 0) && frn_main_active) etr_mem(e, 1, 2, a, v & 0xffffu);
+    stw_be_p(p, (uint16_t)v);
+    if (unlikely(etr_on > 0) && frn_main_active && a < etr_tv + etr_tvsz && a + 2u > etr_tv) etr_taskvar(e);
+}
+static inline void wr32_jit(CPUFRNState *e, uint32_t a, uint32_t v)
+{
+    a &= ~3u;
+    uint8_t *p;
+    uint32_t off = a - e->ram0_base;
+    if (likely(off < e->ram0_span)) {
+        p = e->ram0_host + (off & e->ram0_mask);
+    } else {
+        uint32_t off1 = a - e->ram1_base;
+        if (unlikely(off1 >= e->ram1_span)) { wr32(e, a, v); return; }
+        p = e->ram1_host + (off1 & e->ram1_mask);
+    }
+    if (unlikely(etr_on > 0) && frn_main_active) etr_mem(e, 1, 4, a, v);
+    stl_be_p(p, v);
+    if (unlikely(etr_on > 0) && frn_main_active && a < etr_tv + etr_tvsz && a + 4u > etr_tv) etr_taskvar(e);
+}
+static inline void push32_jit(CPUFRNState *e, uint32_t v)
+{
+    e->regs[15] -= 4;
+    wr32_jit(e, e->regs[15], v);
+}
+
+static inline uint32_t frn_ifetch16(CPUFRNState *e, uint32_t pc)
+{
+    const uint8_t *fh = frn_fetch_host(e, pc, 2);
+    return fh ? lduw_be_p(fh) : IFETCH(rd16(e, pc));
+}
+static inline uint32_t frn_ifetch32(CPUFRNState *e, uint32_t pc)
+{
+    const uint8_t *fh = frn_fetch_host(e, pc, 4);
+    return fh ? ldl_be_p(fh) : IFETCH(rd32(e, pc));
+}
+
 #define FRN_EXEC_JIT 0
-#define FRN_JL(n)
 static void frn_exec_insn(CPUFRNState *env)
 {
 #include "frn_exec_body.inc"
 }
-#undef FRN_JL
 #undef FRN_EXEC_JIT
-/* FRN_JIT=1 copy of the executor (frn_exec_body.inc): same semantics, table-dispatched, no diagnostic hooks */
+/* FRN_JIT=1 copy of the executor (frn_exec_body.inc): same semantics, no diagnostic hooks, direct
+ * register accesses (FRN_ARITY is in frn_lean_knobs), and direct RAM/ROM data fast paths. */
 #define FRN_EXEC_JIT 1
-#define FRN_JL(n) frn_jl_##n: __attribute__((unused));   /* labels the table does not target stay quiet */
+#undef AR_R
+#undef AR_W
+#define AR_R(k) (env->regs[(k)])
+#define AR_W(k, v) (env->regs[(k)] = (v))
+#define rd8(e, a)      rd8_jit((e), (a))
+#define rd16(e, a)     rd16_jit((e), (a))
+#define rd32(e, a)     rd32_jit((e), (a))
+#define wr8(e, a, v)   wr8_jit((e), (a), (v))
+#define wr16(e, a, v)  wr16_jit((e), (a), (v))
+#define wr32(e, a, v)  wr32_jit((e), (a), (v))
+#define push32(e, v)   push32_jit((e), (v))
 static void frn_exec_insn_jit(CPUFRNState *env)
 {
 #include "frn_exec_body.inc"
 }
-#undef FRN_JL
+#undef push32
+#undef wr32
+#undef wr16
+#undef wr8
+#undef rd32
+#undef rd16
+#undef rd8
+#undef AR_R
+#undef AR_W
+#define AR_R(k) ar_rd(env, (k))
+#define AR_W(k, v) ar_wr(env, (k), (v))
 #undef FRN_EXEC_JIT
 
 /* QEMU entry: one translation block = one call, which interprets a batch of guest

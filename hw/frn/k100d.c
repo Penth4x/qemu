@@ -1915,8 +1915,8 @@ static void k100d_init(MachineState *machine)
     env->code_lo = K100D_ROM_BASE;
     env->code_hi = K100D_ROM_BASE + K100D_ROM_SIZE;
     const FrnMemWindow win[] = {
-        { K100D_SDRAM_BASE, K100D_SDRAM_WIN, k100d_sdram_size, k100d_host_sdram, NULL, 0 },
-        { K100D_ROM_BASE, K100D_ROM_SIZE, K100D_ROM_SIZE, k100d_host_rom, NULL, 0 },
+        { K100D_SDRAM_BASE, K100D_SDRAM_WIN, k100d_sdram_size, k100d_host_sdram, NULL, 0, k100d_host_sdram },
+        { K100D_ROM_BASE, K100D_ROM_SIZE, K100D_ROM_SIZE, k100d_host_rom, NULL, 0, NULL },
     };
     frn_set_windows(env, win, ARRAY_SIZE(win));
     /* Stock v1.02 REALOS/FR30 has no 16-bit task-ID global: 0x800101f0 is the 32-bit current-TCB pointer
