@@ -1150,8 +1150,10 @@ static void k100d_compose(uint8_t *dst, int stride)
  *   shutter speed, 4 digits (0xc691e, also 0xc7a6e / 0xc7e08; leading digit on bytes 2/6/10/14). The leading digit's
  *     e bit (5.4) is also lit for 3 -- kept as e;
  *   aperture, 2 digits (0xc655e);
- *   field B, 2 digits on bytes 2-3 / 6-7 / 10-11 / 14-15 (0xc6c84) and field C, 2 digits on bytes 0/4/8/12 bits 4-7
- *     (0xc72f0, 0xc74d0, 0xc7592) -- not yet identified (shot counter / EV / ISO);
+ *   shots remaining, on bytes 2-3 / 6-7 / 10-11 / 14-15 (0xc6c84 / 0xc709c; clamped to 999 at 0xc72f0, its hundreds
+ *     digit shares the shutter's leading-digit position; shows the EV compensation while Av+/- is held);
+ *   the viewfinder's 2-digit EV compensation / burst-remaining readout, bytes 0/4/8/12 bits 4-7 (0xc74d0, 0xc7592,
+ *     0xc71d8) -- the same 16 bytes also drive the viewfinder strip. (Identified by Keel.)
  * every other bit (icons, bars) only in the raw grid on the right: one column per byte, bit 7 at the top.
  */
 #define K100D_PANEL_H 72
@@ -1163,10 +1165,10 @@ static const uint8_t k100d_lcd_digits[10][7] = {   /* a b c d e f g */
     { LSEG(13,5), LSEG(9,5),  LSEG(1,5),  LSEG(1,4),  LSEG(5,4),  LSEG(9,4),  LSEG(5,5) },    /* shutter 4 */
     { LSEG(13,6), LSEG(13,7), LSEG(5,7),  LSEG(1,7),  LSEG(5,6),  LSEG(9,6),  LSEG(9,7) },    /* aperture 1 */
     { LSEG(12,0), LSEG(12,1), LSEG(4,1),  LSEG(0,1),  LSEG(4,0),  LSEG(8,0),  LSEG(8,1) },    /* aperture 2 */
-    { LSEG(2,1),  LSEG(6,1),  LSEG(10,1), LSEG(14,1), LSEG(10,0), LSEG(2,0),  LSEG(6,0) },    /* field B 1 */
-    { LSEG(3,7),  LSEG(7,7),  LSEG(11,7), LSEG(15,7), LSEG(11,6), LSEG(3,6),  LSEG(7,6) },    /* field B 2 */
-    { LSEG(12,6), LSEG(12,7), LSEG(4,7),  LSEG(0,7),  LSEG(4,6),  LSEG(8,6),  LSEG(8,7) },    /* field C 1 */
-    { LSEG(12,4), LSEG(12,5), LSEG(4,5),  LSEG(0,5),  LSEG(4,4),  LSEG(8,4),  LSEG(8,5) },    /* field C 2 */
+    { LSEG(2,1),  LSEG(6,1),  LSEG(10,1), LSEG(14,1), LSEG(10,0), LSEG(2,0),  LSEG(6,0) },    /* shots left, tens */
+    { LSEG(3,7),  LSEG(7,7),  LSEG(11,7), LSEG(15,7), LSEG(11,6), LSEG(3,6),  LSEG(7,6) },    /* shots left, ones */
+    { LSEG(12,6), LSEG(12,7), LSEG(4,7),  LSEG(0,7),  LSEG(4,6),  LSEG(8,6),  LSEG(8,7) },    /* viewfinder 1 */
+    { LSEG(12,4), LSEG(12,5), LSEG(4,5),  LSEG(0,5),  LSEG(4,4),  LSEG(8,4),  LSEG(8,5) },    /* viewfinder 2 */
 };
 #define K100D_LCD_ON  0x1a1a1a
 #define K100D_LCD_OFF 0xb6bea8
