@@ -22,8 +22,12 @@ cross() {   # $1 = extra CFLAGS for meson built-in options
 echo "== zlib"; [ -f $S/zlib.tar.xz ] || curl -Lfs -o $S/zlib.tar.xz https://github.com/madler/zlib/releases/download/v1.3.2/zlib-1.3.2.tar.xz
 mkdir -p $S/zlib && tar xJf $S/zlib.tar.xz -C $S/zlib --strip-components=1
 ( cd $S/zlib && emconfigure ./configure --prefix=$TARGET --static && emmake make install -j$N )
-echo "== libffi"; [ -d $S/libffi ] || git clone -q https://github.com/libffi/libffi $S/libffi
-( cd $S/libffi && git checkout -q v3.5.2 && { autoreconf -fi > $S/libffi-autoreconf.log 2>&1 || { cat $S/libffi-autoreconf.log; exit 1; }; } && emconfigure ./configure --host=wasm64-unknown-linux --prefix=$TARGET \
+# the release tarball ships a generated configure: no autoreconf, so no dependency on the host's libtool/ltdl macros
+# (Ubuntu's autoreconf failed on LT_SYS_SYMBOL_USCORE without libltdl-dev)
+echo "== libffi"; [ -f $S/libffi.tar.gz ] || curl -Lfs -o $S/libffi.tar.gz https://github.com/libffi/libffi/releases/download/v3.5.2/libffi-3.5.2.tar.gz
+echo "f3a3082a23b37c293a4fcd1053147b371f2ff91fa7ea1b2a52e335676bac82dc  $S/libffi.tar.gz" | sha256sum -c - >/dev/null
+rm -rf $S/libffi && mkdir -p $S/libffi && tar xzf $S/libffi.tar.gz -C $S/libffi --strip-components=1
+( cd $S/libffi && emconfigure ./configure --host=wasm64-unknown-linux --prefix=$TARGET \
     --enable-static --disable-shared --disable-dependency-tracking --disable-builddir --disable-multi-os-directory --disable-raw-api --disable-docs \
   && emmake make install SUBDIRS='include' -j$N )
 echo "== pixman"; [ -d $S/pixman ] || git clone -q https://gitlab.freedesktop.org/pixman/pixman $S/pixman
