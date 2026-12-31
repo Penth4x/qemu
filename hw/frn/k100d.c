@@ -12,7 +12,9 @@
  * Everything not modelled reads back what was written (FRN_LOG_UNMAPPED=1 logs each address once).
  *
  * Modelled devices:
- *   0x6c000060/64  a 16-bit reload timer (control / reload): underflow, control bit 2, after reload + 1 us.
+ *   0x6c000060..77 four 16-bit reload timers, 6 bytes apart (control +0, count +2, reload +4): underflow,
+ *                  control bit 2, after reload + 1 us.
+ *   0x70000108/0c  cable detects, active low, read as idle: port 8 bit 3 (video out), port C bit 6 (USB).
  */
 #include "qemu/osdep.h"
 #include "qemu/error-report.h"
@@ -130,16 +132,14 @@ static uint16_t k100d_irq_summary(void) { return (dc_ist & ((dc_ien & 0x400) | 0
  *  - companion -> main: port A bit 7 (acknowledge) = main port 3 bit 0 and external interrupt channel 5 (vector
  *    21); port A bit 6 (busy) = main port 3 bit 1, its rising edge outside a transfer (a message) = external
  *    interrupt channel 6 (vector 22). Both are taken only while the main enables them (ENIR 0x41 bits 5 / 6).
- *  - 0x6c000060 (control) / 0x6c000064 (reload) is a 16-bit reload timer the driver uses for its per-byte
- *    time-outs and delays: underflow (bit 2) after reload + 1 microseconds.
+ *  - 0x6c000060 + 6 * n (control) / + 4 (reload): four 16-bit reload timers; channel 0 times the driver's per-byte
+ *    waits, channel 1 the panel start-up delays. Underflow (bit 2) after reload + 1 microseconds.
  * Found with Keel (K10D CPUCOM decompile).
  */
 static int lk_attn, lk_ack_irq;
 static uint8_t lk_rx, lk_tx, lk_p3, lk_p4;
 static bool lk_rdrf, lk_tx_full;
-static uint16_t tmr60_csr, tmr60_rlr;
-static bool tmr60_run;
-static int64_t tmr60_end_ns;
+static struct { uint16_t csr, rlr; bool run; int64_t end_ns; } k100d_tmr[4];   /* 0x6c000060 + 6 * channel */
 
 static void k100d_link_lines(void)
 {
@@ -209,14 +209,17 @@ static bool k100d_bus_read(CPUFRNState *e, uint32_t a, int size, uint32_t *v)
         lk_rdrf = false;
         return true;
     }
-    if (size == 2 && a == 0x6c000060u) {     /* 16-bit reload timer (dev 0xc3) TMCSR */
-        if (tmr60_run && frn_clock_ns() >= tmr60_end_ns) {
-            tmr60_csr |= 0x0004u;
-            if (!(tmr60_csr & 0x0010u)) tmr60_run = false;
+    if (size == 2 && a >= 0x6c000060u && a < 0x6c000078u && (a - 0x6c000060u) % 6u == 0) {   /* reload timer control */
+        unsigned ch = (a - 0x6c000060u) / 6u;
+        if (k100d_tmr[ch].run && frn_clock_ns() >= k100d_tmr[ch].end_ns) {
+            k100d_tmr[ch].csr |= 0x0004u;
+            if (!(k100d_tmr[ch].csr & 0x0010u)) k100d_tmr[ch].run = false;
         }
-        *v = tmr60_csr;
+        *v = k100d_tmr[ch].csr;
         return true;
     }
+    if (a == 0x70000108u && size == 1) { *v = cpu_ldub_data(e, a) | 0x08u; return true; }   /* no video cable */
+    if (a == 0x7000010cu && size == 1) { *v = cpu_ldub_data(e, a) | 0x40u; return true; }   /* no USB cable */
     return false;
 }
 static void k100d_bus_write(CPUFRNState *e, uint32_t a, int size, uint32_t v, int phase)
@@ -229,19 +232,20 @@ static void k100d_bus_write(CPUFRNState *e, uint32_t a, int size, uint32_t v, in
         if (a == 0x70000103u) lk_p3 = (uint8_t)v; else lk_p4 = (uint8_t)v;
         k100d_link_lines();
     }
-    if (size == 2 && a == 0x6c000064u && phase == FRN_BUS_AFTER_STORE) {
-        tmr60_rlr = (uint16_t)v;
-    }
-    if (size == 2 && a == 0x6c000060u && phase == FRN_BUS_AFTER_STORE) {
-        uint16_t w = (uint16_t)v;
-        if (!(w & 0x0004u)) tmr60_csr &= ~0x0004u;
-        tmr60_csr = (tmr60_csr & 0x0004u) | (w & ~0x0005u);
-        if ((w & 0x0003u) == 0x0003u) {
-            tmr60_csr &= ~0x0004u;
-            tmr60_run = true;
-            tmr60_end_ns = frn_clock_ns() + ((int64_t)tmr60_rlr + 1) * 1000LL;
-        } else if (!(w & 0x0002u)) {
-            tmr60_run = false;
+    if (size == 2 && a >= 0x6c000060u && a < 0x6c000078u && phase == FRN_BUS_AFTER_STORE) {   /* reload timers */
+        unsigned ch = (a - 0x6c000060u) / 6u, reg = (a - 0x6c000060u) % 6u;
+        if (reg == 4) k100d_tmr[ch].rlr = (uint16_t)v;
+        if (reg == 0) {
+            uint16_t w = (uint16_t)v;
+            if (!(w & 0x0004u)) k100d_tmr[ch].csr &= ~0x0004u;
+            k100d_tmr[ch].csr = (k100d_tmr[ch].csr & 0x0004u) | (w & ~0x0005u);
+            if ((w & 0x0003u) == 0x0003u) {
+                k100d_tmr[ch].csr &= ~0x0004u;
+                k100d_tmr[ch].run = true;
+                k100d_tmr[ch].end_ns = frn_clock_ns() + ((int64_t)k100d_tmr[ch].rlr + 1) * 1000LL;
+            } else if (!(w & 0x0002u)) {
+                k100d_tmr[ch].run = false;
+            }
         }
     }
     if (a >= 0x50060000u && a < 0x50070000u && phase == FRN_BUS_AFTER_STORE && getenv("FRN_LCD_LOG"))
