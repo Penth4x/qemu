@@ -314,8 +314,12 @@ void frn_mcu_tick(void)
         SubTimer *t = &sub_tmr[i];
         if (!t->running) continue;
         uint16_t csr = sub_tmcsr(t);
-        uint32_t div = 1u << csl_sh[(csr >> 10) & 3];
+        /* MB91F362 reload timer 0 CSL=11 counts external TIN0 (SAFOX VIII pixel clock); ADCS1 STS=01
+         * triggers one ADC0 conversion per pixel-clock edge (K100D 0xd0316..0xd0362). */
+        bool af_clk = i == 0 && ((csr >> 10) & 3) == 3 && (frn_mcu_io[0x79] & 0x0cu) == 0x04u;
+        uint32_t div = af_clk ? 128u : (1u << csl_sh[(csr >> 10) & 3]);
         for (t->pre += frn_mcu_cpi; t->pre >= div; t->pre -= div) {
+            if (af_clk) { sub_adc_done(&sub_adc[0]); dirty = true; }
             if (t->tmr-- != 0) continue;
             frn_mcu_io[t->base + 7] |= 0x04;                      /* UF */
             dirty = true;
@@ -394,10 +398,12 @@ void frn_mcu_tick_lean(void)
         SubTimer *t = &sub_tmr[i];
         if (!t->running) continue;
         uint16_t csr = sub_tmcsr(t);
-        uint32_t sh_ = csl_sh[(csr >> 10) & 3], div = 1u << sh_;
+        bool af_clk = i == 0 && ((csr >> 10) & 3) == 3 && (frn_mcu_io[0x79] & 0x0cu) == 0x04u; /* TIN0 + ADC0 STS=01 */
+        uint32_t sh_ = af_clk ? 7u : csl_sh[(csr >> 10) & 3], div = 1u << sh_;
         uint32_t acc = t->pre + frn_mcu_cpi, n = acc >> sh_;               /* div is a power of two */
-        if (n <= t->tmr) { t->tmr -= n; t->pre = acc & (div - 1); continue; }   /* no underflow in n steps */
+        if (!af_clk && n <= t->tmr) { t->tmr -= n; t->pre = acc & (div - 1); continue; }   /* no underflow in n steps */
         for (t->pre += frn_mcu_cpi; t->pre >= div; t->pre -= div) {
+            if (af_clk) { sub_adc_done(&sub_adc[0]); dirty = true; }
             if (t->tmr-- != 0) continue;
             frn_mcu_io[t->base + 7] |= 0x04;
             dirty = true;
@@ -879,6 +885,12 @@ const uint8_t *frn_mcu_flash(void)
 }
 
 int frn_mcu_flash_dirty(void) { return sub_fl_dirty; }
+
+uint16_t frn_mcu_tmr0(uint16_t *rlr)
+{
+    if (rlr) *rlr = sub_tmr[0].tmrlr;
+    return sub_tmr[0].tmr;
+}
 
 /*
  * The companion runs one instruction per FRN_COMPANION_RATIO (default 4) main ones, stepped after each main

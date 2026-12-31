@@ -90,5 +90,7 @@ void frn_mcu_tick_lean(void);           /* FRN_JIT=1: same effects, fewer host i
 void frn_mcu_extint(int bank, int ch, int level);  /* external interrupt pin */
 /* turn up/down counter `ch` (0 = UDCR0 at 0xB3, 1 = UDCR1 at 0xB2) by `delta` counts */
 void frn_mcu_udc_add(int ch, uint8_t delta);
+/* current 16-bit reload timer 0 count (and reload register if rlr != NULL), for SAFOX pixel-clock readout */
+uint16_t frn_mcu_tmr0(uint16_t *rlr);
 
 #endif

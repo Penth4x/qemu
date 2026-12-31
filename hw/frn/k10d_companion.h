@@ -25,6 +25,7 @@ void k10d_companion_set_k100d_mode(bool on);              /* K100D ASIC reg 3 la
 bool k100d_flash_is_up(void);                             /* K100D built-in flash head popped up (FLPOP low) */
 void k100d_flash_set_up(bool up);                         /* latch K100D built-in flash head open/closed */
 uint16_t k100d_af_leds(void);                             /* K100D 11-point SAFOX VIII AF-LED lit bitmask */
+uint8_t k100d_af_uart_xfer(void *opaque, uint8_t tx);     /* K100D SAFOX VIII UART2 status/cmd peer */
 
 /* the main CPU's side of the link (target/frn/op_helper.c) */
 uint8_t k10d_companion_link_lines(uint8_t stored);   /* main reads 0x50000106 */

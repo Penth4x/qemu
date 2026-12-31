@@ -1297,8 +1297,8 @@ static void k100d_compose(uint8_t *dst, int stride)
  *   Viewfinder LCD strip (dark green backlit glass, lit while the meter is active):
  *     3-digit counter / EV comp / M-mode meter deviation (0xc71d8 / 0xc739a / 0xc74d0 / 0xc7592): hundreds 0/4/8/12
  *       b2-3 (0xfa990..b7; seg g 8.3 doubles as EV minus), tens b4-5 (0xfa95c..83), ones b6-7 (0xfa928..4f), dec 0.6;
- *     icons: VF flash ready (14.3; 0xc64de), +/- (0.4), AE-L * (15.1; 0xc6f80), AF-confirm hexagon (0.2; 0xc6e10),
- *       Shake Reduction SR (15.6; 0xc6f70), card/SD status (2.3; 0xdf4f0);
+ *     icons: VF flash ready (14.3; 0xc64de), +/- (0.4), AE-L * (0.2; 0xc6e10), AF-confirm hexagon (2.3; 0xdf4f0 /
+ *       0xcda52), Shake Reduction SR (15.6; 0xc6f70), bracketing/EV indicator (15.1; 0xc6f80);
  *     11-point SAFOX VIII AF-point LED diamond (k100d_af_leds, companion ASIC regs 8/9/10 via 0xfc784 / 0xe2482 /
  *       0xe24fc / 0xe6f36; drawn red like the K10D panel in k10d_display.c).
  * Every byte/bit is also shown in the raw 16x8 grid on the right (one column per byte 0x70..0x7f, bit 7 at the top).
@@ -1431,16 +1431,16 @@ static void k100d_draw_panel(uint8_t *dst, int stride)
     for (int d = 0; d < 3; d++)
         k100d_lcd_digit(dst, stride, 128 + d * 13, vy + 4, 9, 18, 2, k100d_vf_digits[d], K100D_VF_ON, K100D_VF_OFF);
     k100d_rect(dst, stride, 151, vy + 20, 2, 2, k100d_lcd_bit(LSEG(0,6)) ? K100D_VF_ON : K100D_VF_OFF);
-    /* VF AE-L '*' (15.1), AF-confirm hexagon (0.2), Shake Reduction 'SR' (15.6), SD/card (2.3) */
+    /* VF AE-L '*' (0.2; 0xc6e10), AF-confirm hexagon (2.3; 0xdf4f0 / 0xcda52), SR (15.6), bracket/EV (15.1) */
     k100d_lcd_glyph(dst, stride, 186, vy + 8, 2, "101010111010101",
-                    k100d_lcd_bit(LSEG(15,1)) ? K100D_VF_ON : K100D_VF_OFF);
-    k100d_lcd_glyph(dst, stride, 214, vy + 8, 2, "010111111111010",
                     k100d_lcd_bit(LSEG(0,2)) ? K100D_VF_ON : K100D_VF_OFF);
+    k100d_lcd_glyph(dst, stride, 214, vy + 8, 2, "010111111111010",
+                    k100d_lcd_bit(LSEG(2,3)) ? K100D_VF_ON : K100D_VF_OFF);
     k100d_lcd_glyph(dst, stride, 242, vy + 8, 2, "111100111001111",
                     k100d_lcd_bit(LSEG(15,6)) ? K100D_VF_ON : K100D_VF_OFF);
     k100d_lcd_glyph(dst, stride, 250, vy + 8, 2, "110101110101101",
                     k100d_lcd_bit(LSEG(15,6)) ? K100D_VF_ON : K100D_VF_OFF);
-    k100d_rect(dst, stride, 286, vy + 9, 8, 8, k100d_lcd_bit(LSEG(2,3)) ? 0xff4030 : K100D_VF_OFF);
+    k100d_rect(dst, stride, 286, vy + 9, 8, 8, k100d_lcd_bit(LSEG(15,1)) ? K100D_VF_ON : K100D_VF_OFF);
 }
 
 static bool k100d_display_update(void *opaque)
@@ -1627,6 +1627,7 @@ static void k100d_init(MachineState *machine)
     if (!getenv("FRN_K100D_BODY") || strcmp(getenv("FRN_K100D_BODY"), "minimal")) {
         k10d_companion_set_k100d_mode(true);
         body_k10d_inputs = *k10d_body_ops();
+        body_k10d_inputs.uart[2].xfer = k100d_af_uart_xfer;   /* K100D SAFOX VIII AF module is on UART 2 (0x70, 0xd0910) */
         body_k10d_inputs.uart[3] = k100d_body.uart[3];
         body = &body_k10d_inputs;
     }

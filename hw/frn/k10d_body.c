@@ -51,7 +51,9 @@ static bool brd_k100d_mode;
 static bool k100d_flash_up;                  /* built-in flash head popped up -> ASIC reg 1 bit 5 (FLPOP) LOW */
 static bool k100d_adc2_override;             /* user set FRN_COMPANION_ADC=2:... */
 static uint32_t k100d_flash_cap_q8 = 0xa000; /* 8.8 flash capacitor ADC level (thresholds 0xbb/0xc4/0xcd) */
-static uint8_t brd_asic9_prev, brd_asicb_prev;
+static uint8_t brd_asic9_prev, brd_asicb_prev, brd_asic7_prev;
+static int k100d_lens_idx;                   /* KAF lens 19-byte ROM shift index (0xdfb8a / 0xdfd54) */
+static int k100d_af_rx_idx;                  /* SAFOX VIII UART2 4-byte status index (0xd09e4) */
 
 void k10d_companion_set_k100d_mode(bool on)
 {
@@ -75,6 +77,15 @@ static uint8_t brd_af_xfer(void *opaque, uint8_t tx)
     brd_af_busy = 200;
     brd_af_ready = false;
     return 0xff;
+}
+
+/* K100D SAFOX VIII AF module on UART 2 (0x70, CS = P2.3 low, 0xd0908 cmd / 0xd09e4 4-byte status):
+ * Integration completion (P5.7 low) is driven by ASIC reg 0x0e (0xd0a96), not by UART 2 command bytes.
+ * 0xd09e4 reads 4 status bytes into 0x3cf00..0x3cf03 (0xeee4fc40 = all 18 lines done, bit 0 error = 0). */
+uint8_t k100d_af_uart_xfer(void *opaque, uint8_t tx)
+{
+    static const uint8_t status[4] = { 0xee, 0xe4, 0xfc, 0x40 };
+    return (tx == 0xff && k100d_af_rx_idx < 4) ? status[k100d_af_rx_idx++] : 0xff;
 }
 
 /*
@@ -255,7 +266,12 @@ static void brd_port_written(uint32_t a)
             if ((brd_asic_reg | brd_p0_prev) & 0x10) brd_asic[r] = (brd_asic[r] & 0x0f) | nib << 4;
             else brd_asic[r] = (brd_asic[r] & 0xf0) | nib;
             if (r == 0x0e) { brd_af_busy = 40; brd_af_ready = false; }
-            if (r == 0x07) brd_beeper(brd_asic[7] & (brd_k100d_mode ? 0x03 : 0x01));
+            if (r == 0x07) {
+                brd_beeper(brd_asic[7] & (brd_k100d_mode ? 0x03 : 0x01));
+                if (brd_k100d_mode && (brd_asic[7] & 0xf0u) == 0xe0u && (brd_asic7_prev & 0xf0u) != 0xe0u)
+                    k100d_lens_idx = 0;      /* K100D KAF lens CS asserted (0xdfbcc: ASIC 7 hi 0xf0 -> 0xe0) */
+                brd_asic7_prev = brd_asic[7];
+            }
             if (brd_k100d_mode && r == 0x09) {
                 /* K100D built-in flash pop-up latch solenoid: ASIC reg 9 bit 1 (0x02, 0xe5696 -> 0xe56b0). */
                 if (!(brd_asic9_prev & 0x02) && (brd_asic[9] & 0x02) && !k100d_flash_up) {
@@ -282,7 +298,7 @@ static void brd_port_written(uint32_t a)
                         (unsigned long long)(frn_mcu_env ? frn_mcu_env->icount : 0));
         }
     }
-    if ((brd_p2_prev & 0x08) && !(p2 & 0x08)) { brd_af_busy = 0; brd_af_ready = false; }
+    if ((brd_p2_prev & 0x08) && !(p2 & 0x08)) { brd_af_busy = 0; brd_af_ready = false; k100d_af_rx_idx = 0; }
     brd_p0_prev = p0;
     brd_p2_prev = p2;
     if (getenv("FRN_COMPANION_PWRLOG") && a != 0 && a != 0x400) {
@@ -337,6 +353,45 @@ static uint8_t brd_slot_mask(void)
     return m;
 }
 
+static void k100d_eeprom_defaults(void)
+{
+    /* Nominal synthetic SAFOX VIII defaults in the companion 93C86 EEPROM (mirrored at 0x3ec00..0x3f3ff
+     * by 0xe8400), used only when no FRN_COMPANION_EEPROM file is supplied.  Leaving 0x3f288 zero causes
+     * 0xd0276 -> 0xcea5a to underflow count 0 -> 0xffffffff on the first AF readout.
+     * Provenance:
+     *   - ROM-proven constants: line_len {116x3, 88x5, 52x2} (0xcffa4..0xd0152 buffer strides 0xe8/0xb0/0x68),
+     *     window widths 0x26/0x2c (0xcffb0 / 0xd005e / 0xd4cb8), sensor-present mask 0xeee69f8d (0xcf7ba).
+     *   - Synthetic ideal sensor calibration: uniform flat-field PRNU shading 0xf0 across 0x3ec02..0x3f199
+     *     (1432 B), 20x unity channel gains 0x0100 (1.0 in 8.8), zero focus-shift offsets, nominal AGC 0x3c.
+     *   - Shared SAFOX VIII timing/tolerance defaults (a_off, ab_gap, target 0x0384, clamp 0x02a4, SAFOX
+     *     config 0xf7f2 / 0x77x12, af_tol): nominal values matching the K10D/K100D SAFOX VIII EEPROM layout. */
+    uint8_t ee[2048] = { 0 };
+    static const uint8_t win_w[11] = { 0x26, 0x28, 0x26, 0x28, 0x36, 0x2c, 0x2c, 0x2c, 0x2c, 0x2c, 0x2c };
+    static const uint8_t line_len[10] = { 116, 116, 116, 88, 88, 88, 88, 88, 52, 52 };
+    static const uint8_t a_off[10] = { 70, 78, 62, 55, 23, 23, 23, 23, 17, 17 };
+    static const uint8_t ab_gap[10] = { 124, 124, 124, 58, 58, 58, 58, 58, 142, 142 };
+    static const uint8_t af_tol[20] = {
+        0x0a, 0x19, 0x16, 0x00, 0x0a, 0x0a, 0x0a, 0x00, 0x02, 0x00,
+        0xa6, 0x00, 0x7d, 0xc0, 0x14, 0x04, 0x19, 0x96, 0x7d, 0x56,
+    };
+    memset(ee + 0x002, 0xf0, 0x598);
+    for (int i = 0; i < 20; i++) {
+        ee[0x5c0 + 2 * i] = 0x01;
+        ee[0x610 + 2 * i] = 0x01;
+        ee[0x638 + i] = 0x3c;
+    }
+    ee[0x650] = 0x03; ee[0x651] = 0x84; ee[0x652] = 0x02; ee[0x653] = 0xa4;
+    memcpy(ee + 0x674, win_w, sizeof(win_w));
+    memcpy(ee + 0x688, line_len, sizeof(line_len));
+    memcpy(ee + 0x692, a_off, sizeof(a_off));
+    memcpy(ee + 0x69c, ab_gap, sizeof(ab_gap));
+    ee[0x6ae] = 0xf7; ee[0x6af] = 0xf2;
+    memset(ee + 0x6b0, 0x77, 12);
+    ee[0x6bc] = 0xee; ee[0x6bd] = 0xe6; ee[0x6be] = 0x9f; ee[0x6bf] = 0x8d;
+    memcpy(ee + 0x6c0, af_tol, sizeof(af_tol));
+    for (int i = 0; i < 1024; i++) brd_eeprom[i] = (uint16_t)(ee[2 * i] << 8 | ee[2 * i + 1]);
+}
+
 static void brd_init(void)
 {
     /* input pins idle high (pull-ups); port 1 bit 2 low = power switch ON; port 5 bits 0-2 are the
@@ -356,6 +411,7 @@ static void brd_init(void)
     memset(brd_asic, 0xff, sizeof(brd_asic));
     if (brd_k100d_mode) {
         brd_asic[0] &= ~0x08;                                  /* K100D card door closed (0 = closed, 0xe5018) */
+        brd_asic[2] &= ~0x20;                                  /* K100D KAF lens aperture ring in 'A' position (0xdfb28) */
         brd_asic[3] &= ~0x30;                                  /* K100D: AC (bit 4=0) + MF (bit 5=0); bit 7 FUNC=1, bit 6 cam=1 */
         brd_asic[4] &= ~0x02;                                  /* K100D: no external hotshoe flash attached (0xc4254 / 0xc4dd8) */
         brd_asic[9] &= ~0xfcu;                                 /* K100D: AF-point LEDs off at reset (keep bit 1 = 1) */
@@ -370,8 +426,10 @@ static void brd_init(void)
         if (reg >= 0 && reg < 16) brd_asic[reg] = (uint8_t)val;
         e = (*x == ',') ? x + 1 : x;
     }
+    brd_asic7_prev = brd_asic[7];
     brd_asic9_prev = brd_asic[9];
     brd_asicb_prev = brd_asic[0x0b];
+    if (brd_k100d_mode) k100d_eeprom_defaults();
     brd_eeprom[0x3e0] = brd_eeprom[0x3e1] = brd_eeprom[0x3e2] = 0x0505;
     const char *e = getenv("FRN_COMPANION_EEPROM");
     FILE *f = e ? fopen(e, "rb") : NULL;
@@ -564,7 +622,20 @@ static uint8_t lcd_xfer(void *opaque, uint8_t tx)
 {
     static int log = -1;
     if (log < 0) log = getenv("FRN_LCDLOG") ? 1 : 0;
-    if (!lcd_sel) return 0xff;
+    if (!lcd_sel) {
+        if (brd_k100d_mode && (brd_asic[7] & 0xf0u) == 0xe0u) {
+            /* Emulated 50 mm KAF lens reply using the K100D companion ROM's own built-in 16-byte KAF
+             * reference packet (0xe022a..0xe027a), NOT data read from a physical lens:
+             * 0x18 header (2-of-5 popcount=2, classic KAF 0x0008), 0x41 (non-KAF2), 0xfb trailer (2-of-3). */
+            static const uint8_t kaf_rom[19] = {
+                0x18, 0xd4, 0x2d, 0xb5, 0x86, 0x03, 0x4f, 0x41,
+                0x51, 0x28, 0x89, 0x3c, 0x01, 0x11, 0xa6, 0xfb,
+                0x00, 0x00, 0x00,
+            };
+            return k100d_lens_idx < (int)sizeof(kaf_rom) ? kaf_rom[k100d_lens_idx++] : 0xff;
+        }
+        return 0xff;
+    }
     if (lcd_addr < 0) {
         if (tx >= 0x70 && tx <= 0x7f) lcd_addr = tx & 0x0f;
     } else {
@@ -687,9 +758,57 @@ void k10d_companion_dial(int dial, int detents)
 
 static uint16_t k10d_adc_in[16];
 
+static inline uint8_t k100d_ee_byte(unsigned off)
+{
+    uint16_t w = brd_eeprom[(off >> 1) & 0x3ff];
+    return (off & 1) ? (w & 0xff) : (w >> 8);
+}
+
+/* Synthetic in-focus optical bar target fed to K100D SAFOX VIII phase-correlation (0xd016e -> 0xd0ef4):
+ * ADC0 ch 1 is inverted by the firmware (~adc & 0x3ff) - dark_avg (0xd0f48..0xd0f58), so high ADC (0x380)
+ * is dark and low ADC (0x120) is bright.  Every line's A-half and B-half receive the exact same aperiodic
+ * bar profile at pixel index idx (0..L-1) using the active EEPROM geometry (0x3f288/0x3f292/0x3f29c) so
+ * phase lag = 0 (defocus = 0 um) with strong contrast across all 20 sub-windows and no periodic aliasing;
+ * dark-reference and guard pixels return 0x380. */
+static uint16_t k100d_safox_adc(void)
+{
+    static const uint8_t bar_widths[] = { 7, 5, 9, 6, 11, 5, 8, 7, 10, 6, 9, 5, 8, 7, 13 };
+    uint16_t rlr = 0, tmr = frn_mcu_tmr0(&rlr);
+    int line = -1, r5 = 0;
+    if (rlr == 0x1c8) { line = 2; r5 = 0x1c9; }
+    else if (rlr == 0x1d0) { line = 0; r5 = 0x1d1; }
+    else if (rlr == 0x1d8) { line = 1; r5 = 0x1d9; }
+    else if (rlr == 0x78f) {                                   /* lines 3..9 combined sweep (0xd003e..0xd0150) */
+        if (tmr >= 0x660) { line = 3; r5 = 0x790; }
+        else { line = 9 - (tmr / 0x110); r5 = (10 - line) * 0x110; }
+    }
+    int idx = -1;
+    if (line >= 0 && line < 10) {
+        int len = k100d_ee_byte(0x688 + line);
+        int a_start = r5 - k100d_ee_byte(0x692 + line);
+        int b_start = a_start - len - k100d_ee_byte(0x69c + line);
+        if (tmr < a_start && tmr >= a_start - len) idx = a_start - 1 - tmr;
+        else if (tmr < b_start && tmr >= b_start - len) idx = b_start - 1 - tmr;
+    }
+    if (idx < 0) return 0x380;                                 /* dark reference / guard band */
+    int pos = 0, bright = 0;
+    for (size_t i = 0; i < sizeof(bar_widths); i++) {
+        int next = pos + bar_widths[i];
+        if (idx < next) {
+            if (idx == pos || idx == next - 1) return 0x240;   /* symmetric 1-pixel edge for clean sub-pixel lag */
+            return bright ? 0x120 : 0x360;
+        }
+        pos = next;
+        bright = !bright;
+    }
+    return 0x380;
+}
+
 /* the A/D inputs: FRN_COMPANION_ADC=ch:value,... (10-bit), else 0x300 (channel 1: 0x080) */
 static uint16_t k10d_adc(int ch)
 {
+    if (brd_k100d_mode && (ch & 15) == 1 && (frn_mcu_io[0x79] & 0x0cu) == 0x04u)
+        return k100d_safox_adc();                              /* K100D SAFOX VIII external pixel-clock readout */
     if (brd_k100d_mode && (ch & 15) == 2 && !k100d_adc2_override)
         return (uint16_t)(k100d_flash_cap_q8 >> 8);            /* K100D flash cap 8-bit voltage (0xdaf44) */
     return k10d_adc_in[ch & 15];
