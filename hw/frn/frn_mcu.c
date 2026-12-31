@@ -128,16 +128,18 @@ static SubTimer sub_tmr[] = {
 #define SUB_NTMR ((int)(sizeof(sub_tmr) / sizeof(sub_tmr[0])))
 
 /*
- * 16-bit free-running timer 0 and its output compare unit: TCDT 0xD8 (the count), TCCS 0xDA/0xDB
- * (low byte: STOP bit 4, MODE bit 3 = clear the count on a compare-0 match, CLR bit 2 = write 1 to
- * clear, CLK bits 1-0), OCCP1 0xE8, OCCP0 0xEA, OCS1/OCS0 0xEC/0xED (OCS0: IOP1 bit 7 / IOP0 bit 6
- * match flags, write 0 clears, 1 keeps; IOE1 bit 5 / IOE0 bit 4; CST1 bit 1 / CST0 bit 0 enable the
- * compares). A compare-1 match with IOE1 requests vector 62, the program's metering and shutter
- * scheduler: it runs OCCP0 = 0x7D00 as the period and re-arms OCCP1 relative to TCDT. The count
- * clock for CLK 0-3 is taken as phi/4, /8, /16, /32 (an assumption; the program uses CLK 3).
+ * 16-bit free-running timers 0/1 and their output compare units:
+ *   FRT0: TCDT0 0xD8, TCCS0 0xDA/0xDB, OCCP1 0xE8, OCCP0 0xEA, OCS1/OCS0 0xEC/0xED (compare 1 -> vec 62).
+ *   FRT1: TCDT1 0xD4, TCCS1 0xD6/0xD7, OCCP3 0xE4, OCCP2 0xE6, OCS3/OCS2 0xEE/0xEF (compare 2 -> vec 59,
+ *         compare 3 -> vec 60; reset STOP=1).
+ * TCCS low byte: STOP bit 4, MODE bit 3 = clear count on compare-0/2 match, CLR bit 2 = write 1 to clear,
+ * CLK bits 1-0 = phi/4, /8, /16, /32 (CLK 3 = phi/32 = 250 kHz = 4 us/tick is confirmed by K10D FUN_000ecc26
+ * dividing TCDT1 by 0xFA for ms and FUN_000eaf7a shifting TCDT1 << 2 for us).
+ * OCS low byte: IOP1/3 bit 7 / IOP0/2 bit 6 (write 0 clears, 1 keeps), IOE1/3 bit 5 / IOE0/2 bit 4,
+ * CST1/3 bit 1 / CST0/2 bit 0.
  */
-static uint16_t sub_frt;
-static uint32_t sub_frt_pre;                 /* phi cycles toward the next count */
+static uint16_t sub_frt, sub_frt1;
+static uint32_t sub_frt_pre, sub_frt1_pre;   /* phi cycles toward the next count (FRT0 0xD8, FRT1 0xD4) */
 
 /*
  * PPG channels 0-5 at 0x120 + 8n (FR60 manual chapter "PPG"): PTMR +0 (R), PCSR +2 (cycle), PDUT +4
@@ -260,12 +262,15 @@ static void sub_irq_update(void)
         uint8_t lo = frn_mcu_io[sub_ppg[i].base + 7];
         if (sub_ppg[i].vec && (lo & 0x10) && (lo & 0x20)) SUB_REQ(sub_ppg[i].vec);
     }
-    /* external interrupts: EIRR & ENIR; bank 0 (0x40) -> vectors 16..23; bank 1 (0xD0) -> one
-     * vector, 37 (its handler reads EIRR1 0xD0) */
+    /* external interrupts: EIRR & ENIR; bank 0 (0x40) -> vectors 16..23; bank 1 (0xD0) -> vector 37
+     * (bit 0 = main-CPU link REQ) and vector 42 (bit 5 = AF encoder photo-interrupter, shared with TMR2) */
     uint8_t p0 = frn_mcu_io[0x40] & frn_mcu_io[0x41];
     for (int ch = 0; ch < 8; ch++) if (p0 & (1u << ch)) SUB_REQ(16 + ch);
-    if (frn_mcu_io[0xD0] & frn_mcu_io[0xD1]) SUB_REQ(37);
+    if ((frn_mcu_io[0xD0] & frn_mcu_io[0xD1]) & ~0x20u) SUB_REQ(37);
+    if ((frn_mcu_io[0xD0] & frn_mcu_io[0xD1]) & 0x20u) SUB_REQ(42);
     if ((frn_mcu_io[0xED] & 0xA0) == 0xA0) SUB_REQ(62);       /* OCU compare 1: IOP1 && IOE1 */
+    if ((frn_mcu_io[0xEF] & 0x50) == 0x50) SUB_REQ(59);       /* OCU compare 2: IOP2 && IOE2 */
+    if ((frn_mcu_io[0xEF] & 0xA0) == 0xA0) SUB_REQ(60);       /* OCU compare 3: IOP3 && IOE3 */
     for (int i = 0; i < SUB_NUART; i++) {
         SubUart *u = &sub_uart[i];
         uint8_t ssr = frn_mcu_io[u->base];
@@ -314,6 +319,8 @@ void frn_mcu_tick(void)
         SubTimer *t = &sub_tmr[i];
         if (!t->running) continue;
         uint16_t csr = sub_tmcsr(t);
+        /* TMR2 CSL=11 counts external TIN2 (AF encoder photo-interrupter, clocked by frn_mcu_af_pulse). */
+        if (i == 2 && ((csr >> 10) & 3) == 3) continue;
         /* MB91F362 reload timer 0 CSL=11 counts external TIN0 (SAFOX VIII pixel clock); ADCS1 STS=01
          * triggers one ADC0 conversion per pixel-clock edge (K100D 0xd0316..0xd0362). */
         bool af_clk = i == 0 && ((csr >> 10) & 3) == 3 && (frn_mcu_io[0x79] & 0x0cu) == 0x04u;
@@ -355,7 +362,7 @@ void frn_mcu_tick(void)
             g->ptmr = g->pcsr;
         }
     }
-    if (!(frn_mcu_io[0xDB] & 0x10)) {                          /* free-running timer 0 + compares */
+    if (!(frn_mcu_io[0xDB] & 0x10)) {                          /* free-running timer 0 + compares 0/1 */
         uint32_t div = 4u << (frn_mcu_io[0xDB] & 3);
         for (sub_frt_pre += frn_mcu_cpi; sub_frt_pre >= div; sub_frt_pre -= div) {
             sub_frt++;
@@ -364,6 +371,19 @@ void frn_mcu_tick(void)
             if ((ocs & 0x01) && sub_frt == (frn_mcu_io[0xEA] << 8 | frn_mcu_io[0xEB])) {
                 frn_mcu_io[0xED] |= 0x40;
                 if (frn_mcu_io[0xDB] & 0x08) sub_frt = 0;
+            }
+        }
+    }
+    if (!(frn_mcu_io[0xD7] & 0x10)) {                          /* free-running timer 1 + compares 2/3 */
+        uint32_t div = 4u << (frn_mcu_io[0xD7] & 3);
+        for (sub_frt1_pre += frn_mcu_cpi; sub_frt1_pre >= div; sub_frt1_pre -= div) {
+            sub_frt1++;
+            uint8_t ocs = frn_mcu_io[0xEF];
+            if ((ocs & 0x02) && sub_frt1 == (frn_mcu_io[0xE4] << 8 | frn_mcu_io[0xE5])) { frn_mcu_io[0xEF] |= 0x80; dirty = true; }
+            if ((ocs & 0x01) && sub_frt1 == (frn_mcu_io[0xE6] << 8 | frn_mcu_io[0xE7])) {
+                frn_mcu_io[0xEF] |= 0x40;
+                dirty = true;
+                if (frn_mcu_io[0xD7] & 0x08) sub_frt1 = 0;
             }
         }
     }
@@ -398,6 +418,7 @@ void frn_mcu_tick_lean(void)
         SubTimer *t = &sub_tmr[i];
         if (!t->running) continue;
         uint16_t csr = sub_tmcsr(t);
+        if (i == 2 && ((csr >> 10) & 3) == 3) continue;                    /* external TIN2 (AF encoder) */
         bool af_clk = i == 0 && ((csr >> 10) & 3) == 3 && (frn_mcu_io[0x79] & 0x0cu) == 0x04u; /* TIN0 + ADC0 STS=01 */
         uint32_t sh_ = af_clk ? 7u : csl_sh[(csr >> 10) & 3], div = 1u << sh_;
         uint32_t acc = t->pre + frn_mcu_cpi, n = acc >> sh_;               /* div is a power of two */
@@ -454,6 +475,19 @@ void frn_mcu_tick_lean(void)
             if ((ocs & 0x01) && sub_frt == (frn_mcu_io[0xEA] << 8 | frn_mcu_io[0xEB])) {
                 frn_mcu_io[0xED] |= 0x40;
                 if (frn_mcu_io[0xDB] & 0x08) sub_frt = 0;
+            }
+        }
+    }
+    if (!(frn_mcu_io[0xD7] & 0x10)) {
+        uint32_t div = 4u << (frn_mcu_io[0xD7] & 3);
+        for (sub_frt1_pre += frn_mcu_cpi; sub_frt1_pre >= div; sub_frt1_pre -= div) {
+            sub_frt1++;
+            uint8_t ocs = frn_mcu_io[0xEF];
+            if ((ocs & 0x02) && sub_frt1 == (frn_mcu_io[0xE4] << 8 | frn_mcu_io[0xE5])) { frn_mcu_io[0xEF] |= 0x80; dirty = true; }
+            if ((ocs & 0x01) && sub_frt1 == (frn_mcu_io[0xE6] << 8 | frn_mcu_io[0xE7])) {
+                frn_mcu_io[0xEF] |= 0x40;
+                dirty = true;
+                if (frn_mcu_io[0xD7] & 0x08) sub_frt1 = 0;
             }
         }
     }
@@ -519,7 +553,9 @@ static uint8_t sub_rd8(uint32_t a)
         if (a == g->base + 1) return g->ptmr & 0xff;
         if (a == g->base + 6) return frn_mcu_io[a] & ~0x40;    /* STGR reads 0 */
     }
-    if (a == 0xD8) return sub_frt >> 8;                    /* TCDT: the running count */
+    if (a == 0xD4) return sub_frt1 >> 8;                   /* TCDT1: the running count */
+    if (a == 0xD5) return sub_frt1 & 0xff;
+    if (a == 0xD8) return sub_frt >> 8;                    /* TCDT0: the running count */
     if (a == 0xD9) return sub_frt & 0xff;
     for (int i = 0; i < SUB_NUART; i++) {
         SubUart *u = &sub_uart[i];
@@ -645,10 +681,14 @@ static void sub_wr8(uint32_t a, uint8_t v)
         sub_irq_update();
         return;
     }
-    if (a == 0xD8) { sub_frt = (sub_frt & 0x00ff) | v << 8; return; }   /* TCDT: load the count */
+    if (a == 0xD4) { sub_frt1 = (sub_frt1 & 0x00ff) | v << 8; return; }   /* TCDT1: load the count */
+    if (a == 0xD5) { sub_frt1 = (sub_frt1 & 0xff00) | v; return; }
+    if (a == 0xD7) { if (v & 0x04) { sub_frt1 = 0; sub_frt1_pre = 0; } frn_mcu_io[a] = v & ~0x04; return; }
+    if (a == 0xD8) { sub_frt = (sub_frt & 0x00ff) | v << 8; return; }   /* TCDT0: load the count */
     if (a == 0xD9) { sub_frt = (sub_frt & 0xff00) | v; return; }
-    if (a == 0xDB) { if (v & 0x04) sub_frt = 0; frn_mcu_io[a] = v & ~0x04; return; }   /* TCCS: CLR */
+    if (a == 0xDB) { if (v & 0x04) sub_frt = 0; frn_mcu_io[a] = v & ~0x04; return; }   /* TCCS0: CLR */
     if (a == 0xED) { frn_mcu_io[a] = (v & 0x3f) | (frn_mcu_io[a] & v & 0xc0); sub_irq_update(); return; }
+    if (a == 0xEF) { frn_mcu_io[a] = (v & 0x3f) | (frn_mcu_io[a] & v & 0xc0); sub_irq_update(); return; }
     if (a == 0x48C) {                                      /* WPCR: WIF write 0 clears; WCL 0 clears count */
         frn_mcu_io[a] = (v & ~0x80) | ((v & 0x80) ? (frn_mcu_io[a] & 0x80) : 0);
         if (!(v & 0x01)) sub_wt_count = 0;
@@ -815,6 +855,7 @@ void frn_mcu_init(const char *cpu_type, const uint8_t *image, size_t image_len, 
     const char *cpi = getenv("FRN_COMPANION_CPI");
     if (cpi && atoi(cpi) > 0) frn_mcu_cpi = atoi(cpi);
     memset(frn_mcu_io + 0x440, 0x1f, 0x30);              /* ICRs reset to level 31 (disabled) */
+    frn_mcu_io[0xD7] = 0x10;                             /* TCCS1 resets stopped (STOP=1) */
     for (int i = 0; i < SUB_NUART; i++) sub_uart[i].tdre = true;   /* SSR reset 00001000B */
     if (body && body->init) body->init();
     for (int i = 0; body && i < SUB_NUART; i++) sub_uart[i].peer = body->uart[i];
@@ -890,6 +931,19 @@ uint16_t frn_mcu_tmr0(uint16_t *rlr)
 {
     if (rlr) *rlr = sub_tmr[0].tmrlr;
     return sub_tmr[0].tmr;
+}
+void frn_mcu_af_pulse(void)
+{
+    SubTimer *t = &sub_tmr[2];
+    if (t->running && ((sub_tmcsr(t) >> 10) & 3) == 3) {
+        if (t->tmr-- == 0) {
+            frn_mcu_io[t->base + 7] |= 0x04;               /* UF */
+            if (sub_tmcsr(t) & 0x10) t->tmr = t->tmrlr;    /* RELD */
+            else { t->running = false; frn_mcu_io[t->base + 7] &= ~0x02; }
+        }
+    }
+    frn_mcu_io[0xD0] |= 0x20;                              /* EIRR1 ch5 -> vec 42 when ENIR1 b5 set */
+    sub_irq_update();
 }
 
 /*

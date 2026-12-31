@@ -92,5 +92,7 @@ void frn_mcu_extint(int bank, int ch, int level);  /* external interrupt pin */
 void frn_mcu_udc_add(int ch, uint8_t delta);
 /* current 16-bit reload timer 0 count (and reload register if rlr != NULL), for SAFOX pixel-clock readout */
 uint16_t frn_mcu_tmr0(uint16_t *rlr);
+/* clock one external AF encoder pulse on TIN2 (TMR2 when CSL=11) and EIRR1 ch5 (vec 42) */
+void frn_mcu_af_pulse(void);
 
 #endif
