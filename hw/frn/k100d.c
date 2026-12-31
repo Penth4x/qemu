@@ -17,6 +17,8 @@
  *   0x70000108/0c  cable detects, active low, read as idle: port 8 bit 3 (video out), port C bit 6 (USB).
  *   0x50060000     the display controller's scan-out, shown in a qemu window and saved by FRN_FRAMES (below);
  *                  keys typed in the window are the rear buttons (k100d_key).
+ *   0x72000000     SDHCI host controller (backed by k10d_sd.c / FRN_SD), FR60 on-chip DMAC ch 4 (0x220/0x224,
+ *                  0x1020/0x1024), and on-chip reload timer 0x58/0x5e (used by the SD driver's delay loop).
  */
 #include "qemu/osdep.h"
 #include "qemu/error-report.h"
@@ -32,6 +34,7 @@
 #include "hw/frn/k10d_companion.h"
 #include "hw/frn/frn_i2c_rtc.h"
 #include "hw/frn/k10d_lcd.h"
+#include "hw/frn/k10d_sd.h"
 #include "ui/console.h"
 #include "ui/input.h"
 #include "qapi/qapi-types-ui.h"
@@ -145,6 +148,107 @@ static int lk_attn, lk_ack_irq;
 static uint8_t lk_rx, lk_tx, lk_p3, lk_p4;
 static bool lk_rdrf, lk_tx_full;
 static struct { uint16_t csr, rlr; bool run; int64_t end_ns; } k100d_tmr[4];   /* 0x6c000060 + 6 * channel */
+static struct { uint16_t csr, rlr; bool run; int64_t end_ns; } k100d_oc_tmr;   /* on-chip 0x58 TMRLR / 0x5e TMCSR (SD delay 0x101e4b66) */
+static unsigned k100d_sd_led_cnt;
+static uint8_t k100d_p9_prev;
+
+/*
+ * SDHCI host controller at 0x72000000 (standard big-endian SDHCI, backed by hw/frn/k10d_sd.c / FRN_SD):
+ *   +0x00..+0x0f SDMA/blksz/blkcnt/arg/mode/cmd, +0x10..+0x1f R1/R2 responses, +0x20 32-bit buffer port,
+ *   +0x24 present state (bits 16-19 card insert/stable/CD/WP, bit 11 buf-read-en, bit 10 buf-write-en),
+ *   +0x2c clock (+0x2d bit 1 stable), +0x2f sw reset, +0x30/+0x32 normal/error int status (W1C),
+ *   +0x40/+0x42 capabilities (24 MHz base clock, 3.3/3.0/1.8V).
+ * The K100D SD driver polls +0x30/+0x24 directly (no SDHCI IRQ) and moves 512 B blocks with on-chip
+ * FR60 DMAC ch 4 (0x220 DMACA4 / 0x224 DMACB4 / 0x1020 DMASA4 / 0x1024 DMADA4).
+ */
+static uint8_t sdhc[0x100];
+static uint16_t sdhc_norm_st, sdhc_err_st;
+
+static uint64_t k100d_sdhc_read(void *opaque, hwaddr off, unsigned size)
+{
+    if (off == 0x20 && size == 4) {
+        uint32_t dv;
+        if (k10d_sd_data_read32(&dv)) {
+            if (!k10d_sd_read_ready()) sdhc_norm_st |= 0x0002u;
+            return dv;
+        }
+    }
+    if (off <= 0x27 && off + size > 0x24) {
+        sdhc[0x24] = 0x01;
+        sdhc[0x25] = k10d_sd_present() ? (k10d_sd_write_protected() ? 0x07u : 0x0fu) : 0x00u;
+        sdhc[0x26] = (k10d_sd_read_ready() ? 0x08u : 0u) | (k10d_sd_write_ready() ? 0x04u : 0u);
+        sdhc[0x27] = 0x00;
+    }
+    if (off <= 0x31 && off + size > 0x30) {
+        uint16_t st = (sdhc_norm_st & 0x01ffu) | (k10d_sd_read_ready() ? 0x0020u : 0u) |
+                      (k10d_sd_write_ready() ? 0x0010u : 0u) | ((sdhc_err_st & 0x01ffu) ? 0x8000u : 0u);
+        sdhc[0x30] = st >> 8;
+        sdhc[0x31] = st & 0xff;
+    }
+    if (off <= 0x33 && off + size > 0x32) {
+        uint16_t es = sdhc_err_st & 0x01ffu;
+        sdhc[0x32] = es >> 8;
+        sdhc[0x33] = es & 0xff;
+    }
+    uint64_t v = 0;
+    for (unsigned i = 0; i < size; i++) v = (v << 8) | sdhc[(off + i) & 0xff];
+    return v;
+}
+
+static void k100d_sdhc_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+{
+    if (off == 0x20 && size == 4 && k10d_sd_data_write32((uint32_t)val)) {
+        if (!k10d_sd_write_ready()) sdhc_norm_st |= 0x0002u;
+        return;
+    }
+    if (off == 0x30 && size == 2) {
+        sdhc_norm_st &= ~(uint16_t)(val & 0x81ffu);
+        sdhc[0x30] = sdhc_norm_st >> 8;
+        sdhc[0x31] = sdhc_norm_st & 0xff;
+        return;
+    }
+    if (off == 0x32 && size == 2) {
+        sdhc_err_st &= ~(uint16_t)(val & 0x01ffu);
+        sdhc[0x32] = sdhc_err_st >> 8;
+        sdhc[0x33] = sdhc_err_st & 0xff;
+        return;
+    }
+    for (unsigned i = 0; i < size; i++) sdhc[(off + size - 1 - i) & 0xff] = (val >> (8 * i)) & 0xff;
+    if (off <= 0x2f && off + size > 0x2f) {
+        uint8_t rst = sdhc[0x2f];
+        if (rst & 0x01u) { sdhc_norm_st = 0; sdhc_err_st = 0; memset(&sdhc[0x34], 0, 8); }
+        if (rst & 0x02u) sdhc_err_st &= ~0x000fu;
+        if (rst & 0x04u) sdhc_err_st &= ~0x0070u;
+        sdhc[0x2f] = 0;
+    }
+    sdhc[0x2d] |= 0x02;   /* internal clock stable */
+    if (off <= 0x0e && off + size > 0x0e) {
+        uint16_t cmd = ((uint16_t)sdhc[0x0e] << 8) | sdhc[0x0f];
+        uint32_t arg = ((uint32_t)sdhc[0x08] << 24) | ((uint32_t)sdhc[0x09] << 16) |
+                       ((uint32_t)sdhc[0x0a] << 8) | sdhc[0x0b];
+        uint32_t blksz = (((uint32_t)sdhc[0x04] << 8) | sdhc[0x05]) & 0xfffu;
+        k10d_sd_dbg_regs[0] = ((uint32_t)sdhc[0] << 24) | ((uint32_t)sdhc[1] << 16) |
+                              ((uint32_t)sdhc[2] << 8) | sdhc[3];
+        k10d_sd_dbg_regs[1] = ((uint32_t)sdhc[0x0c] << 8) | sdhc[0x0d];
+        k10d_sd_dbg_regs[2] = ((uint32_t)sdhc[0x06] << 8) | sdhc[0x07];
+        int sd_r = k10d_sd_command(cmd, arg, &sdhc[0x10], blksz);
+        if (sd_r <= 0) {
+            sdhc_err_st |= 0x0001u;   /* CMD_TIMEOUT (no card or dead card) */
+        } else {
+            sdhc_norm_st |= 0x0001u;  /* Command Complete */
+            if ((cmd & 0x03u) == 0x03u || ((cmd & 0x20u) && !k10d_sd_read_ready() && !k10d_sd_write_ready()))
+                sdhc_norm_st |= 0x0002u;  /* Transfer Complete (R1b busy done or zero-pending data) */
+        }
+    }
+}
+
+static const MemoryRegionOps k100d_sdhc_ops = {
+    .read = k100d_sdhc_read,
+    .write = k100d_sdhc_write,
+    .endianness = DEVICE_BIG_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 4,
+};
 
 static void k100d_link_lines(void)
 {
@@ -214,6 +318,14 @@ static bool k100d_bus_read(CPUFRNState *e, uint32_t a, int size, uint32_t *v)
         lk_rdrf = false;
         return true;
     }
+    if (size == 2 && a == 0x5eu) {           /* on-chip 16-bit reload timer TMCSR (SD delay 0x101e4b66) */
+        if (k100d_oc_tmr.run && frn_clock_ns() >= k100d_oc_tmr.end_ns) {
+            k100d_oc_tmr.csr |= 0x0004u;
+            if (!(k100d_oc_tmr.csr & 0x0010u)) k100d_oc_tmr.run = false;
+        }
+        *v = k100d_oc_tmr.csr;
+        return true;
+    }
     if (size == 2 && a >= 0x6c000060u && a < 0x6c000078u && (a - 0x6c000060u) % 6u == 0) {   /* reload timer control */
         unsigned ch = (a - 0x6c000060u) / 6u;
         if (k100d_tmr[ch].run && frn_clock_ns() >= k100d_tmr[ch].end_ns) {
@@ -229,6 +341,40 @@ static bool k100d_bus_read(CPUFRNState *e, uint32_t a, int size, uint32_t *v)
 }
 static void k100d_bus_write(CPUFRNState *e, uint32_t a, int size, uint32_t v, int phase)
 {
+    if (size == 2 && a == 0x58u && phase == FRN_BUS_AFTER_STORE) k100d_oc_tmr.rlr = (uint16_t)v;
+    if (size == 2 && a == 0x5eu && phase == FRN_BUS_AFTER_STORE) {
+        uint16_t w = (uint16_t)v;
+        if (!(w & 0x0004u)) k100d_oc_tmr.csr &= ~0x0004u;
+        k100d_oc_tmr.csr = (k100d_oc_tmr.csr & 0x0004u) | (w & ~0x0005u);
+        if ((w & 0x0003u) == 0x0003u) {
+            k100d_oc_tmr.csr &= ~0x0004u;
+            k100d_oc_tmr.run = true;
+            k100d_oc_tmr.end_ns = frn_clock_ns() + ((int64_t)k100d_oc_tmr.rlr + 1) * 1000LL;
+        } else if (!(w & 0x0002u)) {
+            k100d_oc_tmr.run = false;
+        } else if (k100d_oc_tmr.run && (k100d_oc_tmr.csr & 0x0010u) && !(w & 0x0004u)) {
+            k100d_oc_tmr.end_ns = frn_clock_ns() + ((int64_t)k100d_oc_tmr.rlr + 1) * 1000LL;
+        }
+    }
+    if (size == 4 && a == 0x220u && phase == FRN_BUS_BEFORE_STORE && (v & 0xa0000000u) == 0xa0000000u) {
+        /* FR60 on-chip DMAC channel 4 (SD 512 B block mover, 0x101e69f0 read / 0x101e6b04 write) */
+        uint32_t dmacb = cpu_ldl_be_data(e, 0x224u);
+        uint32_t src = cpu_ldl_be_data(e, 0x1020u), dst = cpu_ldl_be_data(e, 0x1024u);
+        uint32_t tc = v & 0xffffu; if (!tc) tc = 0x10000u;
+        uint32_t bc = (v >> 16) & 0xfu; if (!bc) bc = 1u;
+        uint32_t words = tc * bc;
+        bool sfix = dmacb & 0x0004u;
+        bool dfix = dmacb & 0x0400u;
+        for (uint32_t i = 0; i < words; i++) {
+            uint32_t w32 = frn_hw_ld32(e, sfix ? src : src + i * 4u);
+            frn_hw_st32(e, dfix ? dst : dst + i * 4u, w32);
+        }
+        cpu_stl_be_data(e, 0x224u, (dmacb & ~0x00070000u) | 0x00030000u);
+    }
+    if (size == 1 && a == 0x70000109u && phase == FRN_BUS_AFTER_STORE) {
+        if ((v & 0x20u) && !(k100d_p9_prev & 0x20u)) k100d_sd_led_cnt++;
+        k100d_p9_prev = (uint8_t)v;
+    }
     if (size == 1 && a == 0x69u && phase == FRN_BUS_AFTER_STORE) {               /* link send (serial ch1) */
         lk_tx = v;
         lk_tx_full = true;
@@ -253,7 +399,9 @@ static void k100d_bus_write(CPUFRNState *e, uint32_t a, int size, uint32_t v, in
             }
         }
     }
-    if (a >= 0x50060000u && a < 0x50070000u && phase == FRN_BUS_AFTER_STORE && getenv("FRN_LCD_LOG"))
+    /* each store once: 32-bit stores reach bus_write only before the store, 8/16-bit ones after it (board.h) */
+    if (a >= 0x50060000u && a < 0x50070000u && phase == (size == 4 ? FRN_BUS_BEFORE_STORE : FRN_BUS_AFTER_STORE) &&
+        getenv("FRN_LCD_LOG"))
         fprintf(stderr, "[disp] reg +0x%03x <- 0x%0*x (size %d)\n", a - 0x50060000u, size * 2, v, size);
     if (size == 2 && a == 0x50060010u && phase == FRN_BUS_AFTER_STORE) {
         if (getenv("FRN_LCD_LOG") && v != dc_ien) fprintf(stderr, "[disp] interrupt enable 0x%04x\n", v & 0xffff);
@@ -349,7 +497,7 @@ static bool k100d_key(const char *name, bool down)
     k10d_companion_post_key_record(k100d_keyrec);
     return true;
 }
-static unsigned k100d_led_ons(void) { return 0; }
+static unsigned k100d_led_ons(void) { return k100d_sd_led_cnt; }
 
 /*
  * Rear display. The display controller at 0x50060000 scans out two 320x240 layers, both planar YCbCr 4:2:0
@@ -357,6 +505,9 @@ static unsigned k100d_led_ons(void) { return 0; }
  *   background: Y / Cb / Cr bases at +0x1a4 / +0x1a8 / +0x1ac (line stride +0x18e, width +0x190, height +0x192);
  *   overlay:    base at +0x090 (Y; Cb at + 0x12c00, Cr at + 0x17700), and a 4-bit alpha plane at +0x094 (two
  *               pixels per byte, high nibble first; 0 = transparent, 15 = opaque) blended over the background.
+ * Output control +0x080 (setters at 0x1015220e..0x101523c0): bit 15 display on; bit 13 overlay on; bit 9 blanks the
+ * background to the solid colour at +0x084 (Y, low byte) / +0x086 (Cb << 8 | Cr); bit 1 blanks the overlay. The
+ * firmware shows its first screen over a blanked background and unblanks it once painted.
  * The registers are read on every refresh, so the firmware's buffer flips show up as they happen.
  */
 #define K100D_W 320
@@ -392,14 +543,20 @@ static void k100d_compose(uint8_t *dst, int stride)
     uint32_t ob = k100d_reg(0x50060090, 4);
     const uint8_t *oy = k100d_plane(ob), *ocb = k100d_plane(ob + 0x12c00), *ocr = k100d_plane(ob + 0x17700);
     const uint8_t *oa = k100d_plane(k100d_reg(0x50060094, 4));
+    unsigned out = k100d_reg(0x50060080, 2), fill_cbcr = k100d_reg(0x50060086, 2);
+    bool on = out & 0x8000, bg_blank = out & 0x0200, ov_on = (out & 0x2000) && !(out & 0x0002);
+    int fill[3];
+    k100d_yuv(k100d_reg(0x50060084, 2) & 0xff, fill_cbcr >> 8, fill_cbcr & 0xff, fill);
     for (int y = 0; y < K100D_H; y++) {
         uint32_t *row = (uint32_t *)(dst + y * stride);
         for (int x = 0; x < K100D_W; x++) {
             unsigned c = (y / 2) * (ls / 2) + x / 2, co = (y / 2) * (K100D_W / 2) + x / 2;
             int b[3], o[3];
-            k100d_yuv(by[y * ls + x], bcb[c], bcr[c], b);
+            if (!on) { row[x] = 0; continue; }
+            if (bg_blank) memcpy(b, fill, sizeof b);
+            else k100d_yuv(by[y * ls + x], bcb[c], bcr[c], b);
             k100d_yuv(oy[y * K100D_W + x], ocb[co], ocr[co], o);
-            unsigned a = oa[(y * K100D_W + x) / 2];
+            unsigned a = ov_on ? oa[(y * K100D_W + x) / 2] : 0;
             a = (x & 1) ? (a & 15) : (a >> 4);
             for (int i = 0; i < 3; i++) b[i] = (o[i] * (int)a + b[i] * (15 - (int)a)) / 15;
             row[x] = (uint32_t)b[0] << 16 | b[1] << 8 | b[2];
@@ -432,7 +589,8 @@ static const QemuInputHandler k100d_key_handler = {
 
 /* FRN_FRAMES=<dir>: as on the K10D, every screen the firmware shows, in guest time: a frame is saved when the
  * composed screen differs from the last saved one and has not changed since the previous check (or, at the end
- * of the run, as it is). <dir>/frame_NNNN.ppm and a line "NNNN <icount> <hash>" in <dir>/frames.txt. */
+ * of the run, as it is). <dir>/frame_NNNN.ppm and a line "NNNN <icount> <hash> out=<output control> bg=<background Y>
+ * ov=<overlay> alpha=<alpha plane>" (SDRAM addresses) in <dir>/frames.txt. */
 static int k100d_frames_save(long ic, uint64_t *hash_out, bool final)
 {
     static int on = -1, n;
@@ -467,7 +625,9 @@ static int k100d_frames_save(long ic, uint64_t *hash_out, bool final)
         }
         fclose(f);
     }
-    fprintf(idx, "%04d %ld %016" PRIx64 "\n", n, ic, h);
+    fprintf(idx, "%04d %ld %016" PRIx64 " out=%04x bg=%08x ov=%08x alpha=%08x\n", n, ic, h, k100d_reg(0x50060080, 2),
+            0x80000000u | k100d_reg(0x500601a4, 4), 0x80000000u | k100d_reg(0x50060090, 4),
+            0x80000000u | k100d_reg(0x50060094, 4));
     fflush(idx);
     if (hash_out) *hash_out = h;
     return n++;
@@ -545,6 +705,10 @@ static void k100d_init(MachineState *machine)
         memory_region_add_subregion(sysmem, K100D_SDRAM_BASE + off, al);
     }
     frn_i2c_rtc_init(sysmem, 0x6c000120);   /* the RTC's I2C bus: same controller and RTC as the K10D's */
+    sdhc[0x2d] = 0x02; sdhc[0x40] = 0x18; sdhc[0x42] = 0x07;   /* internal clock stable, 24 MHz, 3.3/3.0/1.8V */
+    MemoryRegion *sd_mr = g_new(MemoryRegion, 1);
+    memory_region_init_io(sd_mr, NULL, &k100d_sdhc_ops, NULL, "k100d.sdhc", 0x100);
+    memory_region_add_subregion(sysmem, 0x72000000u, sd_mr);
     /* the rear TFT panel's CSIO channel (same layout, baud 0x88 and panel register 0x11 as the K10D's at
      * 0x5c004000); its chip-select GPIO and interrupt line are not identified yet: always selected, no IRQ */
     frn_lcd_panel_init(sysmem, 0x6c000100, 0, 0, NULL);
