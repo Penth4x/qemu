@@ -149,7 +149,7 @@ def scsi_csw_check(csw, tag, allow_check_cond=False):
     return status
 
 
-def run_suite(qemu, machine, fw, card_src, do_write=True, hotplug=False):
+def run_suite(qemu, machine, fw, card_src, do_write=True, hotplug=False, slow_host=0.0):
     work = tempfile.mkdtemp(prefix=f"frn_usb_{machine}_")
     sock = os.path.join(work, "usb.sock")
     card = os.path.join(work, "card.img")
@@ -253,6 +253,8 @@ def run_suite(qemu, machine, fw, card_src, do_write=True, hotplug=False):
                 cbw = struct.pack("<IIIBBB", 0x43425355, wtag, nbytes, 0x00, 0, 10) + cdb + bytes(6)
                 host.bulk_out(ep_out, cbw)
                 for off in range(0, nbytes, 512):
+                    if slow_host > 0.0 and cnt > 1 and off == 512:
+                        time.sleep(slow_host)
                     host.bulk_out(ep_out, pat[off:off + 512])
                 scsi_csw_check(host.recv_expect(MSG_BULK_IN), wtag)
 
@@ -266,7 +268,7 @@ def run_suite(qemu, machine, fw, card_src, do_write=True, hotplug=False):
                 with open(card, "rb") as cf:
                     cf.seek(lba * 512)
                     assert cf.read(nbytes) == pat, f"Card image mismatch after WRITE(10) LBA {lba}x{cnt}"
-            wr_summary = "1x512B + 4x512B OK"
+            wr_summary = "1x512B + 4x512B OK" + (f" (slow_host={slow_host:.1f}s)" if slow_host > 0.0 else "")
 
         print(
             f"PASS [{machine}] {vid:04x}:{pid:04x} bcd={bcd:04x} {s2!r} "
@@ -294,15 +296,13 @@ def main():
     ap.add_argument("--machine", required=True, choices=["k10d", "k100d"])
     ap.add_argument("--fw", required=True, help="Path to firmware binary (FWDC162B.BIN or FWDC156B.BIN)")
     ap.add_argument("--card", required=True, help="Path to FAT SD card image")
-    ap.add_argument("--with-write", action="store_true",
-                    help="Force SCSI WRITE(10)+READ(10) roundtrip (default on for k100d; "
-                         "off for k10d since k10d's 0x68000000 model has no Bulk-OUT DMA)")
     ap.add_argument("--skip-write", action="store_true", help="Skip SCSI WRITE(10) roundtrip test")
     ap.add_argument("--hotplug", action="store_true", help="Test no-host boot + live hot-plug (k100d)")
+    ap.add_argument("--slow-host", type=float, default=0.0,
+                    help="Pause N seconds mid-multi-sector WRITE(10) before sending packet 2+")
     args = ap.parse_args()
-    do_write = (args.machine == "k100d" or args.with_write) and not args.skip_write
     run_suite(args.qemu, args.machine, args.fw, args.card,
-              do_write=do_write, hotplug=args.hotplug)
+              do_write=not args.skip_write, hotplug=args.hotplug, slow_host=args.slow_host)
 
 
 if __name__ == "__main__":
