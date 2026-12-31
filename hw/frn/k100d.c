@@ -375,18 +375,25 @@ static void k100d_ccd_fill_field(uint32_t addr)
 }
 
 /*
- * 2D RAW DMA engine at 0x500601c0 (drivers 0x101ff660 / 0x101ff72c / 0x101ff80e):
- *   mode 0 (ctrl & 0xff == 0, called from 0x1012ca94 / 0x1012d342 during RAW/PEF capture):
- *   unpacks 12-bit BE packed RAW (width +0x1c2, height +0x1c4, src +0x1c8) into 16-bit BE
- *   unpacked RAW (+0x1d0) for B2Y preview/thumbnail development.
+ * 2D RAW / arithmetic-blend engine at 0x500601c0 (drivers 0x101ff634 / 0x101ff72c / 0x101ff80e):
+ *   +0x1c2 width, +0x1c4 height, +0x1c6 sub clamp, +0x1c8 srcA, +0x1cc srcB, +0x1d0 dst, +0x1d4 wA<<8|wB.
+ *   mode 0x00 (ctrl & 0xff == 0, RAW/PEF capture 0x1012ca94 / 0x1012d342):
+ *     unpacks 12-bit BE packed RAW (srcA) into 16-bit BE unpacked RAW (dst) for B2Y preview development.
+ *   modes 0xf9..0xfb (ctrl & 0xfc == 0xf8, Digital Filters 0x1020b520..0x1020d8fc):
+ *     8-bit unsigned per-pixel ops (dst may alias srcA or srcB):
+ *       0xf9 (op 1 SUB, Color negative tint):  clamp(srcA - srcB, 0, clip) (clip = +0x1c6, 0x00ff -> 255)
+ *       0xfa (op 2 ADD, Color/Brightness):     clamp(srcA + srcB, 0, 255)
+ *       0xfb (op 3 BLEND, Soft/Brightness):    clamp((srcA * wA + srcB * wB) >> 7, 0, 255)
  */
 static void k100d_raw_dma_exec(void)
 {
     unsigned w = k100d_reg(0x500601c2u, 2), h = k100d_reg(0x500601c4u, 2);
-    uint32_t src = k100d_reg(0x500601c8u, 4), dst = k100d_reg(0x500601d0u, 4);
-    if ((raw_dma_ctrl & 0x00ffu) == 0u && w && h && w <= 8192u && h <= 8192u) {
+    uint32_t src = k100d_reg(0x500601c8u, 4), srcb = k100d_reg(0x500601ccu, 4);
+    uint32_t dst = k100d_reg(0x500601d0u, 4);
+    uint8_t mode = (uint8_t)(raw_dma_ctrl & 0x00ffu);
+    uint32_t m = k100d_sdram_size - 1u;
+    if (mode == 0x00u && w && h && w <= 8192u && h <= 8192u) {
         unsigned sstr = (w * 3u) / 2u, dstr = w * 2u;
-        uint32_t m = k100d_sdram_size - 1u;
         for (unsigned y = 0; y < h; y++) {
             uint32_t so = (src + y * sstr) & m, doff = (dst + y * dstr) & m;
             if (so + sstr > k100d_sdram_size || doff + dstr > k100d_sdram_size) continue;
@@ -402,10 +409,42 @@ static void k100d_raw_dma_exec(void)
                 dp[x * 2u + 3u] = (uint8_t)(p1 & 0xffu);
             }
         }
+    } else if ((mode & 0xfcu) == 0xf8u && (mode & 3u) != 0u && w && h && w <= 8192u && h <= 8192u) {
+        unsigned op = mode & 3u;
+        unsigned clip = k100d_reg(0x500601c6u, 2);
+        if (!clip || clip > 255u) clip = 255u;
+        unsigned w16 = k100d_reg(0x500601d4u, 2);
+        int wa = (int)(w16 >> 8), wb = (int)(w16 & 0xffu);
+        uint64_t n = (uint64_t)w * (uint64_t)h;
+        for (uint64_t i = 0; i < n; i++) {
+            int a = k100d_host_sdram[(src + i) & m];
+            int b = k100d_host_sdram[(srcb + i) & m];
+            int v;
+            if (op == 1u) {
+                v = a - b;
+                if (v < 0) v = 0;
+                if (v > (int)clip) v = (int)clip;
+            } else if (op == 2u) {
+                v = a + b;
+                if (v > 255) v = 255;
+            } else {
+                v = (a * wa + b * wb) >> 7;
+                if (v < 0) v = 0;
+                if (v > 255) v = 255;
+            }
+            k100d_host_sdram[(dst + i) & m] = (uint8_t)v;
+        }
+    } else {
+        static uint32_t warned_modes[8];
+        if (!(warned_modes[mode >> 5] & (1u << (mode & 31u)))) {
+            warned_modes[mode >> 5] |= 1u << (mode & 31u);
+            fprintf(stderr, "[k100d] unmodelled 0x500601c0 mode 0x%04x (%ux%u, src=0x%08x srcb=0x%08x dst=0x%08x)\n",
+                    raw_dma_ctrl, w, h, src, srcb, dst);
+        }
     }
     if (getenv("FRN_CAP_LOG"))
-        fprintf(stderr, "[k100d-cap] RAW DMA ctrl=0x%04x %ux%u 0x%08x -> 0x%08x\n",
-                raw_dma_ctrl, w, h, src, dst);
+        fprintf(stderr, "[k100d-cap] RAW DMA ctrl=0x%04x %ux%u 0x%08x/0x%08x -> 0x%08x\n",
+                raw_dma_ctrl, w, h, src, srcb, dst);
 }
 
 static inline int k100d_sxt10(uint32_t v)

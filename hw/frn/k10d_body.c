@@ -642,14 +642,18 @@ static void sub_periph_link(uint32_t a, uint8_t v)
  * (update_two_counter_deltas, 0x3c043/0x3c044): the change since the last scan divided by 2 is the number of
  * detents turned (an odd count takes its resync path), so a detent is 2 counts here. The counters' quadrature
  * inputs are not modelled; k10d_companion_dial() turns a dial by whole detents, + = clockwise (right).
- * Raw count per clockwise detent: channel 1 (rear) counts DOWN, -2; the program negates it (byte 8 =
+ * Raw count per clockwise detent: K10D channel 1 (rear) counts DOWN, -2; the program negates it (byte 8 =
  * -raw), so byte 8 > 0 on clockwise, as measured on Body #2 (rear CW steps the aperture toward f/16).
- * Channel 0 (front) counts UP, +2, and byte 7 = +raw: inferred from that negation, not yet measured. */
+ * K10D channel 0 (front) counts UP, +2, and byte 7 = +raw: inferred from that negation, not yet measured.
+ * K100D has only one rear e-dial on channel 0 and negates it the same way (0xcb6ec..0xcb6fc: 0 - raw ->
+ * 0x3c070), so K100D channel 0 also counts DOWN (-2) per clockwise detent (CW = zoom in / faster Tv). */
 void k10d_companion_dial(int dial, int detents)
 {
     static const int8_t cw_counts[2] = { +2, -2 };
-    if (dial == 0 || dial == 1)
-        frn_mcu_udc_add(dial, (uint8_t)(cw_counts[dial] * detents));
+    if (dial == 0 || dial == 1) {
+        int8_t step = (brd_k100d_mode && dial == 0) ? -2 : cw_counts[dial];
+        frn_mcu_udc_add(dial, (uint8_t)(step * detents));
+    }
 }
 
 /* ---- the body's hooks into the chip (FrnMcuBody) ---- */
