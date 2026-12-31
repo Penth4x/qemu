@@ -1088,10 +1088,71 @@ static void k100d_compose(uint8_t *dst, int stride)
     }
 }
 
+/*
+ * Top LCD, drawn as a strip under the screen on the live window only (FRN_FRAMES stays 320x240). Its 16 bytes of
+ * display memory are what the companion sends on its UART 0 (k10d_lcd_ram; companion RAM 0x3c4a0..0x3c4af). The
+ * K100D's glass differs from the K10D's: the segment map below is solved from the K100D companion program's own glyph
+ * tables (each table's value for digit 0..9 is ORed into one display byte; a bit lit for digits {0,2,3,5,6,7,8,9} is
+ * segment a, and so on -- the K100D's 7 carries segment f). Digit groups by their glyph code:
+ *   shutter speed, 4 digits (0xc691e, also 0xc7a6e / 0xc7e08; leading digit on bytes 2/6/10/14). The leading digit's
+ *     e bit (5.4) is also lit for 3 -- kept as e;
+ *   aperture, 2 digits (0xc655e);
+ *   field B, 2 digits on bytes 2-3 / 6-7 / 10-11 / 14-15 (0xc6c84) and field C, 2 digits on bytes 0/4/8/12 bits 4-7
+ *     (0xc72f0, 0xc74d0, 0xc7592) -- not yet identified (shot counter / EV / ISO);
+ * every other bit (icons, bars) only in the raw grid on the right: one column per byte, bit 7 at the top.
+ */
+#define K100D_PANEL_H 72
+#define LSEG(b, bit) ((b) << 3 | (bit))
+static const uint8_t k100d_lcd_digits[10][7] = {   /* a b c d e f g */
+    { LSEG(14,7), LSEG(10,7), LSEG(6,7),  LSEG(2,7),  LSEG(6,6),  LSEG(14,6), LSEG(10,6) },   /* shutter 1 */
+    { LSEG(13,1), LSEG(9,1),  LSEG(5,1),  LSEG(1,1),  LSEG(5,0),  LSEG(13,0), LSEG(9,0) },    /* shutter 2 */
+    { LSEG(13,3), LSEG(9,3),  LSEG(5,3),  LSEG(1,3),  LSEG(5,2),  LSEG(13,2), LSEG(9,2) },    /* shutter 3 */
+    { LSEG(13,5), LSEG(9,5),  LSEG(1,5),  LSEG(1,4),  LSEG(5,4),  LSEG(9,4),  LSEG(5,5) },    /* shutter 4 */
+    { LSEG(13,6), LSEG(13,7), LSEG(5,7),  LSEG(1,7),  LSEG(5,6),  LSEG(9,6),  LSEG(9,7) },    /* aperture 1 */
+    { LSEG(12,0), LSEG(12,1), LSEG(4,1),  LSEG(0,1),  LSEG(4,0),  LSEG(8,0),  LSEG(8,1) },    /* aperture 2 */
+    { LSEG(2,1),  LSEG(6,1),  LSEG(10,1), LSEG(14,1), LSEG(10,0), LSEG(2,0),  LSEG(6,0) },    /* field B 1 */
+    { LSEG(3,7),  LSEG(7,7),  LSEG(11,7), LSEG(15,7), LSEG(11,6), LSEG(3,6),  LSEG(7,6) },    /* field B 2 */
+    { LSEG(12,6), LSEG(12,7), LSEG(4,7),  LSEG(0,7),  LSEG(4,6),  LSEG(8,6),  LSEG(8,7) },    /* field C 1 */
+    { LSEG(12,4), LSEG(12,5), LSEG(4,5),  LSEG(0,5),  LSEG(4,4),  LSEG(8,4),  LSEG(8,5) },    /* field C 2 */
+};
+#define K100D_LCD_ON  0x1a1a1a
+#define K100D_LCD_OFF 0xb6bea8
+#define K100D_LCD_BG  0xc4ccb4
+static int k100d_lcd_bit(int s) { return (k10d_lcd_ram(s >> 3) >> (s & 7)) & 1; }
+static void k100d_rect(uint8_t *dst, int stride, int x0, int y0, int w, int h, uint32_t c)
+{
+    for (int y = y0; y < y0 + h; y++)
+        for (int x = x0; x < x0 + w; x++) ((uint32_t *)(dst + (size_t)y * stride))[x] = c;
+}
+static void k100d_lcd_digit(uint8_t *dst, int stride, int x, int y, const uint8_t *seg)
+{
+    const int w = 11, h = 22, t = 2;
+    const int r[7][4] = { { t, 0, w - 2 * t, t }, { w - t, t, t, h / 2 - t }, { w - t, h / 2 + 1, t, h / 2 - t - 1 },
+                          { t, h - t, w - 2 * t, t }, { 0, h / 2 + 1, t, h / 2 - t - 1 }, { 0, t, t, h / 2 - t },
+                          { t, h / 2 - 1, w - 2 * t, t } };
+    for (int i = 0; i < 7; i++)
+        k100d_rect(dst, stride, x + r[i][0], y + r[i][1], r[i][2], r[i][3],
+                   k100d_lcd_bit(seg[i]) ? K100D_LCD_ON : K100D_LCD_OFF);
+}
+static void k100d_draw_panel(uint8_t *dst, int stride)
+{
+    const int y0 = K100D_H;
+    static const int dx[10] = { 12, 27, 42, 57, 92, 107, 142, 157, 186, 201 };
+    k100d_rect(dst, stride, 0, y0, K100D_W, K100D_PANEL_H, 0x101010);
+    k100d_rect(dst, stride, 4, y0 + 4, 212, 64, K100D_LCD_BG);
+    for (int d = 0; d < 10; d++) k100d_lcd_digit(dst, stride, dx[d], y0 + 24, k100d_lcd_digits[d]);
+    k100d_rect(dst, stride, 222, y0 + 4, 94, 64, K100D_LCD_BG);
+    for (int b = 0; b < 16; b++)
+        for (int bit = 0; bit < 8; bit++)
+            k100d_rect(dst, stride, 227 + b * 5 + (b / 4) * 2, y0 + 10 + (7 - bit) * 6, 4, 5,
+                       k100d_lcd_bit(LSEG(b, bit)) ? K100D_LCD_ON : K100D_LCD_OFF);
+}
+
 static bool k100d_display_update(void *opaque)
 {
     DisplaySurface *s = qemu_console_surface(k100d_con);
     k100d_compose(surface_data(s), surface_stride(s));
+    k100d_draw_panel(surface_data(s), surface_stride(s));
     qemu_console_update_full(k100d_con);
     return true;
 }
@@ -1240,7 +1301,7 @@ static void k100d_init(MachineState *machine)
      * 0x5c004000); its chip-select GPIO and interrupt line are not identified yet: always selected, no IRQ */
     frn_lcd_panel_init(sysmem, 0x6c000100, 0, 0, NULL);
     k100d_con = qemu_graphic_console_create(NULL, 0, &k100d_display_ops, NULL);
-    qemu_console_resize(k100d_con, K100D_W, K100D_H);
+    qemu_console_resize(k100d_con, K100D_W, K100D_H + K100D_PANEL_H);
     qemu_input_handler_activate(qemu_input_handler_register(NULL, &k100d_key_handler));
     k100d_host_low = memory_region_get_ram_ptr(low);
     k100d_host_rom = memory_region_get_ram_ptr(rom);
