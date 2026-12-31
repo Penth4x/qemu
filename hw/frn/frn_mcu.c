@@ -322,11 +322,13 @@ void frn_mcu_tick(void)
         /* TMR2 CSL=11 counts external TIN2 (AF encoder photo-interrupter, clocked by frn_mcu_af_pulse). */
         if (i == 2 && ((csr >> 10) & 3) == 3) continue;
         /* MB91F362 reload timer 0 CSL=11 counts external TIN0 (SAFOX VIII pixel clock); ADCS1 STS=01
-         * triggers one ADC0 conversion per pixel-clock edge (K100D 0xd0316..0xd0362). */
-        bool af_clk = i == 0 && ((csr >> 10) & 3) == 3 && (frn_mcu_io[0x79] & 0x0cu) == 0x04u;
-        uint32_t div = af_clk ? 128u : (1u << csl_sh[(csr >> 10) & 3]);
+         * triggers one ADC0 conversion per pixel-clock edge (K100D 0xd0316..0xd0362).  Keep the TIN0
+         * rate independent of ADCS1 so an ISR using ADC0 in software mode (STS=00) does not speed up TIN0. */
+        bool tin0 = i == 0 && ((csr >> 10) & 3) == 3;
+        bool af_adc = tin0 && (frn_mcu_io[0x79] & 0x0cu) == 0x04u;
+        uint32_t div = tin0 ? 512u : (1u << csl_sh[(csr >> 10) & 3]);
         for (t->pre += frn_mcu_cpi; t->pre >= div; t->pre -= div) {
-            if (af_clk) { sub_adc_done(&sub_adc[0]); dirty = true; }
+            if (af_adc) { sub_adc_done(&sub_adc[0]); dirty = true; }
             if (t->tmr-- != 0) continue;
             frn_mcu_io[t->base + 7] |= 0x04;                      /* UF */
             dirty = true;
@@ -419,12 +421,13 @@ void frn_mcu_tick_lean(void)
         if (!t->running) continue;
         uint16_t csr = sub_tmcsr(t);
         if (i == 2 && ((csr >> 10) & 3) == 3) continue;                    /* external TIN2 (AF encoder) */
-        bool af_clk = i == 0 && ((csr >> 10) & 3) == 3 && (frn_mcu_io[0x79] & 0x0cu) == 0x04u; /* TIN0 + ADC0 STS=01 */
-        uint32_t sh_ = af_clk ? 7u : csl_sh[(csr >> 10) & 3], div = 1u << sh_;
+        bool tin0 = i == 0 && ((csr >> 10) & 3) == 3;                      /* external TIN0 (SAFOX pixel clock) */
+        bool af_adc = tin0 && (frn_mcu_io[0x79] & 0x0cu) == 0x04u;         /* TIN0 + ADC0 STS=01 */
+        uint32_t sh_ = tin0 ? 9u : csl_sh[(csr >> 10) & 3], div = 1u << sh_;
         uint32_t acc = t->pre + frn_mcu_cpi, n = acc >> sh_;               /* div is a power of two */
-        if (!af_clk && n <= t->tmr) { t->tmr -= n; t->pre = acc & (div - 1); continue; }   /* no underflow in n steps */
+        if (!af_adc && n <= t->tmr) { t->tmr -= n; t->pre = acc & (div - 1); continue; }   /* no underflow in n steps */
         for (t->pre += frn_mcu_cpi; t->pre >= div; t->pre -= div) {
-            if (af_clk) { sub_adc_done(&sub_adc[0]); dirty = true; }
+            if (af_adc) { sub_adc_done(&sub_adc[0]); dirty = true; }
             if (t->tmr-- != 0) continue;
             frn_mcu_io[t->base + 7] |= 0x04;
             dirty = true;

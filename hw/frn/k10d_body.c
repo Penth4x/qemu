@@ -123,6 +123,9 @@ static inline __attribute__((always_inline)) void brd_cam_tick(void)
     static long per = -1;
     if (per < 0) { const char *e = getenv("FRN_COMPANION_CAM_PHI"); per = e && atol(e) > 0 ? atol(e) : 300; }
     uint8_t drive = (frn_mcu_io[0x05] | ~frn_mcu_io[0x405]) & 0x18;            /* undriven pins float high */
+    /* K100D multiplexes Port 5 bits 4-3 via Port F bits 4-3: 01 = mirror/charge cam (0xebbf0),
+     * 00 = AF lens motor (0xccb88 / 0xcccc2). */
+    if (brd_k100d_mode && (frn_mcu_io[0x0f] & frn_mcu_io[0x40f] & 0x18) != 0x08) drive = 0;
     if (drive == 0x10)
         for (brd_cam_acc += frn_mcu_cpi; brd_cam_acc >= (uint32_t)per; brd_cam_acc -= per)
             if (++brd_cam_pos >= 360) brd_cam_pos = 0;
@@ -764,15 +767,42 @@ static inline uint8_t k100d_ee_byte(unsigned off)
     return (off & 1) ? (w & 0xff) : (w >> 8);
 }
 
-/* Synthetic in-focus optical bar target fed to K100D SAFOX VIII phase-correlation (0xd016e -> 0xd0ef4):
+/* Synthetic optical bar target + closed-loop lens focus state for K100D SAFOX VIII (0xd016e -> 0xd0ef4):
  * ADC0 ch 1 is inverted by the firmware (~adc & 0x3ff) - dark_avg (0xd0f48..0xd0f58), so high ADC (0x380)
- * is dark and low ADC (0x120) is bright.  Every line's A-half and B-half receive the exact same aperiodic
- * bar profile at pixel index idx (0..L-1) using the active EEPROM geometry (0x3f288/0x3f292/0x3f29c) so
- * phase lag = 0 (defocus = 0 um) with strong contrast across all 20 sub-windows and no periodic aliasing;
- * dark-reference and guard pixels return 0x380. */
+ * is dark and low ADC (0x120) is bright.  A-half samples the continuous aperiodic bar profile at x = idx,
+ * and B-half samples at x = idx + defocus_px, where defocus_px = (k100d_af_pos - k100d_af_target) * gain.
+ * Starts out-of-focus by default (+512 encoder steps = +2.0 px) so AF visibly drives the motor to lock;
+ * FRN_AF_DEFOCUS=<signed_steps> overrides the initial lens position (0 = in focus, <0 = back-focus). */
+static int k100d_af_pos = 512;
+static int k100d_af_target;
+static int k100d_af_gain_q8 = 1;    /* 1/256 px per encoder step (~256 steps/px, matching 50 mm KAF ROM 0x451/4px) */
+static uint32_t k100d_af_acc;
+
+static uint16_t k100d_bar_sample(int x_q8)
+{
+    static const uint8_t bar_widths[] = { 7, 5, 9, 6, 11, 5, 8, 7, 10, 6, 9, 5, 8, 7, 13, 6, 9, 7 };
+    int x = x_q8 >> 8, frac = x_q8 & 0xff;
+    /* Evaluate integer sample at x and x+1, then linearly interpolate by frac/256 */
+    int s[2] = { 0x360, 0x360 };
+    for (int k = 0; k < 2; k++) {
+        int xi = x + k;
+        if (xi < 0) xi = 0;
+        int pos = 0, bright = 0;
+        for (size_t i = 0; i < sizeof(bar_widths); i++) {
+            int next = pos + bar_widths[i];
+            if (xi < next) {
+                s[k] = (xi == pos || xi == next - 1) ? 0x240 : (bright ? 0x120 : 0x360);
+                break;
+            }
+            pos = next;
+            bright = !bright;
+        }
+    }
+    return (uint16_t)((s[0] * (256 - frac) + s[1] * frac + 128) >> 8);
+}
+
 static uint16_t k100d_safox_adc(void)
 {
-    static const uint8_t bar_widths[] = { 7, 5, 9, 6, 11, 5, 8, 7, 10, 6, 9, 5, 8, 7, 13 };
     uint16_t rlr = 0, tmr = frn_mcu_tmr0(&rlr);
     int line = -1, r5 = 0;
     if (rlr == 0x1c8) { line = 2; r5 = 0x1c9; }
@@ -782,26 +812,71 @@ static uint16_t k100d_safox_adc(void)
         if (tmr >= 0x660) { line = 3; r5 = 0x790; }
         else { line = 9 - (tmr / 0x110); r5 = (10 - line) * 0x110; }
     }
-    int idx = -1;
+    int idx = -1, half = 0;
     if (line >= 0 && line < 10) {
         int len = k100d_ee_byte(0x688 + line);
         int a_start = r5 - k100d_ee_byte(0x692 + line);
         int b_start = a_start - len - k100d_ee_byte(0x69c + line);
-        if (tmr < a_start && tmr >= a_start - len) idx = a_start - 1 - tmr;
-        else if (tmr < b_start && tmr >= b_start - len) idx = b_start - 1 - tmr;
+        if (tmr < a_start && tmr >= a_start - len) { idx = a_start - 1 - tmr; half = 0; }
+        else if (tmr < b_start && tmr >= b_start - len) { idx = b_start - 1 - tmr; half = 1; }
     }
     if (idx < 0) return 0x380;                                 /* dark reference / guard band */
-    int pos = 0, bright = 0;
-    for (size_t i = 0; i < sizeof(bar_widths); i++) {
-        int next = pos + bar_widths[i];
-        if (idx < next) {
-            if (idx == pos || idx == next - 1) return 0x240;   /* symmetric 1-pixel edge for clean sub-pixel lag */
-            return bright ? 0x120 : 0x360;
+    int defocus_q8 = (k100d_af_pos - k100d_af_target) * k100d_af_gain_q8;
+    if (defocus_q8 > 10 * 256) defocus_q8 = 10 * 256;
+    if (defocus_q8 < -10 * 256) defocus_q8 = -10 * 256;
+    /* Per 0xfb12c (20-window A/B pointer table): lines 0..2 clock out A then B (B = A + 232 B),
+     * whereas lines 3..9 clock out B then A (B = A - 176/-104 B).  Shifting B relative to A by the
+     * same optical defocus therefore applies opposite signs to half==1 across the two groups. */
+    int shift = half ? (line < 3 ? -defocus_q8 : defocus_q8) : 0;
+    return k100d_bar_sample((idx + 12) * 256 + shift);
+}
+
+static inline void k100d_af_motor_tick(void)
+{
+    /* K100D AF motor on shared Port 5 b4-3 H-bridge when Port F b4-3 == 00 (0xccb88 / 0xcccc2):
+     * 0x08 = dir -1 (near->far), 0x10 = dir +1 (far->near), 0x00 = brake, 0x18 = coast (OCU2/3 PWM ramp).
+     * Each encoder notch clocks TMR2 external TIN2 + EIRR1 ch5 (vec 42, 0xcc750). */
+    static int active_dir, run_pulses, af_log = -1;
+    static uint32_t idle_phi;
+    if (af_log < 0) af_log = getenv("FRN_AF_LOG") ? 1 : 0;
+    uint8_t drive = ((frn_mcu_io[0x40f] & 0x18) == 0x18 && (frn_mcu_io[0x0f] & 0x18) == 0x00)
+                  ? ((frn_mcu_io[0x05] | ~frn_mcu_io[0x405]) & 0x18) : 0;
+    if (drive != 0x08 && drive != 0x10) {
+        k100d_af_acc = 0;
+        if (run_pulses) {
+            idle_phi += frn_mcu_cpi;
+            if (idle_phi >= 200000u) {                         /* >12 ms idle -> end of move (past PWM brake/coast) */
+                if (af_log) {
+                    fprintf(stderr, "[k100d-af] stop  pulses=%d pos=%d err=%d\n",
+                            run_pulses, k100d_af_pos, k100d_af_pos - k100d_af_target);
+                }
+                active_dir = 0;
+                run_pulses = 0;
+                idle_phi = 0;
+            }
         }
-        pos = next;
-        bright = !bright;
+        return;
     }
-    return 0x380;
+    idle_phi = 0;
+    int dir = (drive == 0x08) ? -1 : +1;
+    if (dir != active_dir) {
+        if (af_log && run_pulses) {
+            fprintf(stderr, "[k100d-af] stop  pulses=%d pos=%d err=%d\n",
+                    run_pulses, k100d_af_pos, k100d_af_pos - k100d_af_target);
+        }
+        active_dir = dir;
+        run_pulses = 0;
+    }
+    static const uint32_t af_step_phi = 8000;                  /* 250 FRT1 ticks (~0.48 ms/pulse @ 16.5 MHz) */
+    for (k100d_af_acc += frn_mcu_cpi; k100d_af_acc >= af_step_phi; k100d_af_acc -= af_step_phi) {
+        if (af_log && run_pulses == 0) {
+            fprintf(stderr, "[k100d-af] start drive=0x%02x dir=%+d pos=%d err=%d\n",
+                    drive, dir, k100d_af_pos, k100d_af_pos - k100d_af_target);
+        }
+        k100d_af_pos += dir;
+        run_pulses++;
+        frn_mcu_af_pulse();
+    }
 }
 
 /* the A/D inputs: FRN_COMPANION_ADC=ch:value,... (10-bit), else 0x300 (channel 1: 0x080) */
@@ -817,6 +892,8 @@ static uint16_t k10d_adc(int ch)
 static void k10d_body_init(void)
 {
     brd_init();
+    const char *df = getenv("FRN_AF_DEFOCUS");
+    if (df) k100d_af_pos = atoi(df);
     for (int i = 0; i < 16; i++) k10d_adc_in[i] = 0x300;
     k10d_adc_in[1] = 0x080;   /* the power-up check (0x000D0138) rejects a channel-1 reading above 0xF0 */
     for (const char *e = getenv("FRN_COMPANION_ADC"); e && *e; ) {
@@ -866,6 +943,7 @@ static void k10d_body_tick(void)
     brd_key_tick();
     brd_cam_tick();
     if (brd_k100d_mode) {
+        k100d_af_motor_tick();
         /* K100D flash capacitor charger: Port B bit 1 output HIGH (0xdb020) ramps ADC ch 2 toward full
          * (0xd8 > ROM default full threshold 0xcd at 0xe28c0) in ~110 ms (~900k companion ticks). */
         if ((frn_mcu_io[0x0b] & frn_mcu_io[0x40b] & 0x02) && k100d_flash_cap_q8 < 0xd800) {
