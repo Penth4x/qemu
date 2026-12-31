@@ -4,7 +4,8 @@
 # ~/tools/wasm64-deps). Needs emsdk with 5.0.2 installed in $EMSDK_DIR (default ~/emsdk), plus meson,
 # ninja, autotools and pkg-config on the host.
 set -euo pipefail
-EMSDK_DIR=${EMSDK_DIR:-$HOME/emsdk}; cd $EMSDK_DIR && ./emsdk activate 5.0.2 >/dev/null && source ./emsdk_env.sh >/dev/null 2>&1
+EMSDK_DIR=${EMSDK_DIR:-$HOME/emsdk}; EMSDK_HOME_DIR=$EMSDK_DIR   # kept: sourcing emsdk_env.sh may unset EMSDK_DIR
+cd $EMSDK_DIR && ./emsdk activate 5.0.2 >/dev/null && source ./emsdk_env.sh >/dev/null 2>&1
 D=${WASM_DEPS:-$HOME/tools/wasm64-deps}; S=$D/src; mkdir -p $S; export TARGET=$D/target; mkdir -p $TARGET/lib
 export CPATH="$TARGET/include" PKG_CONFIG_LIBDIR="$TARGET/lib/pkgconfig" PKG_CONFIG_PATH="$TARGET/lib/pkgconfig"   # LIBDIR: no host .pc leaks EM_PKG_CONFIG_PATH="$TARGET/lib/pkgconfig"
 export CFLAGS="-O3 -pthread -DWASM_BIGINT -sMEMORY64=1" CXXFLAGS="-O3 -pthread -DWASM_BIGINT -sMEMORY64=1"
@@ -49,5 +50,5 @@ cross "-Wno-incompatible-function-pointer-types"
     -Dglib_assert=false -Dglib_checks=false -Dsysprof=disabled -Dlibelf=disabled \
   && sed -i -E "/#define HAVE_POSIX_SPAWN 1/d; /#define HAVE_PTHREAD_GETNAME_NP 1/d" _build/config.h && meson install -C _build )
 # emconfigure resets PKG_CONFIG_LIBDIR to the emscripten sysroot: make the .pc files visible there
-P=$EMSDK_DIR/upstream/emscripten/cache/sysroot/local/lib/pkgconfig; mkdir -p $P && ln -sf $TARGET/lib/pkgconfig/*.pc $P/
+P=$EMSDK_HOME_DIR/upstream/emscripten/cache/sysroot/local/lib/pkgconfig; mkdir -p $P && ln -sf $TARGET/lib/pkgconfig/*.pc $P/
 echo "DEPS DONE"
