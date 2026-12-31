@@ -43,14 +43,15 @@ const $ = (id) => document.getElementById(id);
 const status = $('status'), logEl = $('log');
 const log = (s) => { logEl.textContent += s + '\n'; logEl.scrollTop = logEl.scrollHeight; };
 
-/* Per camera: qemu arguments and environment, the window size (hw/frn/k10d_display.c: 640x480 LCD + 72 px top
+/* Per camera: qemu arguments and environment (FRN_JIT=1: the lean interpreter loop, same results as the full one,
+ * which qemu-frn falls back to by itself when a diagnostic knob from ?env= needs it), the window size (hw/frn/k10d_display.c: 640x480 LCD + 72 px top
  * LCD strip; hw/frn/k100d.c: 320x240 LCD + 100 px top LCD and viewfinder strips), the firmware image size the
  * machine expects, and the keys. Key ids are indexes into k10d_web_keys (hw/frn/k10d_display.c) or
  * k100d_web_keys (hw/frn/k100d.c); keep both orders in step. */
 const MACHINES = {
   k10d: {
     name: 'K10D', size: 0x840000, w: 640, h: 552, call: '_k10d_web_key',
-    env: { FRN_ENTRY: '100F0000', FRN_COMPANION: '1', FRN_CAP_MODEL: '1', FRN_SD: '/sd.img', FRN_CARD_SLOT: '1' },
+    env: { FRN_ENTRY: '100F0000', FRN_COMPANION: '1', FRN_CAP_MODEL: '1', FRN_SD: '/sd.img', FRN_CARD_SLOT: '1', FRN_JIT: '1' },
     keys: { ArrowUp: 0, ArrowDown: 1, ArrowLeft: 2, ArrowRight: 3, Enter: 4, ',': 5, '.': 6, '[': 7, ']': 8,
             PageUp: 9, PageDown: 10, m: 11, i: 23, v: 24, f: 25, Delete: 26 },
     help: '<kbd>←↑→↓</kbd> 4-way pad · <kbd>Enter</kbd> OK · <kbd>,</kbd>/<kbd>.</kbd> front e-dial · ' +
@@ -61,7 +62,7 @@ const MACHINES = {
   },
   k100d: {
     name: 'K100D', size: 0x440000, w: 320, h: 340, call: '_k100d_web_key',
-    env: { FRN_SD: '/sd.img' },
+    env: { FRN_SD: '/sd.img', FRN_JIT: '1' },
     keys: { ArrowUp: 0, ArrowDown: 1, ArrowLeft: 2, ArrowRight: 3, Enter: 4, ',': 5, '.': 6, PageUp: 7, PageDown: 8,
             m: 9, s: 10, ' ': 11, e: 12, w: 13, i: 14, d: 15, Delete: 16, z: 17, f: 18, u: 19, x: 20, a: 21, c: 22 },
     help: '<kbd>←↑→↓</kbd> 4-way pad · <kbd>Enter</kbd> OK · <kbd>,</kbd>/<kbd>.</kbd> e-dial · ' +
