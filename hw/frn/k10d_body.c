@@ -160,14 +160,17 @@ static int brd_ee_log(void) { static int on = -1; if (on < 0) on = getenv("FRN_C
  * writes 0 when its countdown (0x3c028/0x3c029) ends; with Set-up > Beep > RAW unticked neither runs (the
  * companion gates on 0x3c3ed, copied from the setting). The tone is emitted when the bit falls, placed at the
  * rise, for the time it was on. */
-static void brd_beeper(int on)
+static void brd_beeper(int mode)
 {
     static int64_t t0 = -1;
-    if (on && t0 < 0) t0 = frn_clock_ns();
-    else if (!on && t0 >= 0) {
-        int ms = (int)((frn_clock_ns() - t0) / 1000000);
-        k10d_sound_event_at(K10D_SND_BEEP, 0, ms > 0 ? ms : 1, t0);
-        t0 = -1;
+    static int cur;
+    if (mode != cur) {
+        if (cur && t0 >= 0) {
+            int ms = (int)((frn_clock_ns() - t0) / 1000000);
+            k10d_sound_event_at(K10D_SND_BEEP, cur == 2 ? 2000 : 0, ms > 0 ? ms : 1, t0);
+        }
+        cur = mode;
+        t0 = mode ? frn_clock_ns() : -1;
     }
 }
 
@@ -240,7 +243,7 @@ static void brd_port_written(uint32_t a)
             if ((brd_asic_reg | brd_p0_prev) & 0x10) brd_asic[r] = (brd_asic[r] & 0x0f) | nib << 4;
             else brd_asic[r] = (brd_asic[r] & 0xf0) | nib;
             if (r == 0x0e) { brd_af_busy = 40; brd_af_ready = false; }
-            if (r == 0x07) brd_beeper(brd_asic[7] & 0x01);
+            if (r == 0x07) brd_beeper(brd_asic[7] & (brd_k100d_mode ? 0x03 : 0x01));
             if (getenv("FRN_COMPANION_PWRLOG"))
                 fprintf(stderr, "[companion] asic reg %x <- %02x at %llu\n", r, brd_asic[r],
                         (unsigned long long)(frn_mcu_env ? frn_mcu_env->icount : 0));
@@ -514,6 +517,35 @@ static inline void sub_shutter_sound(uint32_t a, uint8_t v)
     static uint8_t p2 = 0xff, p5 = 0xff, p8 = 0xff;
     static long last_p2_pulse = -1000000000L, last_p8_main = -1000000000L, release_main;
     static int armed;                          /* a release happened: the next motor run closes the shutter */
+    if (brd_k100d_mode) {
+        /* K100D companion drive lines (measured on stock FWDC156B.BIN capture):
+         *   - Port 8 bit 3 is the Shake Reduction coil PWM H-bridge (0xdd2ec), NOT the charge motor.
+         *   - Port 2 bit 0 (0x01) and bit 1 (0x02) are the 1st- and 2nd-curtain holding magnets:
+         *     both rise before mirror-up (0xe9490/0xe9496); P2.0 falls to fire 1st curtain (0xe9e4a,
+         *     K10D_SND_RELEASE), then P2.1 falls after the exposure interval to close 2nd curtain
+         *     (0xe9f8a, K10D_SND_CLOSE -- 7.6 ms later at 1/125 s).
+         *   - Port 5 bit 1 rises (0xebc0e) at the start of the post-exposure mirror-down + shutter
+         *     charge cam run (cam 180->355 -> K10D_SND_MOTOR). */
+        if (a == 2) {
+            if (p2 != 0xff) {
+                if ((p2 & 0x03) == 0x03 && !(v & 0x01) && (v & 0x02)) {
+                    k10d_sound_event(K10D_SND_RELEASE, 0, 0);
+                    armed = 1;
+                } else if (armed == 1 && (p2 & 0x02) && !(v & 0x02)) {
+                    k10d_sound_event(K10D_SND_CLOSE, 0, 0);
+                    armed = 2;
+                }
+            }
+            p2 = v;
+        } else if (a == 5) {
+            if (p5 != 0xff && armed == 2 && !(p5 & 0x02) && (v & 0x02)) {
+                k10d_sound_event(K10D_SND_MOTOR, 0, 450);
+                armed = 0;
+            }
+            p5 = v;
+        }
+        return;
+    }
     long now = k10d_main_ic();
     if (a == 2) {
         if (p2 != 0xff && ((p2 ^ v) & 0x04)) last_p2_pulse = now;

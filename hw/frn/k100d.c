@@ -32,6 +32,7 @@
 #include "target/frn/board.h"
 #include "hw/frn/frn_mcu.h"
 #include "hw/frn/k10d_companion.h"
+#include "hw/frn/k10d_sound.h"
 #include "hw/frn/frn_i2c_rtc.h"
 #include "hw/frn/k10d_lcd.h"
 #include "hw/frn/k10d_sd.h"
@@ -1473,6 +1474,7 @@ static void k100d_init(MachineState *machine)
     k100d_host_low = memory_region_get_ram_ptr(low);
     k100d_host_rom = memory_region_get_ram_ptr(rom);
     k100d_host_sdram = memory_region_get_ram_ptr(sdram);
+    k10d_sound_init();
     k100d_usb_init(sysmem, k100d_host_sdram, k100d_sdram_size);
     memset(k100d_host_rom, 0xff, K100D_ROM_SIZE);
 
