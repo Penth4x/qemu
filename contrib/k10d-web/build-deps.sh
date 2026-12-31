@@ -36,6 +36,12 @@ cross ""; ( cd $S/pixman && git checkout -q pixman-0.44.2 && rm -rf _build && me
 echo "== libresolv stub"
 printf '#include <netdb.h>\nint res_query(const char *n,int c,int t,unsigned char *d,int l){h_errno=HOST_NOT_FOUND;return -1;}\n' > $S/res_query.c
 emcc $CFLAGS -c $S/res_query.c -fPIC -o $S/libresolv.o && emar rcs $TARGET/lib/libresolv.a $S/libresolv.o
+# glib 2.84 needs meson >= 1.4; older hosts (Ubuntu 24.04 ships 1.3.2) get one from pip in a venv under $D
+if ! meson --version | awk -F. '{ exit !($1 > 1 || ($1 == 1 && $2 >= 4)) }'; then
+  echo "== meson >= 1.4 (host has $(meson --version))"
+  [ -x $D/venv/bin/meson ] || { python3 -m venv $D/venv && $D/venv/bin/pip install -q 'meson>=1.4,<2'; }
+  export PATH=$D/venv/bin:$PATH
+fi
 echo "== glib"; mkdir -p $S/glib && curl -Lks https://download.gnome.org/sources/glib/2.84/glib-2.84.0.tar.xz | tar xJC $S/glib --strip-components=1
 cross "-Wno-incompatible-function-pointer-types"
 ( cd $S/glib && rm -rf _build && meson setup _build --prefix=$TARGET --cross-file=$S/cross.meson --default-library=static --buildtype=release \
