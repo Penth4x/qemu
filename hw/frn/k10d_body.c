@@ -358,6 +358,7 @@ static void brd_init(void)
         brd_asic[0] &= ~0x08;                                  /* K100D card door closed (0 = closed, 0xe5018) */
         brd_asic[3] &= ~0x30;                                  /* K100D: AC (bit 4=0) + MF (bit 5=0); bit 7 FUNC=1, bit 6 cam=1 */
         brd_asic[4] &= ~0x02;                                  /* K100D: no external hotshoe flash attached (0xc4254 / 0xc4dd8) */
+        brd_asic[9] &= ~0xfcu;                                 /* K100D: AF-point LEDs off at reset (keep bit 1 = 1) */
     } else {
         brd_asic[3] &= ~0x90;                                  /* K10D: power OK + AC */
     }
@@ -524,6 +525,32 @@ uint8_t k10d_lcd_ram(int i) { return (i >= 0 && i < 16) ? lcd_ram[i] : 0; }
 /* ASIC reg 9 = the 11-point SAFOX VIII AF-LED matrix selector (companion 0x3c00a -> nibble bus);
  * the display lights the point whose 0xFC5E0 value matches (bit 1 / 0x02 is a separate status bit). */
 uint8_t k10d_af_leds(void) { return brd_asic[9]; }
+/* K100D 11-point SAFOX VIII AF-LED matrix (companion ROM 0xfc784 / 0xe2482 / 0xe24fc / 0xe6f36):
+ *   Power / brightness rail (0xe1fec on, 0xe2072 off, 0xe7994 test): PDRF bit 4 low and PPG reg 0x92 bit 0 high.
+ *     When the rail is off, 0xe2072 clamps ASIC reg 9 to 0x7c (and reg 8/10 to idle states), so the matrix is dark.
+ *   ASIC reg 9 bits 7:4 = row select: 0x10 top (3), 0x20 mid-inner (3), 0x80 mid-wings (2), 0x40 bottom (3).
+ *   ASIC reg 9 bits 3:2 = Left (0x04) and Center (0x08) columns, active high.
+ *   Right column = (ASIC reg 8 bit 0 == 1) && (ASIC reg 10 bit 0 == 0): 0xe2482 sets r8.b0=1, r10.b0=0 for right
+ *     column / all-11 and clears r8.b0=0 for left/center; 0xe24fc (off) clears r9 & 0xfc and sets r10.b0=1;
+ *     0xe6f36 (test) leaves r8.b0=1 and drives r10.b0=0 only for right-column cases.
+ * Returns an 11-bit mask in Pentax diamond order: 0..2 top L/C/R, 3..7 mid FL/L/C/R/FR, 8..10 bottom L/C/R. */
+uint16_t k100d_af_leds(void)
+{
+    if (!(frn_mcu_io[0x92] & 0x01u) || (frn_mcu_io[0x0f] & 0x10u)) return 0;
+    static const uint8_t row[11] = { 0x10, 0x10, 0x10,  0x80, 0x20, 0x20, 0x20, 0x80,  0x40, 0x40, 0x40 };
+    static const uint8_t col[11] = {    0,    1,    2,     0,    0,    1,    2,    2,     0,    1,    2 };
+    uint8_t r9 = brd_asic[9];
+    bool col_on[3] = {
+        (r9 & 0x04u) != 0,
+        (r9 & 0x08u) != 0,
+        (brd_asic[8] & 0x01u) != 0 && (brd_asic[10] & 0x01u) == 0,
+    };
+    uint16_t mask = 0;
+    for (int i = 0; i < 11; i++) {
+        if ((r9 & row[i]) && col_on[col[i]]) mask |= (uint16_t)(1u << i);
+    }
+    return mask;
+}
 static void lcd_select(uint8_t p9)
 {
     /* The UART0 Top-LCD/VF chip-select is Port 9 bit 5, ACTIVE-LOW (adc_flash_sr_ops_7.c:918-1035:

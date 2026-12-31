@@ -1298,7 +1298,9 @@ static void k100d_compose(uint8_t *dst, int stride)
  *     3-digit counter / EV comp / M-mode meter deviation (0xc71d8 / 0xc739a / 0xc74d0 / 0xc7592): hundreds 0/4/8/12
  *       b2-3 (0xfa990..b7; seg g 8.3 doubles as EV minus), tens b4-5 (0xfa95c..83), ones b6-7 (0xfa928..4f), dec 0.6;
  *     icons: VF flash ready (14.3; 0xc64de), +/- (0.4), AE-L * (15.1; 0xc6f80), AF-confirm hexagon (0.2; 0xc6e10),
- *       Shake Reduction SR (15.6; 0xc6f70), card/SD status (2.3; 0xdf4f0).
+ *       Shake Reduction SR (15.6; 0xc6f70), card/SD status (2.3; 0xdf4f0);
+ *     11-point SAFOX VIII AF-point LED diamond (k100d_af_leds, companion ASIC regs 8/9/10 via 0xfc784 / 0xe2482 /
+ *       0xe24fc / 0xe6f36; drawn red like the K10D panel in k10d_display.c).
  * Every byte/bit is also shown in the raw 16x8 grid on the right (one column per byte 0x70..0x7f, bit 7 at the top).
  */
 #define K100D_PANEL_H 100
@@ -1415,6 +1417,15 @@ static void k100d_draw_panel(uint8_t *dst, int stride)
     /* VF flash ready (14.3) */
     k100d_lcd_glyph(dst, stride, 16, vy + 8, 2, "011010111010100",
                     k100d_lcd_bit(LSEG(14,3)) ? K100D_VF_ON : K100D_VF_OFF);
+    /* 11-point SAFOX VIII AF-point LED diamond (3 top, 5 middle, 3 bottom; k100d_af_leds) */
+    {
+        static const int8_t afx[11] = { 1, 2, 3,   0, 1, 2, 3, 4,   1, 2, 3 };
+        static const int8_t afy[11] = { 0, 0, 0,   1, 1, 1, 1, 1,   2, 2, 2 };
+        uint16_t af = k100d_af_leds();
+        for (int i = 0; i < 11; i++)
+            k100d_rect(dst, stride, 42 + afx[i] * 12, vy + 4 + afy[i] * 7, 4, 4,
+                       (af & (1u << i)) ? 0xff2020 : 0x3a1010);
+    }
     /* VF +/- (0.4), 3-digit counter / EV comp / M-mode meter (0/4/8/12 b2-7), VF EV '.' (0.6) */
     k100d_draw_plusminus(dst, stride, 114, vy + 8, k100d_lcd_bit(LSEG(0,4)) ? K100D_VF_ON : K100D_VF_OFF);
     for (int d = 0; d < 3; d++)

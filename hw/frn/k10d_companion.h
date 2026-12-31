@@ -24,6 +24,7 @@ void k10d_companion_post_key_record(const uint8_t *rec);  /* 9-byte switch recor
 void k10d_companion_set_k100d_mode(bool on);              /* K100D ASIC reg 3 layout (bit 7 = FUNC, bit 5 = AFMD) */
 bool k100d_flash_is_up(void);                             /* K100D built-in flash head popped up (FLPOP low) */
 void k100d_flash_set_up(bool up);                         /* latch K100D built-in flash head open/closed */
+uint16_t k100d_af_leds(void);                             /* K100D 11-point SAFOX VIII AF-LED lit bitmask */
 
 /* the main CPU's side of the link (target/frn/op_helper.c) */
 uint8_t k10d_companion_link_lines(uint8_t stored);   /* main reads 0x50000106 */
