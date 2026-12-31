@@ -51,7 +51,12 @@ const log = (s) => { logEl.textContent += s + '\n'; logEl.scrollTop = logEl.scro
 const MACHINES = {
   k10d: {
     name: 'K10D', size: 0x840000, w: 640, h: 552, call: '_k10d_web_key',
-    env: { FRN_ENTRY: '100F0000', FRN_COMPANION: '1', FRN_CAP_MODEL: '1', FRN_SD: '/sd.img', FRN_CARD_SLOT: '1', FRN_JIT: '1' },
+    /* FRN_CLOCK=insns: emulated time follows the instructions run, as on the camera (the K100D's machine
+     * default). The native K10D default, the call clock, advances time once per 64 busy instructions so that
+     * stock-vs-candidate comparisons line up; a timer busy-wait such as the SD card's 200 ms power-up then
+     * costs ~64x as many instructions, which in the browser is most of a custom firmware's boot. */
+    env: { FRN_ENTRY: '100F0000', FRN_COMPANION: '1', FRN_CAP_MODEL: '1', FRN_SD: '/sd.img', FRN_CARD_SLOT: '1', FRN_JIT: '1',
+           FRN_CLOCK: 'insns' },
     /* every control hw/frn/k10d_display.c maps (k10d_key_apply), ids = indexes into k10d_web_keys */
     keys: { ArrowUp: 0, ArrowDown: 1, ArrowLeft: 2, ArrowRight: 3, Enter: 4, ',': 5, '.': 6, '[': 7, ']': 8,
             PageUp: 9, PageDown: 10, m: 11, s: 12, a: 13, e: 14, g: 15, w: 16, d: 18, z: 19, u: 20, r: 21,
