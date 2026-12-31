@@ -848,6 +848,13 @@ static bool k100d_bus_read(CPUFRNState *e, uint32_t a, int size, uint32_t *v)
         *v = (cpu_ldub_data(e, a) & 0x07u) | 0x18u;
         return true;
     }
+    if (size == 1 && a == 0x40u) {           /* FR60 EIRR (0x40): pending external IRQ flags (write-0-to-clear) */
+        if (!lk_attn && frn_mcu_env && k10d_companion_link_irq31()) lk_attn = 1;
+        if (!lk_ack_irq && frn_mcu_env && k10d_companion_link_irq30()) lk_ack_irq = 1;
+        *v = (ccd_tg_vd_irq ? 0x01u : 0u) | (k100d_usb_irq() ? 0x08u : 0u) |
+             (lk_ack_irq ? 0x20u : 0u) | (lk_attn ? 0x40u : 0u);
+        return true;
+    }
     if (size == 1 && a == 0x68u) {           /* serial ch1 (dev 0xcd, CPUCOM link): RDRF bit 4, TDRE bit 3 */
         *v = (cpu_ldub_data(e, a) & 0x07u) | (lk_rdrf ? 0x10u : 0) | (lk_tx_full ? 0 : 0x08u);
         return true;
@@ -891,6 +898,20 @@ static bool k100d_bus_read(CPUFRNState *e, uint32_t a, int size, uint32_t *v)
 }
 static void k100d_bus_write(CPUFRNState *e, uint32_t a, int size, uint32_t v, int phase)
 {
+    if (size == 1 && a == 0x40u && phase == FRN_BUS_AFTER_STORE) {
+        /*
+         * FR60 EIRR (0x40): writing 0 to bit n clears pending external IRQ n.
+         * The firmware clears bit 5 via andb #0xdf, @0x40 (0x1010c6c6/0x1010c722) before enabling ENIR bit 5
+         * when entering WAIT HS / Digital Preview (0x101a155a); without this, a stale PA7 pulse latched during
+         * capture fires vec 21 -> 0x110 -> 0x8801 -> 0x1013ecb6 and immediately tears down Digital Preview.
+         */
+        if (!(v & 0x01u)) ccd_tg_vd_irq = false;
+        if (!(v & 0x20u)) {
+            lk_ack_irq = 0;
+            if (frn_mcu_env) (void)k10d_companion_link_irq30();
+        }
+        if (!(v & 0x40u)) lk_attn = 0;
+    }
     if (size == 2 && a == 0x58u && phase == FRN_BUS_AFTER_STORE) k100d_oc_tmr.rlr = (uint16_t)v;
     if (size == 2 && a == 0x5eu && phase == FRN_BUS_AFTER_STORE) {
         uint16_t w = (uint16_t)v;
