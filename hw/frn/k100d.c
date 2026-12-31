@@ -105,8 +105,8 @@ static const MemoryRegionOps bg_ops = {
 static uint16_t dc_ien, dc_ist;   /* display/DMA interrupt enable / status (+0x10 / +0x12), below */
 static uint16_t ccd_sro_ist, ccd_sro_cfg, ccd_sro_ien = 0xffff;
 static uint16_t ccd_dma_ctrl, b2y_ctrl, b2y_ien = 0x8000, b2y_ist, b2y_dma_ctrl, raw_dma_ctrl;
-static bool ccd_vd_armed, ccd_dma_active, b2y_pend, raw_dma_pend;
-static int64_t ccd_vd_due_ns, b2y_due_ns, raw_dma_due_ns;
+static bool ccd_vd_armed, ccd_dma_active, b2y_pend, raw_dma_pend, ccd_tg_vd_irq;
+static int64_t ccd_vd_due_ns, ccd_tg_vd_next_ns, b2y_due_ns, raw_dma_due_ns;
 static uint32_t ccd_dma_addr, ccd_dma_active_addr, ccd_field0_addr;
 
 static uint32_t k100d_reg(uint32_t a, unsigned n)
@@ -565,12 +565,16 @@ static void k100d_cap_poll(void)
             dc_ist |= 0x1800u;      /* in-flight field RAW DMA (0x1000) + stat DMA (0x0800) complete */
         }
         ccd_sro_ist |= 0x0010u;     /* CCD SRO VD (0x50000006 bit 4 -> 0x9001) */
+        ccd_tg_vd_irq = true;       /* same physical TG VD pulse drives External IRQ 0 (vec 16) */
         ccd_dma_active = (ccd_dma_ctrl & 0x4000u) != 0;
         ccd_dma_active_addr = ccd_dma_addr;
-        if (ccd_dma_active)
+        if (ccd_dma_active) {
             ccd_vd_due_ns = now + 500000000LL;
-        else
+            ccd_tg_vd_next_ns = ccd_vd_due_ns;
+        } else {
             ccd_vd_armed = false;
+            ccd_tg_vd_next_ns = now + 33000000LL;
+        }
     }
     if (raw_dma_pend && now >= raw_dma_due_ns) {
         raw_dma_pend = false;
@@ -743,10 +747,11 @@ static void k100d_link_lines(void)
                                              (((lk_p3 >> 5) & 1u) << 7)));
 }
 
-/* board interrupt sources: 0 = SoC interrupt summary (vec 18), 1 = companion busy PA6 (vec 22 / dev 0xb6), 2 = companion ack PA7 (vec 21 / dev 0xb5), 3 = USB HDC (vec 19 / ext IRQ3) */
+/* board interrupt sources: 0 = SoC interrupt summary (vec 18), 1 = companion busy PA6 (vec 22 / dev 0xb6),
+ * 2 = companion ack PA7 (vec 21 / dev 0xb5), 3 = USB HDC (vec 19 / ext IRQ3), 4 = CCD TG VD (vec 16 / ext IRQ0) */
 static uint16_t k100d_usb_imask = 0xffffu;
-static const uint8_t k100d_irq_vec[4] = { 18, 22, 21, 19 };
-static const char *const k100d_irq_name[4] = { "soc-summary", "companion-busy", "companion-ack", "usb" };
+static const uint8_t k100d_irq_vec[5] = { 18, 22, 21, 19, 16 };
+static const char *const k100d_irq_name[5] = { "soc-summary", "companion-busy", "companion-ack", "usb", "ccd-tg-vd" };
 static uint32_t k100d_irq_poll(CPUFRNState *env, int lean)
 {
     k100d_display_frames();
@@ -754,15 +759,35 @@ static uint32_t k100d_irq_poll(CPUFRNState *env, int lean)
     if (!lk_attn && frn_mcu_env && k10d_companion_link_irq31()) lk_attn = 1;
     if (!lk_ack_irq && frn_mcu_env && k10d_companion_link_irq30()) lk_ack_irq = 1;
     uint8_t enir = cpu_ldub_data(env, 0x41u);
-    return (k100d_irq_summary() ? 1u : 0) |
+    uint16_t sum = k100d_irq_summary();
+    /* Free-running CCD Timing Generator VD pulse (~30 Hz / 33 ms field period) while TG VD IRQ is enabled
+     * (ENIR bit 0 -> vec 16 -> 0x101035a6 -> 0x115 -> 0x9040 -> 0x1012b2c2 sets wait flag r8+0xe338 bit 0
+     * and increments VD counter r8+0x4ea28). Synchronized with ccd_vd_due_ns during active CCD DMA readout. */
+    if (enir & 0x01u) {
+        if (!ccd_vd_armed) {
+            int64_t now = frn_clock_ns();
+            if (!ccd_tg_vd_next_ns) {
+                ccd_tg_vd_next_ns = now + 33000000LL;
+            } else if (now >= ccd_tg_vd_next_ns) {
+                ccd_tg_vd_irq = true;
+                ccd_tg_vd_next_ns = now + 33000000LL;
+            }
+        }
+    } else {
+        ccd_tg_vd_irq = false;
+        ccd_tg_vd_next_ns = 0;
+    }
+    return (sum ? 1u : 0) |
            ((lk_attn && (enir & 0x40u)) ? 2u : 0) |
            ((lk_ack_irq && (enir & 0x20u)) ? 4u : 0) |
-           ((k100d_usb_irq() && !(k100d_usb_imask & 1u) && (enir & 0x08u)) ? 8u : 0);
+           ((k100d_usb_irq() && !(k100d_usb_imask & 1u) && (enir & 0x08u)) ? 8u : 0) |
+           ((ccd_tg_vd_irq && (enir & 0x01u)) ? 16u : 0);
 }
 static void k100d_irq_taken(CPUFRNState *env, int src)
 {
     if (src == 1) lk_attn = 0;
     if (src == 2) lk_ack_irq = 0;
+    if (src == 4) ccd_tg_vd_irq = false;
 }
 
 static uint8_t k100d_link_xfer(void *opaque, uint8_t from_companion)
@@ -1469,7 +1494,7 @@ static const FrnBoard k100d_board = {
     .tick_lean = k100d_tick,
     .irq_vec = k100d_irq_vec,
     .irq_name = k100d_irq_name,
-    .n_irq = 4,
+    .n_irq = 5,
     .irq_poll = k100d_irq_poll,
     .irq_taken = k100d_irq_taken,
     .bus_read = k100d_bus_read,
