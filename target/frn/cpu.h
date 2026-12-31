@@ -168,7 +168,11 @@ static inline void frn_unpack_ps(CPUFRNState *env, uint32_t ps)
 
 /* defined in hw/frn/k10d.c, used by target/frn/op_helper.c */
 
-/* defined in target/frn/op_helper.c, used by hw/frn/k10d.c */
+/* defined in target/frn/op_helper.c, used by hw/frn/k10d.c and hw/frn/k100d.c */
+extern long frn_ic, frn_clk;
+extern int frn_clk_mode;
+static inline long frn_clock_ticks(void) { return frn_clk_mode == 1 ? frn_clk : frn_ic; }
 int64_t frn_clock_ns(void);                         /* the machine's emulated time base, ns */
+int64_t frn_clock_tick_of_ns(int64_t ns);           /* smallest frn_clock_ticks() where frn_clock_ns() >= ns */
 
 #endif

@@ -37,8 +37,19 @@ void k10d_companion_link_clock(void);
 uint8_t k10d_companion_link_rx(void);
 int k10d_companion_link_busy(void);                   /* main SPI status BUSY */
 int k10d_companion_main_power(void);                  /* port D bit 0: main CPU powered */
-int k10d_companion_link_irq31(void);                  /* read-and-clear */
-int k10d_companion_link_irq30(void);
+extern bool k10d_lk_irq31, k10d_lk_irq30;
+static inline int k10d_companion_link_irq31(void)     /* read-and-clear */
+{
+    if (likely(!k10d_lk_irq31)) return 0;
+    k10d_lk_irq31 = false;
+    return 1;
+}
+static inline int k10d_companion_link_irq30(void)
+{
+    if (likely(!k10d_lk_irq30)) return 0;
+    k10d_lk_irq30 = false;
+    return 1;
+}
 
 /* hw/frn/k10d.c: 1 while the main flash chip is in read-array mode (its storage may be read directly) */
 int k10d_flash_array_mode(void);

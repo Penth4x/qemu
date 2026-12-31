@@ -306,6 +306,9 @@ void frn_mcu_extint(int bank, int ch, int level)
     if (hit) { frn_mcu_io[b] |= 1u << ch; sub_irq_update(); }
 }
 
+/* Active-channel bitmasks so frn_mcu_tick / frn_mcu_tick_lean skip idle timers/UARTs/PPGs/ADCs. */
+static uint8_t sub_tmr_mask, sub_uart_mask, sub_ppg_mask, sub_adc_mask;
+
 /* one companion instruction has elapsed */
 void frn_mcu_tick(void)
 {
@@ -315,13 +318,13 @@ void frn_mcu_tick(void)
     /* time base (TBCR): TBIF sets each time the selected interval (TBC2-0) elapses */
     static const uint8_t tb_sh[8] = { 11, 12, 13, 22, 23, 24, 25, 26 };
     int sh = tb_sh[(frn_mcu_io[0x482] >> 3) & 7];
-    if ((was >> sh) != (sub_tb >> sh) && !(frn_mcu_io[0x482] & 0x80)) { frn_mcu_io[0x482] |= 0x80; dirty = true; }
+    if (unlikely((was >> sh) != (sub_tb >> sh) && !(frn_mcu_io[0x482] & 0x80))) { frn_mcu_io[0x482] |= 0x80; dirty = true; }
     /* reload timers: count source phi/2, /8, /32 (CSL1-0); the counter decrements; an underflow
      * 0000H -> FFFFH sets UF and reloads (RELD = 1) or stops (one-shot, CNTE cleared) */
     static const uint8_t csl_sh[4] = { 1, 3, 5, 5 };
-    for (int i = 0; i < SUB_NTMR; i++) {
+    for (uint32_t tm = sub_tmr_mask; tm; tm &= tm - 1) {
+        int i = __builtin_ctz(tm);
         SubTimer *t = &sub_tmr[i];
-        if (!t->running) continue;
         uint16_t csr = sub_tmcsr(t);
         /* TMR2 CSL=11 counts external TIN2 (AF encoder photo-interrupter, clocked by frn_mcu_af_pulse). */
         if (i == 2 && ((csr >> 10) & 3) == 3) continue;
@@ -337,72 +340,94 @@ void frn_mcu_tick(void)
             frn_mcu_io[t->base + 7] |= 0x04;                      /* UF */
             dirty = true;
             if (csr & 0x10) t->tmr = t->tmrlr;                /* RELD */
-            else { t->running = false; frn_mcu_io[t->base + 7] &= ~0x02; break; }
+            else { t->running = false; sub_tmr_mask &= (uint8_t)~(1u << i); frn_mcu_io[t->base + 7] &= ~0x02; break; }
         }
     }
-    for (int i = 0; i < SUB_NUART; i++) {
-        SubUart *u = &sub_uart[i];
-        if (!u->busy || --u->busy) continue;
-        u->tdre = true;
-        uint8_t in = u->peer.xfer ? u->peer.xfer(u->peer.opaque, u->tx) : 0xff;
-        if (getenv("FRN_COMPANION_UARTLOG"))
-            fprintf(stderr, "[companion] uart%d tx 0x%02x rx 0x%02x at %llu\n", i, u->tx, in, (unsigned long long)(frn_mcu_env ? frn_mcu_env->icount : 0));
-        if ((frn_mcu_io[u->base + 3] >> 6) == 2) { u->rx = in; u->rdrf = true; }   /* clock-synchronous */
-        dirty = true;
+    if (unlikely(sub_uart_mask)) {
+        for (uint32_t um = sub_uart_mask; um; um &= um - 1) {
+            int i = __builtin_ctz(um);
+            SubUart *u = &sub_uart[i];
+            if (--u->busy) continue;
+            sub_uart_mask &= (uint8_t)~(1u << i);
+            u->tdre = true;
+            uint8_t in = u->peer.xfer ? u->peer.xfer(u->peer.opaque, u->tx) : 0xff;
+            if (getenv("FRN_COMPANION_UARTLOG"))
+                fprintf(stderr, "[companion] uart%d tx 0x%02x rx 0x%02x at %llu\n", i, u->tx, in, (unsigned long long)(frn_mcu_env ? frn_mcu_env->icount : 0));
+            if ((frn_mcu_io[u->base + 3] >> 6) == 2) { u->rx = in; u->rdrf = true; }   /* clock-synchronous */
+            dirty = true;
+        }
     }
-    static const uint8_t cks_sh[4] = { 0, 2, 4, 6 };
-    for (int i = 0; i < 6; i++) {
-        SubPpg *g = &sub_ppg[i];
-        if (!g->running) continue;
-        uint8_t hi = frn_mcu_io[g->base + 6];
-        uint32_t div = 1u << cks_sh[(hi >> 2) & 3];
-        for (g->pre += frn_mcu_cpi; g->pre >= div; g->pre -= div) {
-            uint8_t irs = (frn_mcu_io[g->base + 7] >> 2) & 3;
-            if (g->ptmr == g->pdut && (irs & 2)) { frn_mcu_io[g->base + 7] |= 0x10; dirty = true; }
-            if (g->ptmr-- != 0) continue;
-            if (irs & 1) { frn_mcu_io[g->base + 7] |= 0x10; dirty = true; }     /* borrow */
-            if (irs & 1 && getenv("FRN_COMPANION_PPGLOG"))
-                fprintf(stderr, "[companion] ppg%d borrow at %llu (pcsr 0x%04x cks %d)\n", i,
-                        (unsigned long long)(frn_mcu_env ? frn_mcu_env->icount : 0), g->pcsr, (hi >> 2) & 3);
-            if (hi & 0x20) { g->running = false; break; }                   /* one-shot */
-            g->ptmr = g->pcsr;
+    if (unlikely(sub_ppg_mask)) {
+        static const uint8_t cks_sh[4] = { 0, 2, 4, 6 };
+        for (uint32_t pm = sub_ppg_mask; pm; pm &= pm - 1) {
+            int i = __builtin_ctz(pm);
+            SubPpg *g = &sub_ppg[i];
+            uint8_t hi = frn_mcu_io[g->base + 6];
+            uint32_t div = 1u << cks_sh[(hi >> 2) & 3];
+            for (g->pre += frn_mcu_cpi; g->pre >= div; g->pre -= div) {
+                uint8_t irs = (frn_mcu_io[g->base + 7] >> 2) & 3;
+                if (g->ptmr == g->pdut && (irs & 2)) { frn_mcu_io[g->base + 7] |= 0x10; dirty = true; }
+                if (g->ptmr-- != 0) continue;
+                if (irs & 1) { frn_mcu_io[g->base + 7] |= 0x10; dirty = true; }     /* borrow */
+                if (irs & 1 && getenv("FRN_COMPANION_PPGLOG"))
+                    fprintf(stderr, "[companion] ppg%d borrow at %llu (pcsr 0x%04x cks %d)\n", i,
+                            (unsigned long long)(frn_mcu_env ? frn_mcu_env->icount : 0), g->pcsr, (hi >> 2) & 3);
+                if (hi & 0x20) { g->running = false; sub_ppg_mask &= (uint8_t)~(1u << i); break; }                   /* one-shot */
+                g->ptmr = g->pcsr;
+            }
         }
     }
     if (!(frn_mcu_io[0xDB] & 0x10)) {                          /* free-running timer 0 + compares 0/1 */
         uint32_t div = 8u << (frn_mcu_io[0xDB] & 3);
-        for (sub_frt_pre += frn_mcu_cpi; sub_frt_pre >= div; sub_frt_pre -= div) {
-            sub_frt++;
-            uint8_t ocs = frn_mcu_io[0xED];
-            if ((ocs & 0x02) && sub_frt == (frn_mcu_io[0xE8] << 8 | frn_mcu_io[0xE9])) { frn_mcu_io[0xED] |= 0x80; dirty = true; }
-            if ((ocs & 0x01) && sub_frt == (frn_mcu_io[0xEA] << 8 | frn_mcu_io[0xEB])) {
-                frn_mcu_io[0xED] |= 0x40;
-                if (frn_mcu_io[0xDB] & 0x08) sub_frt = 0;
-            }
+        sub_frt_pre += frn_mcu_cpi;
+        if (unlikely(sub_frt_pre >= div)) {
+            do {
+                sub_frt_pre -= div;
+                sub_frt++;
+                uint8_t ocs = frn_mcu_io[0xED];
+                if ((ocs & 0x02) && sub_frt == (frn_mcu_io[0xE8] << 8 | frn_mcu_io[0xE9])) { frn_mcu_io[0xED] |= 0x80; dirty = true; }
+                if ((ocs & 0x01) && sub_frt == (frn_mcu_io[0xEA] << 8 | frn_mcu_io[0xEB])) {
+                    frn_mcu_io[0xED] |= 0x40;
+                    if (frn_mcu_io[0xDB] & 0x08) sub_frt = 0;
+                }
+            } while (sub_frt_pre >= div);
         }
     }
     if (!(frn_mcu_io[0xD7] & 0x10)) {                          /* free-running timer 1 + compares 2/3 */
         uint32_t div = 8u << (frn_mcu_io[0xD7] & 3);
-        for (sub_frt1_pre += frn_mcu_cpi; sub_frt1_pre >= div; sub_frt1_pre -= div) {
-            sub_frt1++;
-            uint8_t ocs = frn_mcu_io[0xEF];
-            if ((ocs & 0x02) && sub_frt1 == (frn_mcu_io[0xE4] << 8 | frn_mcu_io[0xE5])) { frn_mcu_io[0xEF] |= 0x80; dirty = true; }
-            if ((ocs & 0x01) && sub_frt1 == (frn_mcu_io[0xE6] << 8 | frn_mcu_io[0xE7])) {
-                frn_mcu_io[0xEF] |= 0x40;
-                dirty = true;
-                if (frn_mcu_io[0xD7] & 0x08) sub_frt1 = 0;
-            }
+        sub_frt1_pre += frn_mcu_cpi;
+        if (unlikely(sub_frt1_pre >= div)) {
+            do {
+                sub_frt1_pre -= div;
+                sub_frt1++;
+                uint8_t ocs = frn_mcu_io[0xEF];
+                if ((ocs & 0x02) && sub_frt1 == (frn_mcu_io[0xE4] << 8 | frn_mcu_io[0xE5])) { frn_mcu_io[0xEF] |= 0x80; dirty = true; }
+                if ((ocs & 0x01) && sub_frt1 == (frn_mcu_io[0xE6] << 8 | frn_mcu_io[0xE7])) {
+                    frn_mcu_io[0xEF] |= 0x40;
+                    dirty = true;
+                    if (frn_mcu_io[0xD7] & 0x08) sub_frt1 = 0;
+                }
+            } while (sub_frt1_pre >= div);
         }
     }
-    for (sub_wt_acc += (uint64_t)frn_mcu_cpi * 32768; sub_wt_acc >= SUB_PHI_HZ; sub_wt_acc -= SUB_PHI_HZ) {
+    sub_wt_acc += (uint64_t)frn_mcu_cpi * 32768;
+    if (unlikely(sub_wt_acc >= SUB_PHI_HZ)) {
         static const uint8_t ws_sh[4] = { 10, 13, 14, 15 };
-        sub_wt_count = (sub_wt_count + 1) & 0x7fff;
-        uint32_t m = (1u << ws_sh[(frn_mcu_io[0x48C] >> 1) & 3]) - 1;
-        if ((sub_wt_count & m) == 0 && !(frn_mcu_io[0x48C] & 0x80)) { frn_mcu_io[0x48C] |= 0x80; dirty = true; }
+        do {
+            sub_wt_acc -= SUB_PHI_HZ;
+            sub_wt_count = (sub_wt_count + 1) & 0x7fff;
+            uint32_t m = (1u << ws_sh[(frn_mcu_io[0x48C] >> 1) & 3]) - 1;
+            if ((sub_wt_count & m) == 0 && !(frn_mcu_io[0x48C] & 0x80)) { frn_mcu_io[0x48C] |= 0x80; dirty = true; }
+        } while (sub_wt_acc >= SUB_PHI_HZ);
     }
-    for (int i = 0; i < 2; i++)
-        if (sub_adc[i].busy && !--sub_adc[i].busy) { sub_adc_done(&sub_adc[i]); dirty = true; }
+    if (unlikely(sub_adc_mask)) {
+        for (uint32_t am = sub_adc_mask; am; am &= am - 1) {
+            int i = __builtin_ctz(am);
+            if (!--sub_adc[i].busy) { sub_adc_mask &= (uint8_t)~(1u << i); sub_adc_done(&sub_adc[i]); dirty = true; }
+        }
+    }
     if (sub_body && sub_body->tick) sub_body->tick();
-    if (dirty) sub_irq_update();
+    if (unlikely(dirty)) sub_irq_update();
 }
 
 /* FRN_JIT=1: frn_mcu_tick with the same effects, fewer host instructions.  The reload-timer and PPG
@@ -418,11 +443,11 @@ void frn_mcu_tick_lean(void)
     sub_tb += frn_mcu_cpi;
     static const uint8_t tb_sh[8] = { 11, 12, 13, 22, 23, 24, 25, 26 };
     int sh = tb_sh[(frn_mcu_io[0x482] >> 3) & 7];
-    if ((was >> sh) != (sub_tb >> sh) && !(frn_mcu_io[0x482] & 0x80)) { frn_mcu_io[0x482] |= 0x80; dirty = true; }
+    if (unlikely((was >> sh) != (sub_tb >> sh) && !(frn_mcu_io[0x482] & 0x80))) { frn_mcu_io[0x482] |= 0x80; dirty = true; }
     static const uint8_t csl_sh[4] = { 1, 3, 5, 5 };
-    for (int i = 0; i < SUB_NTMR; i++) {
+    for (uint32_t tm = sub_tmr_mask; tm; tm &= tm - 1) {
+        int i = __builtin_ctz(tm);
         SubTimer *t = &sub_tmr[i];
-        if (!t->running) continue;
         uint16_t csr = sub_tmcsr(t);
         if (i == 2 && ((csr >> 10) & 3) == 3) continue;                    /* external TIN2 (AF encoder) */
         bool tin0 = i == 0 && ((csr >> 10) & 3) == 3;                      /* external TIN0 (SAFOX pixel clock) */
@@ -436,78 +461,100 @@ void frn_mcu_tick_lean(void)
             frn_mcu_io[t->base + 7] |= 0x04;
             dirty = true;
             if (csr & 0x10) t->tmr = t->tmrlr;
-            else { t->running = false; frn_mcu_io[t->base + 7] &= ~0x02; break; }
+            else { t->running = false; sub_tmr_mask &= (uint8_t)~(1u << i); frn_mcu_io[t->base + 7] &= ~0x02; break; }
         }
     }
-    for (int i = 0; i < SUB_NUART; i++) {
-        SubUart *u = &sub_uart[i];
-        if (!u->busy || --u->busy) continue;
-        u->tdre = true;
-        uint8_t in = u->peer.xfer ? u->peer.xfer(u->peer.opaque, u->tx) : 0xff;
-        if (getenv("FRN_COMPANION_UARTLOG"))
-            fprintf(stderr, "[companion] uart%d tx 0x%02x rx 0x%02x at %llu\n", i, u->tx, in, (unsigned long long)(frn_mcu_env ? frn_mcu_env->icount : 0));
-        if ((frn_mcu_io[u->base + 3] >> 6) == 2) { u->rx = in; u->rdrf = true; }
-        dirty = true;
-    }
-    static const uint8_t cks_sh[4] = { 0, 2, 4, 6 };
-    for (int i = 0; i < 6; i++) {
-        SubPpg *g = &sub_ppg[i];
-        if (!g->running) continue;
-        uint8_t hi = frn_mcu_io[g->base + 6];
-        uint32_t sh_ = cks_sh[(hi >> 2) & 3], div = 1u << sh_;
-        uint32_t acc = g->pre + frn_mcu_cpi, n = acc >> sh_;
-        /* the n steps test the counts ptmr, ptmr-1, .., ptmr-n+1: no borrow if all are >= 1, no duty match
-         * if pdut is not among them (only tested when IRS bit 1 is set) */
-        if (n <= g->ptmr && !(((frn_mcu_io[g->base + 7] >> 2) & 2) && g->pdut <= g->ptmr && g->pdut + n > g->ptmr)) {
-            g->ptmr -= n; g->pre = acc & (div - 1); continue;
+    if (unlikely(sub_uart_mask)) {
+        for (uint32_t um = sub_uart_mask; um; um &= um - 1) {
+            int i = __builtin_ctz(um);
+            SubUart *u = &sub_uart[i];
+            if (--u->busy) continue;
+            sub_uart_mask &= (uint8_t)~(1u << i);
+            u->tdre = true;
+            uint8_t in = u->peer.xfer ? u->peer.xfer(u->peer.opaque, u->tx) : 0xff;
+            if (getenv("FRN_COMPANION_UARTLOG"))
+                fprintf(stderr, "[companion] uart%d tx 0x%02x rx 0x%02x at %llu\n", i, u->tx, in, (unsigned long long)(frn_mcu_env ? frn_mcu_env->icount : 0));
+            if ((frn_mcu_io[u->base + 3] >> 6) == 2) { u->rx = in; u->rdrf = true; }
+            dirty = true;
         }
-        for (g->pre += frn_mcu_cpi; g->pre >= div; g->pre -= div) {
-            uint8_t irs = (frn_mcu_io[g->base + 7] >> 2) & 3;
-            if (g->ptmr == g->pdut && (irs & 2)) { frn_mcu_io[g->base + 7] |= 0x10; dirty = true; }
-            if (g->ptmr-- != 0) continue;
-            if (irs & 1) { frn_mcu_io[g->base + 7] |= 0x10; dirty = true; }
-            if (irs & 1 && getenv("FRN_COMPANION_PPGLOG"))
-                fprintf(stderr, "[companion] ppg%d borrow at %llu (pcsr 0x%04x cks %d)\n", i,
-                        (unsigned long long)(frn_mcu_env ? frn_mcu_env->icount : 0), g->pcsr, (hi >> 2) & 3);
-            if (hi & 0x20) { g->running = false; break; }
-            g->ptmr = g->pcsr;
+    }
+    if (unlikely(sub_ppg_mask)) {
+        static const uint8_t cks_sh[4] = { 0, 2, 4, 6 };
+        for (uint32_t pm = sub_ppg_mask; pm; pm &= pm - 1) {
+            int i = __builtin_ctz(pm);
+            SubPpg *g = &sub_ppg[i];
+            uint8_t hi = frn_mcu_io[g->base + 6];
+            uint32_t sh_ = cks_sh[(hi >> 2) & 3], div = 1u << sh_;
+            uint32_t acc = g->pre + frn_mcu_cpi, n = acc >> sh_;
+            /* the n steps test the counts ptmr, ptmr-1, .., ptmr-n+1: no borrow if all are >= 1, no duty match
+             * if pdut is not among them (only tested when IRS bit 1 is set) */
+            if (n <= g->ptmr && !(((frn_mcu_io[g->base + 7] >> 2) & 2) && g->pdut <= g->ptmr && g->pdut + n > g->ptmr)) {
+                g->ptmr -= n; g->pre = acc & (div - 1); continue;
+            }
+            for (g->pre += frn_mcu_cpi; g->pre >= div; g->pre -= div) {
+                uint8_t irs = (frn_mcu_io[g->base + 7] >> 2) & 3;
+                if (g->ptmr == g->pdut && (irs & 2)) { frn_mcu_io[g->base + 7] |= 0x10; dirty = true; }
+                if (g->ptmr-- != 0) continue;
+                if (irs & 1) { frn_mcu_io[g->base + 7] |= 0x10; dirty = true; }
+                if (irs & 1 && getenv("FRN_COMPANION_PPGLOG"))
+                    fprintf(stderr, "[companion] ppg%d borrow at %llu (pcsr 0x%04x cks %d)\n", i,
+                            (unsigned long long)(frn_mcu_env ? frn_mcu_env->icount : 0), g->pcsr, (hi >> 2) & 3);
+                if (hi & 0x20) { g->running = false; sub_ppg_mask &= (uint8_t)~(1u << i); break; }
+                g->ptmr = g->pcsr;
+            }
         }
     }
     if (!(frn_mcu_io[0xDB] & 0x10)) {
         uint32_t div = 8u << (frn_mcu_io[0xDB] & 3);
-        for (sub_frt_pre += frn_mcu_cpi; sub_frt_pre >= div; sub_frt_pre -= div) {
-            sub_frt++;
-            uint8_t ocs = frn_mcu_io[0xED];
-            if ((ocs & 0x02) && sub_frt == (frn_mcu_io[0xE8] << 8 | frn_mcu_io[0xE9])) { frn_mcu_io[0xED] |= 0x80; dirty = true; }
-            if ((ocs & 0x01) && sub_frt == (frn_mcu_io[0xEA] << 8 | frn_mcu_io[0xEB])) {
-                frn_mcu_io[0xED] |= 0x40;
-                if (frn_mcu_io[0xDB] & 0x08) sub_frt = 0;
-            }
+        sub_frt_pre += frn_mcu_cpi;
+        if (unlikely(sub_frt_pre >= div)) {
+            do {
+                sub_frt_pre -= div;
+                sub_frt++;
+                uint8_t ocs = frn_mcu_io[0xED];
+                if ((ocs & 0x02) && sub_frt == (frn_mcu_io[0xE8] << 8 | frn_mcu_io[0xE9])) { frn_mcu_io[0xED] |= 0x80; dirty = true; }
+                if ((ocs & 0x01) && sub_frt == (frn_mcu_io[0xEA] << 8 | frn_mcu_io[0xEB])) {
+                    frn_mcu_io[0xED] |= 0x40;
+                    if (frn_mcu_io[0xDB] & 0x08) sub_frt = 0;
+                }
+            } while (sub_frt_pre >= div);
         }
     }
     if (!(frn_mcu_io[0xD7] & 0x10)) {
         uint32_t div = 8u << (frn_mcu_io[0xD7] & 3);
-        for (sub_frt1_pre += frn_mcu_cpi; sub_frt1_pre >= div; sub_frt1_pre -= div) {
-            sub_frt1++;
-            uint8_t ocs = frn_mcu_io[0xEF];
-            if ((ocs & 0x02) && sub_frt1 == (frn_mcu_io[0xE4] << 8 | frn_mcu_io[0xE5])) { frn_mcu_io[0xEF] |= 0x80; dirty = true; }
-            if ((ocs & 0x01) && sub_frt1 == (frn_mcu_io[0xE6] << 8 | frn_mcu_io[0xE7])) {
-                frn_mcu_io[0xEF] |= 0x40;
-                dirty = true;
-                if (frn_mcu_io[0xD7] & 0x08) sub_frt1 = 0;
-            }
+        sub_frt1_pre += frn_mcu_cpi;
+        if (unlikely(sub_frt1_pre >= div)) {
+            do {
+                sub_frt1_pre -= div;
+                sub_frt1++;
+                uint8_t ocs = frn_mcu_io[0xEF];
+                if ((ocs & 0x02) && sub_frt1 == (frn_mcu_io[0xE4] << 8 | frn_mcu_io[0xE5])) { frn_mcu_io[0xEF] |= 0x80; dirty = true; }
+                if ((ocs & 0x01) && sub_frt1 == (frn_mcu_io[0xE6] << 8 | frn_mcu_io[0xE7])) {
+                    frn_mcu_io[0xEF] |= 0x40;
+                    dirty = true;
+                    if (frn_mcu_io[0xD7] & 0x08) sub_frt1 = 0;
+                }
+            } while (sub_frt1_pre >= div);
         }
     }
-    for (sub_wt_acc += (uint64_t)frn_mcu_cpi * 32768; sub_wt_acc >= SUB_PHI_HZ; sub_wt_acc -= SUB_PHI_HZ) {
+    sub_wt_acc += (uint64_t)frn_mcu_cpi * 32768;
+    if (unlikely(sub_wt_acc >= SUB_PHI_HZ)) {
         static const uint8_t ws_sh[4] = { 10, 13, 14, 15 };
-        sub_wt_count = (sub_wt_count + 1) & 0x7fff;
-        uint32_t m = (1u << ws_sh[(frn_mcu_io[0x48C] >> 1) & 3]) - 1;
-        if ((sub_wt_count & m) == 0 && !(frn_mcu_io[0x48C] & 0x80)) { frn_mcu_io[0x48C] |= 0x80; dirty = true; }
+        do {
+            sub_wt_acc -= SUB_PHI_HZ;
+            sub_wt_count = (sub_wt_count + 1) & 0x7fff;
+            uint32_t m = (1u << ws_sh[(frn_mcu_io[0x48C] >> 1) & 3]) - 1;
+            if ((sub_wt_count & m) == 0 && !(frn_mcu_io[0x48C] & 0x80)) { frn_mcu_io[0x48C] |= 0x80; dirty = true; }
+        } while (sub_wt_acc >= SUB_PHI_HZ);
     }
-    for (int i = 0; i < 2; i++)
-        if (sub_adc[i].busy && !--sub_adc[i].busy) { sub_adc_done(&sub_adc[i]); dirty = true; }
+    if (unlikely(sub_adc_mask)) {
+        for (uint32_t am = sub_adc_mask; am; am &= am - 1) {
+            int i = __builtin_ctz(am);
+            if (!--sub_adc[i].busy) { sub_adc_mask &= (uint8_t)~(1u << i); sub_adc_done(&sub_adc[i]); dirty = true; }
+        }
+    }
     if (sub_body && sub_body->tick) sub_body->tick();
-    if (dirty) sub_irq_update();
+    if (unlikely(dirty)) sub_irq_update();
 }
 
 /* The FR60 up/down counters' count registers: channel 0 at 0xB3 (UDCR0), channel 1 at 0xB2 (UDCR1). The
@@ -633,8 +680,8 @@ static void sub_wr8(uint32_t a, uint8_t v)
             /* UF: write 0 clears, 1 keeps; CNTE: count enable; TRG: load TMRLR and start (with CNTE) */
             uint8_t uf = (v & 0x04) ? (frn_mcu_io[a] & 0x04) : 0;
             frn_mcu_io[a] = (v & ~0x05) | uf;
-            if (!(v & 0x02)) t->running = false;
-            else if (v & 0x01) { t->tmr = t->tmrlr; t->pre = 0; t->running = true; }
+            if (!(v & 0x02)) { t->running = false; sub_tmr_mask &= (uint8_t)~(1u << i); }
+            else if (v & 0x01) { t->tmr = t->tmrlr; t->pre = 0; t->running = true; sub_tmr_mask |= (uint8_t)(1u << i); }
             sub_irq_update();
             return;
         }
@@ -652,9 +699,9 @@ static void sub_wr8(uint32_t a, uint8_t v)
                 fprintf(stderr, "[companion] ppg%d PCNH 0x%02x PCNL 0x%02x pcsr 0x%04x at %llu\n", i, v, frn_mcu_io[g->base + 7],
                         g->pcsr, (unsigned long long)(frn_mcu_env ? frn_mcu_env->icount : 0));
             frn_mcu_io[a] = v & ~0x40;
-            if (!(v & 0x80)) g->running = false;
+            if (!(v & 0x80)) { g->running = false; sub_ppg_mask &= (uint8_t)~(1u << i); }
             else if ((v & 0x40) && (!g->running || (v & 0x10))) {
-                g->ptmr = g->pcsr; g->pre = 0; g->running = true;
+                g->ptmr = g->pcsr; g->pre = 0; g->running = true; sub_ppg_mask |= (uint8_t)(1u << i);
                 if (((frn_mcu_io[g->base + 7] >> 2) & 3) == 0) frn_mcu_io[g->base + 7] |= 0x10;   /* IRS 00 */
             }
             sub_irq_update();
@@ -673,6 +720,7 @@ static void sub_wr8(uint32_t a, uint8_t v)
         if (a == u->base + 1) {
             u->tx = v; u->tdre = false;
             u->busy = SUB_UART_INSNS;
+            sub_uart_mask |= (uint8_t)(1u << i);
             if (sub_body && sub_body->uart_tx) sub_body->uart_tx(i, v);
             sub_irq_update();
             return;
@@ -683,8 +731,8 @@ static void sub_wr8(uint32_t a, uint8_t v)
         if (a != d->base + 1) continue;
         uint8_t old = frn_mcu_io[a];
         frn_mcu_io[a] = (v & 0x3c) | ((v & 0x40) ? (old & 0x40) : 0) | ((v & 0x80) ? (old & 0x80) : 0);
-        if (!(v & 0x80)) d->busy = 0;
-        if ((v & 0x02) && !d->busy) { d->busy = SUB_ADC_INSNS; frn_mcu_io[a] = (frn_mcu_io[a] | 0x80) & ~0x40; }
+        if (!(v & 0x80)) { d->busy = 0; sub_adc_mask &= (uint8_t)~(1u << i); }
+        if ((v & 0x02) && !d->busy) { d->busy = SUB_ADC_INSNS; sub_adc_mask |= (uint8_t)(1u << i); frn_mcu_io[a] = (frn_mcu_io[a] | 0x80) & ~0x40; }
         sub_irq_update();
         return;
     }
@@ -946,7 +994,7 @@ void frn_mcu_af_pulse(void)
         if (t->tmr-- == 0) {
             frn_mcu_io[t->base + 7] |= 0x04;               /* UF */
             if (sub_tmcsr(t) & 0x10) t->tmr = t->tmrlr;    /* RELD */
-            else { t->running = false; frn_mcu_io[t->base + 7] &= ~0x02; }
+            else { t->running = false; sub_tmr_mask &= (uint8_t)~(1u << 2); frn_mcu_io[t->base + 7] &= ~0x02; }
         }
     }
     frn_mcu_io[0xD0] |= 0x20;                              /* EIRR1 ch5 -> vec 42 when ENIR1 b5 set */

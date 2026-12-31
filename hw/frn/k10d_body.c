@@ -120,21 +120,23 @@ void k10d_companion_post_key_record(const uint8_t *rec)
  * follow Cairn's model (7cecf41791), the arrangement with which the stock program completes a
  * release. Speed: one degree per FRN_COMPANION_CAM_PHI phi cycles (default 300, ~6.5 ms per turn).
  */
-static uint32_t brd_cam_pos, brd_cam_acc;
+static uint32_t brd_cam_pos, brd_cam_acc, brd_cam_last = ~0u;
 
 static inline __attribute__((always_inline)) void brd_cam_tick(void)
 {
     static long per = -1;
-    if (per < 0) { const char *e = getenv("FRN_COMPANION_CAM_PHI"); per = e && atol(e) > 0 ? atol(e) : 300; }
+    if (unlikely(per < 0)) { const char *e = getenv("FRN_COMPANION_CAM_PHI"); per = e && atol(e) > 0 ? atol(e) : 300; }
     uint8_t drive = (frn_mcu_io[0x05] | ~frn_mcu_io[0x405]) & 0x18;            /* undriven pins float high */
     /* K10D and K100D both multiplex Port 5 bits 4-3 via Port F bits 4-3: 01 = mirror/charge cam
      * (K10D motor_eeprom_ops_5.c:838, K100D 0xebbf0), 00 = AF lens motor (K10D shutter_mirror_ops_2.c:343,
      * K100D 0xccb88 / 0xcccc2). */
-    if (brd_af_active() && (frn_mcu_io[0x0f] & frn_mcu_io[0x40f] & 0x18) != 0x08) drive = 0;
-    if (drive == 0x10)
+    if (drive == 0x10 && (!brd_af_active() || (frn_mcu_io[0x0f] & frn_mcu_io[0x40f] & 0x18) == 0x08)) {
         for (brd_cam_acc += frn_mcu_cpi; brd_cam_acc >= (uint32_t)per; brd_cam_acc -= per)
             if (++brd_cam_pos >= 360) brd_cam_pos = 0;
+    }
     uint32_t c = brd_cam_pos;
+    if (likely(c == brd_cam_last)) return;
+    brd_cam_last = c;
     bool mirror = (c >= 20 && c < 60) || (c >= 140 && c < 180);
     bool charge = (c >= 200 && c < 270) || (c >= 300 && c < 355);
     if (brd_k100d_mode) {
@@ -156,7 +158,8 @@ static inline __attribute__((always_inline)) void brd_cam_tick(void)
 
 static inline __attribute__((always_inline)) void brd_key_tick(void)
 {
-    if (brd_key_r == __atomic_load_n(&brd_key_w, __ATOMIC_ACQUIRE)) return;
+    if (likely(brd_key_r == __atomic_load_n(&brd_key_w, __ATOMIC_RELAXED))) return;
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
     uint64_t now = frn_mcu_env ? frn_mcu_env->icount : 0;
     if (now < brd_key_next) return;
     static long gap = -1;
@@ -485,7 +488,8 @@ static void brd_init(void)
  */
 static uint8_t lk_main_lines, lk_main_tx, lk_main_rx, lk_pa_prev;
 static bool lk_main_busy;                    /* the main SPI's BUSY: preloaded, not yet clocked */
-static bool lk_in_txn, lk_irq31, lk_irq30;
+static bool lk_in_txn;
+bool k10d_lk_irq31, k10d_lk_irq30;
 
 static uint8_t lk_out(uint32_t a)               /* a port's driven output levels (DDR = 1 bits) */
 {
@@ -564,8 +568,7 @@ int k10d_companion_main_power(void)
     return started;
 }
 
-int k10d_companion_link_irq31(void) { int r = lk_irq31; lk_irq31 = false; return r; }
-int k10d_companion_link_irq30(void) { int r = lk_irq30; lk_irq30 = false; return r; }
+/* k10d_companion_link_irq31 / irq30 are inlined in hw/frn/k10d_companion.h */
 
 /* port A or its direction changed: edges on the lines to the main */
 static void lk_port_a_changed(void)
@@ -578,8 +581,8 @@ static void lk_port_a_changed(void)
      * its own interrupt masking during a transfer, not modelled here); FRN_COMPANION_TXNMASK=0 lifts it */
     static int mask = -1;
     if (mask < 0) { const char *m = getenv("FRN_COMPANION_TXNMASK"); mask = !(m && m[0] == '0'); }
-    if ((rise & 0x40) && !(lk_main_lines & 0x40) && !(mask && lk_in_txn)) lk_irq31 = true;
-    if (rise & 0x80) lk_irq30 = true;
+    if ((rise & 0x40) && !(lk_main_lines & 0x40) && !(mask && lk_in_txn)) k10d_lk_irq31 = true;
+    if (rise & 0x80) k10d_lk_irq30 = true;
     if (((pa ^ lk_pa_prev) & 0x80) && getenv("FRN_COMPANION_UARTLOG"))
         fprintf(stderr, "[companion] link ack line %s at %llu\n", (pa & 0x80) ? "rises" : "falls",
                 (unsigned long long)(frn_mcu_env ? frn_mcu_env->icount : 0));
@@ -1010,7 +1013,7 @@ static void k10d_io_written(uint32_t a, uint8_t v)
         /* the transfer is over; a busy edge it masked (the companion already has its reply) is
          * announced now, while busy is still up and the main is not requesting */
         lk_in_txn = false;
-        if ((lk_out(0x0A) & 0x40) && !(lk_main_lines & 0x40)) lk_irq31 = true;
+        if ((lk_out(0x0A) & 0x40) && !(lk_main_lines & 0x40)) k10d_lk_irq31 = true;
     }
 }
 

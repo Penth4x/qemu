@@ -1071,7 +1071,7 @@ static int frn_force_lookup(uint32_t a, uint32_t *out)
  * Emits one line per instruction: "<ic> PC=0x.. r4=.. r5=.. r13=..", and per
  * memory access within the window: "  R/W sz@0x.. =0x..". This is the full path +
  * RAM/MMIO access log to pinpoint exactly where boot diverges. */
-static long     frn_ic = 0;              /* global instruction counter */
+long            frn_ic = 0;              /* global instruction counter */
 /* FRN_CLOCK=calls: emulated TIME counted in function calls instead of instructions.
  * Time is otherwise the instruction count, so a build that needs more instructions for the same work (the
  * recompiled firmware: ~9% more) gets ~9% more timer ticks, heartbeats and engine completions per unit of
@@ -1087,8 +1087,9 @@ static long     frn_ic = 0;              /* global instruction counter */
  * its stub, FRN_INPUT triggers, FRN_FRAMES sampling) runs on this clock. It is the DEFAULT: an instruction
  * clock makes any stock-vs-recompiled comparison diverge on timing alone (the recompiled firmware runs ~9%
  * more instructions for the same work). FRN_CLOCK=insns restores time = instructions (single-build work only). */
-static int      frn_clk_mode = -1;       /* 1 calls (default), 0 instructions (FRN_CLOCK=insns) */
-static long     frn_clk = 0, frn_clk_owed = 0, frn_clk_ecnt = 0, frn_clk_k = 53, frn_clk_e = 64;
+int             frn_clk_mode = -1;       /* 1 calls (default), 0 instructions (FRN_CLOCK=insns) */
+long            frn_clk = 0;
+static long     frn_clk_owed = 0, frn_clk_ecnt = 0, frn_clk_k = 53, frn_clk_e = 64;
 static uint32_t *frn_clk_skip, frn_clk_taskvar;
 static uint16_t frn_clk_idle_val;
 static int      frn_clk_nskip;
@@ -1534,15 +1535,35 @@ static inline void frn_ft_mem(char kind, uint32_t a, uint32_t v, int sz)
 #define FRN_TMR_VEC  56
 static long frn_tmr_deadline[4];
 static uint8_t frn_tmr_run[4], frn_tmr_uf[4];
+static uint8_t frn_tmr_active;          /* bit ch set while frn_tmr_run[ch] || frn_tmr_uf[ch] */
 static long frn_tmr_ipt = -1;
+static inline void frn_tmr_active_update(int ch)
+{
+    if (frn_tmr_run[ch] || frn_tmr_uf[ch]) frn_tmr_active |= (uint8_t)(1u << ch);
+    else frn_tmr_active &= (uint8_t)~(1u << ch);
+}
+static inline long frn_tmr_ipt_get(void)
+{
+    if (unlikely(frn_tmr_ipt < 0)) {
+        const char *s = getenv("FRN_TMR_IPT");
+        frn_tmr_ipt = s ? strtol(s, NULL, 0) : 1;
+        if (frn_tmr_ipt < 1) frn_tmr_ipt = 1;
+    }
+    return frn_tmr_ipt;
+}
 /* Nanoseconds of emulated time (frn_now: the call clock by default, instructions under FRN_CLOCK=insns;
  * 1 unit = FRN_TMR_IPT^-1 ticks of 33 MHz). The main flash chip times erase/program on it (hw/frn/k10d.c),
  * so it runs on the same clock as every other time consumer and runs stay deterministic. */
 int64_t frn_clock_ns(void)
 {
-    if (frn_tmr_ipt < 0) { const char *s = getenv("FRN_TMR_IPT"); frn_tmr_ipt = s ? strtol(s, NULL, 0) : 1;
-                           if (frn_tmr_ipt < 1) frn_tmr_ipt = 1; }
-    return (int64_t)frn_now() * 1000 / (33 * frn_tmr_ipt);   /* emulated time: the call clock by default */
+    return (int64_t)frn_now() * 1000 / (33 * frn_tmr_ipt_get());   /* emulated time: the call clock by default */
+}
+/* Exact inverse of frn_clock_ns() for deadline comparisons: smallest tick t >= 0 with
+ * (t * 1000) / (33 * frn_tmr_ipt) >= ns, i.e. ceil(ns * 33 * frn_tmr_ipt / 1000). */
+int64_t frn_clock_tick_of_ns(int64_t ns)
+{
+    if (ns <= 0) return 0;
+    return (ns * (33 * frn_tmr_ipt_get()) + 999) / 1000;
 }
 static void __attribute__((noinline)) frn_tmr_poll_slow(CPUFRNState *e, int ch)
 {
@@ -1556,6 +1577,7 @@ static void __attribute__((noinline)) frn_tmr_poll_slow(CPUFRNState *e, int ch)
     } else {
         frn_tmr_run[ch] = 0;
     }
+    frn_tmr_active_update(ch);
 }
 static inline __attribute__((always_inline)) void frn_tmr_poll(CPUFRNState *e, int ch)
 {
@@ -1579,20 +1601,22 @@ static void frn_tmr_ctrl_written(CPUFRNState *e, int ch, uint32_t v)
      * the one-shot forever (release sequencer 0x1040fbc8 never finished). FRN_TMR_OLD=1: old rule. */
     static int old = -1; if (old < 0) old = getenv("FRN_TMR_OLD") != NULL;
     if (!old) {
-        if (!(v & 0x2)) { frn_tmr_run[ch] = 0; return; }
-        if (!(v & 0x1) || (v & 0x1000)) return;
+        if (!(v & 0x2)) { frn_tmr_run[ch] = 0; frn_tmr_active_update(ch); return; }
+        if (!(v & 0x1) || (v & 0x1000)) { frn_tmr_active_update(ch); return; }
         uint32_t rl = cpu_ldl_be_data(e, FRN_TMR_BASE + ch * 0x10 + 8);
         frn_tmr_deadline[ch] = frn_now() + ((long)rl + 1) * ((v & 0x800) ? 16 : 1) * frn_tmr_ipt;
         frn_tmr_run[ch] = 1;
+        frn_tmr_active_update(ch);
         cpu_stw_be_data(e, FRN_TMR_BASE + ch * 0x10, v & ~0x1u);   /* TRG is write-only */
         return;
     }
-    if (!(v & 0x1)) { frn_tmr_run[ch] = 0; return; }
+    if (!(v & 0x1)) { frn_tmr_run[ch] = 0; frn_tmr_active_update(ch); return; }
     if (!frn_tmr_run[ch] && !(v & 0x1000)) {
         uint32_t rl = cpu_ldl_be_data(e, FRN_TMR_BASE + ch * 0x10 + 8);
         frn_tmr_deadline[ch] = frn_now() + ((long)rl + 1) * ((v & 0x800) ? 16 : 1) * frn_tmr_ipt;
         frn_tmr_run[ch] = 1;
     }
+    frn_tmr_active_update(ch);
 }
 static uint32_t frn_tmr_ctrl_read(CPUFRNState *e, int ch, uint32_t stored)
 {
@@ -1673,8 +1697,11 @@ static inline __attribute__((always_inline)) int frn_btm_irq(CPUFRNState *e, int
 }
 static inline __attribute__((always_inline)) int frn_tmr_irq(CPUFRNState *e)
 {
+    uint32_t act = frn_tmr_active;
+    if (likely(!act)) return 0;
     int any = 0;
     for (int ch = 0; ch < 4; ch++) {
+        if (!(act & (1u << ch))) continue;
         frn_tmr_poll(e, ch);
         /* the timer bank is plain RAM in blk5c (hw/frn/k10d.c): read it directly, as the softmmu load would */
         if (frn_tmr_uf[ch] && ((k10d_host_blk5c ? lduw_be_p(k10d_host_blk5c + (FRN_TMR_BASE - 0x5c000000u) + ch * 0x10)
@@ -2244,8 +2271,13 @@ static void frn_inplace_check(CPUFRNState *e, uint32_t src, uint32_t target, con
 }
 
 /* ---- Milbeaut reload timer + FR interrupt delivery (fremu port) ---- */
+static int frn_ch0_acc = -1;
 static void frn_timer_reg_written(CPUFRNState *e)
 {
+    if (frn_ch0_acc < 0) {
+        const char *se = getenv("FRN_CH0_TIMING");
+        frn_ch0_acc = (se && se[0] && se[0] != '0') ? 1 : 0;
+    }
     uint32_t csr = (cpu_ldub_data(e, 0x4E) << 8) | cpu_ldub_data(e, 0x4F);
     e->tmr_reload = (cpu_ldub_data(e, 0x48) << 8) | cpu_ldub_data(e, 0x49);
     int cnte = (csr >> 1) & 1, trg = csr & 1;
@@ -2265,9 +2297,11 @@ static void __attribute__((noinline)) frn_timer_tick_slow(CPUFRNState *e)
      * knob on its OWN opt-in flag FRN_CH0_TIMING=1 -- it is NOT part of strict-by-default (which is
      * only the cheap bug-detectors), because /16 makes every normal boot ~16x slower. Enable it for
      * FRN_BOOT_MENU / the 80ms-loop timing checks; default (even under strict) keeps CH0 fast. */
-    static int ch0_acc = -1;
-    if (ch0_acc < 0) { const char *se = getenv("FRN_CH0_TIMING"); ch0_acc = (se && se[0] && se[0] != '0') ? 1 : 0; }
-    long presc = ch0_acc ? frn_btm_div(csr) : 1;
+    if (unlikely(frn_ch0_acc < 0)) {
+        const char *se = getenv("FRN_CH0_TIMING");
+        frn_ch0_acc = (se && se[0] && se[0] != '0') ? 1 : 0;
+    }
+    long presc = frn_ch0_acc ? frn_btm_div(csr) : 1;
     if (++e->tmr_div < presc) return;
     e->tmr_div = 0;
     int inte = (csr >> 3) & 1, reld = (csr >> 4) & 1;
@@ -2286,6 +2320,9 @@ static void __attribute__((noinline)) frn_timer_tick_slow(CPUFRNState *e)
 static inline __attribute__((always_inline)) void frn_timer_tick(CPUFRNState *e)
 {
     if (likely(!e->tmr_running)) return;
+    /* Default mode (FRN_CH0_TIMING off, prescaler = 1): while tmr_count > 0, each tick only
+     * decrements tmr_count with tmr_div remaining 0; call slow path only on underflow or FRN_CH0_TIMING=1. */
+    if (likely(!frn_ch0_acc && e->tmr_count > 0)) { e->tmr_count--; return; }
     frn_timer_tick_slow(e);
 }
 
