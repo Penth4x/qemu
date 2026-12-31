@@ -272,6 +272,10 @@ static void k100d_jpg_poll(void)
         int rc = frn_jpg_encode(&j);
         uint32_t sz = ((uint32_t)k100d_jpg_core[0x00b] << 16) |
                       ((uint32_t)k100d_jpg_core[0x00c] << 8) | k100d_jpg_core[0x00d];
+        uint32_t secs = (sz + 511u) >> 9;
+        if (secs > 0xffffu) secs = 0xffffu;
+        k100d_jpg_dma[0x26] = (uint8_t)(secs >> 8);
+        k100d_jpg_dma[0x27] = (uint8_t)(secs & 0xffu);
         if (getenv("FRN_CAP_LOG"))
             fprintf(stderr, "[k100d-jpg] encode rc=%d %ux%u (dma %ux%u) Y=0x%08x -> strm=0x%08x %u bytes\n",
                     rc,
@@ -283,11 +287,10 @@ static void k100d_jpg_poll(void)
                     ((uint32_t)k100d_jpg_dma[0x12] << 8) | k100d_jpg_dma[0x13],
                     ((uint32_t)k100d_jpg_dma[0x28] << 24) | ((uint32_t)k100d_jpg_dma[0x29] << 16) |
                     ((uint32_t)k100d_jpg_dma[0x2a] << 8) | k100d_jpg_dma[0x2b], sz);
-        if (rc == 0) {
+        if (rc == 0 || rc == 1) {
+            /* Stream-limit overflow (rc==1) still raises 0x50030403 bit 7; firmware compares 0x50060126 vs limit (0x10135016). */
             k100d_jpg_core[0x00f] |= 0x40u;
             k100d_jpg_core[0x403] |= 0x80u;
-        } else if (rc == 1) {
-            k100d_jpg_core[0x403] |= 0x10u;   /* stream limit overflow */
         } else {
             k100d_jpg_core[0x00f] |= 0x20u;
             k100d_jpg_core[0x403] |= 0x80u;
@@ -335,20 +338,69 @@ static void k100d_ccd_fill_field(uint32_t addr)
     if (ccd_field0_addr && addr == ccd_field0_addr + stride) parity = 1;
     else ccd_field0_addr = addr;
     unsigned h_full = h_half * 2u;
+    bool pack12 = (stride == (w * 3u) / 2u);
+    unsigned row_bytes = pack12 ? stride : w * 2u;
     uint32_t m = k100d_sdram_size - 1u;
+    uint16_t *row = g_malloc((size_t)w * sizeof(uint16_t));
     for (unsigned r = 0; r < h_half; r++) {
         unsigned y = r * 2u + parity;
         uint32_t row_off = (addr + r * stride * 2u) & m;
-        if (row_off + w * 2u > k100d_sdram_size) continue;
+        if (row_off + row_bytes > k100d_sdram_size) continue;
+        frn_sraw_row_u16(y, w, h_full, row);
         uint8_t *dst = k100d_host_sdram + row_off;
-        for (unsigned x = 0; x < w; x++) {
-            uint16_t v = frn_synth_bayer(x, y, w, h_full);
-            dst[x * 2u] = (uint8_t)(v >> 8);
-            dst[x * 2u + 1u] = (uint8_t)(v & 0xffu);
+        if (pack12) {
+            for (unsigned x = 0; x + 1u < w; x += 2u) {
+                uint16_t p0 = row[x] & 0x0fffu, p1 = row[x + 1u] & 0x0fffu;
+                unsigned o = (x >> 1) * 3u;
+                dst[o]      = (uint8_t)(p0 >> 4);
+                dst[o + 1u] = (uint8_t)(((p0 & 0x0fu) << 4) | (p1 >> 8));
+                dst[o + 2u] = (uint8_t)(p1 & 0xffu);
+            }
+        } else {
+            for (unsigned x = 0; x < w; x++) {
+                dst[x * 2u] = (uint8_t)(row[x] >> 8);
+                dst[x * 2u + 1u] = (uint8_t)(row[x] & 0xffu);
+            }
+        }
+    }
+    g_free(row);
+    if (getenv("FRN_CAP_LOG"))
+        fprintf(stderr, "[k100d-cap] CCD field %u -> 0x%08x (%ux%u stride=%u %s)\n",
+                parity, addr, w, h_half, stride, pack12 ? "p12" : "u16");
+}
+
+/*
+ * 2D RAW DMA engine at 0x500601c0 (drivers 0x101ff660 / 0x101ff72c / 0x101ff80e):
+ *   mode 0 (ctrl & 0xff == 0, called from 0x1012ca94 / 0x1012d342 during RAW/PEF capture):
+ *   unpacks 12-bit BE packed RAW (width +0x1c2, height +0x1c4, src +0x1c8) into 16-bit BE
+ *   unpacked RAW (+0x1d0) for B2Y preview/thumbnail development.
+ */
+static void k100d_raw_dma_exec(void)
+{
+    unsigned w = k100d_reg(0x500601c2u, 2), h = k100d_reg(0x500601c4u, 2);
+    uint32_t src = k100d_reg(0x500601c8u, 4), dst = k100d_reg(0x500601d0u, 4);
+    if ((raw_dma_ctrl & 0x00ffu) == 0u && w && h && w <= 8192u && h <= 8192u) {
+        unsigned sstr = (w * 3u) / 2u, dstr = w * 2u;
+        uint32_t m = k100d_sdram_size - 1u;
+        for (unsigned y = 0; y < h; y++) {
+            uint32_t so = (src + y * sstr) & m, doff = (dst + y * dstr) & m;
+            if (so + sstr > k100d_sdram_size || doff + dstr > k100d_sdram_size) continue;
+            const uint8_t *sp = k100d_host_sdram + so;
+            uint8_t *dp = k100d_host_sdram + doff;
+            for (unsigned x = 0; x + 1u < w; x += 2u) {
+                unsigned o = (x >> 1) * 3u;
+                uint16_t p0 = (uint16_t)(((uint16_t)sp[o] << 4) | (sp[o + 1u] >> 4));
+                uint16_t p1 = (uint16_t)(((uint16_t)(sp[o + 1u] & 0x0fu) << 8) | sp[o + 2u]);
+                dp[x * 2u]      = (uint8_t)(p0 >> 8);
+                dp[x * 2u + 1u] = (uint8_t)(p0 & 0xffu);
+                dp[x * 2u + 2u] = (uint8_t)(p1 >> 8);
+                dp[x * 2u + 3u] = (uint8_t)(p1 & 0xffu);
+            }
         }
     }
     if (getenv("FRN_CAP_LOG"))
-        fprintf(stderr, "[k100d-cap] CCD field %u -> 0x%08x (%ux%u stride=%u)\n", parity, addr, w, h_half, stride);
+        fprintf(stderr, "[k100d-cap] RAW DMA ctrl=0x%04x %ux%u 0x%08x -> 0x%08x\n",
+                raw_dma_ctrl, w, h, src, dst);
 }
 
 static inline int k100d_sxt10(uint32_t v)
@@ -478,6 +530,7 @@ static void k100d_cap_poll(void)
     }
     if (raw_dma_pend && now >= raw_dma_due_ns) {
         raw_dma_pend = false;
+        k100d_raw_dma_exec();
         dc_ist |= 0x0002u;      /* 0x500601c0 2D RAW DMA complete */
     }
     if (b2y_pend && now >= b2y_due_ns) {

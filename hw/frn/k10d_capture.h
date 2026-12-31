@@ -67,5 +67,6 @@ int frn_jpg_analyze(const FrnJpgState *j);
 int frn_jpg_decode(const FrnJpgState *j);
 int frn_jpg_encode(const FrnJpgState *j);
 uint16_t frn_synth_bayer(uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+void frn_sraw_row_u16(uint32_t y, uint32_t w, uint32_t h, uint16_t *out);
 
 #endif

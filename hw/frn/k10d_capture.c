@@ -213,6 +213,78 @@ uint16_t frn_synth_bayer(uint32_t x, uint32_t y, uint32_t w, uint32_t h)
     return (uint16_t)(v > 4095u ? 4095u : v);
 }
 
+/*
+ * Shared FRN_SRAW / synthetic Bayer row provider (12-bit unpacked u16 per pixel).
+ * Accepts the K10D FRN_SRAW contract (16-bit LE or 12-bit BE packed) at either native (w x h)
+ * or K10D 10MP (3936 x 2624, resampled preserving RGGB Bayer phase so the same raw files feed
+ * both -M k10d and -M k100d); falls back to frn_synth_bayer() when FRN_SRAW is unset.
+ */
+void frn_sraw_row_u16(uint32_t y, uint32_t w, uint32_t h, uint16_t *out)
+{
+    cap_load_sraw_once();
+    size_t u16_len = (size_t)w * h * 2u;
+    size_t p12_str = (size_t)((w * 3u) / 2u);
+    size_t p12_len = p12_str * h;
+    const uint32_t kw = 3936u, kh = 2624u;
+    size_t k_u16 = (size_t)kw * kh * 2u;
+    size_t k_p12_str = (size_t)((kw * 3u) / 2u);
+    size_t k_p12 = k_p12_str * kh;
+
+    if (sraw_buf && sraw_len == u16_len) {
+        const uint8_t *src = sraw_buf + (size_t)y * w * 2u;
+        for (uint32_t x = 0; x < w; x++) {
+            uint16_t p = (uint16_t)(src[x * 2u] | ((uint16_t)src[x * 2u + 1u] << 8));
+            if (p > 4095u) p >>= 2;
+            out[x] = p;
+        }
+        return;
+    }
+    if (sraw_buf && sraw_len == p12_len) {
+        const uint8_t *src = sraw_buf + (size_t)y * p12_str;
+        for (uint32_t x = 0; x + 1u < w; x += 2u) {
+            uint32_t o = (x >> 1) * 3u;
+            out[x]      = (uint16_t)(((uint16_t)src[o] << 4) | (src[o + 1u] >> 4));
+            out[x + 1u] = (uint16_t)(((uint16_t)(src[o + 1u] & 0x0fu) << 8) | src[o + 2u]);
+        }
+        return;
+    }
+    if (sraw_buf && (sraw_len == k_u16 || sraw_len == k_p12)) {
+        uint32_t sy = ((y * kh / h) & ~1u) | (y & 1u);
+        if (sy >= kh) sy -= 2u;
+        if (sraw_len == k_u16) {
+            const uint8_t *src = sraw_buf + (size_t)sy * kw * 2u;
+            for (uint32_t x = 0; x < w; x++) {
+                uint32_t sx = ((x * kw / w) & ~1u) | (x & 1u);
+                if (sx >= kw) sx -= 2u;
+                uint16_t p = (uint16_t)(src[sx * 2u] | ((uint16_t)src[sx * 2u + 1u] << 8));
+                if (p > 4095u) p >>= 2;
+                out[x] = p;
+            }
+        } else {
+            const uint8_t *src = sraw_buf + (size_t)sy * k_p12_str;
+            for (uint32_t x = 0; x < w; x++) {
+                uint32_t sx = ((x * kw / w) & ~1u) | (x & 1u);
+                if (sx >= kw) sx -= 2u;
+                uint32_t o = (sx >> 1) * 3u;
+                out[x] = (sx & 1u) == 0
+                    ? (uint16_t)(((uint16_t)src[o] << 4) | (src[o + 1u] >> 4))
+                    : (uint16_t)(((uint16_t)(src[o + 1u] & 0x0fu) << 8) | src[o + 2u]);
+            }
+        }
+        return;
+    }
+    if (sraw_buf) {
+        static int warned;
+        if (!warned++) {
+            fprintf(stderr, "[cap] FRN_SRAW size %zu does not match %ux%u (u16=%zu, p12=%zu) or 3936x2624\n",
+                    sraw_len, w, h, u16_len, p12_len);
+        }
+    }
+    for (uint32_t x = 0; x < w; x++) {
+        out[x] = frn_synth_bayer(x, y, w, h);
+    }
+}
+
 /* ---- 0x400d0000: 2-field CCD deinterlace -> 12-bit big-endian packed RAW ---- */
 static void cap_deint_exec(void)
 {
