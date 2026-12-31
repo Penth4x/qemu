@@ -16,6 +16,9 @@
 
 typedef struct FrnBoard {
     const char *name;
+    /* the main CPU's serial channel 0 data register (0x61) is not a debug console: don't echo its bytes to
+     * stderr (the K100D streams binary set-up tables to its sensor front end there) */
+    bool no_uart61_echo;
     /* per instruction: one instruction of device time (engines counting down, timed messages) */
     void (*tick)(CPUFRNState *env);
     /* per instruction, FRN_JIT=1: the same, allowed to skip ticks that cannot change device state */

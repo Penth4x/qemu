@@ -1708,6 +1708,7 @@ static bool k100d_main_powered(void)
 }
 
 static const FrnBoard k100d_board = {
+    .no_uart61_echo = true,   /* serial channel 0 streams AFE/TG set-up tables (driver 0x101468dc), not text */
     .main_powered = k100d_main_powered,
     .name = "k100d",
     .tick = k100d_tick,

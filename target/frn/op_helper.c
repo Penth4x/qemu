@@ -1871,7 +1871,7 @@ static inline void wr8_raw(CPUFRNState *e, uint32_t a, uint32_t v)
         /* Debug UART TX data reg: capture the firmware's serial output so boot
          * progress / debug banners are visible. Gated by FRN_UART (default on). */
         static int uinit = -1; if (uinit < 0) uinit = getenv("FRN_UART_OFF") ? 0 : 1;
-        if (uinit) { fputc(v & 0xff, frn_tr_out ? frn_tr_out : stderr);
+        if (uinit && !(e->board && e->board->no_uart61_echo)) { fputc(v & 0xff, frn_tr_out ? frn_tr_out : stderr);
                      fflush(frn_tr_out ? frn_tr_out : stderr); }
     }
     if (e->board) e->board->bus_write(e, a, 1, v, FRN_BUS_AFTER_STORE);   /* board devices */
