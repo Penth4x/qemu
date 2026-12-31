@@ -125,8 +125,8 @@ static uint16_t k100d_irq_summary(void) { return (dc_ist & ((dc_ien & 0x400) | 0
  *    channel 0 at 0x60, driver 0x101468dc, only streams set-up tables to another chip and receives nothing.)
  *  - main -> companion, on port 3: bit 4 = request, set after each byte is loaded (0x1019fbde) and cleared after
  *    the companion drops busy (0x1019fcd2) -> companion port 5 bit 0 and its rising-edge interrupt; bit 3 = wake
- *    (raised at power-up, dropped on the acknowledgement) -> port 5 bit 1; bit 5 -> port 5 bit 2. Port 4 bit 2
- *    (raised after the acknowledgement) -> companion port 1 bit 2, which the companion waits for;
+ *    (raised at power-up, dropped on the acknowledgement) -> port 5 bit 1; bit 5 -> port 5 bit 2. (Companion port
+ *    1 bit 2 is the power switch, active low, left to the body: it is not a line from the main.)
  *  - companion -> main: port A bit 7 (acknowledge) = main port 3 bit 0 and external interrupt channel 5 (vector
  *    21); port A bit 6 (busy) = main port 3 bit 1, its rising edge outside a transfer (a message) = external
  *    interrupt channel 6 (vector 22). Both are taken only while the main enables them (ENIR 0x41 bits 5 / 6).
@@ -146,7 +146,6 @@ static void k100d_link_lines(void)
     if (!frn_mcu_env) return;
     k10d_companion_link_main_write((uint8_t)((((lk_p3 >> 4) & 1u) << 6) | (((lk_p3 >> 3) & 1u) << 5) |
                                              (((lk_p3 >> 5) & 1u) << 7)));
-    k10d_companion_set_pin(1, 2, (lk_p4 >> 2) & 1);
 }
 
 /* board interrupt sources: 0 = SoC interrupt summary (vec 18), 1 = companion busy PA6 (vec 22 / dev 0xb6), 2 = companion ack PA7 (vec 21 / dev 0xb5) */
