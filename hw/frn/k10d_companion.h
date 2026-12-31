@@ -22,6 +22,8 @@ void k10d_companion_dial(int dial, int detents);               /* e-dial 0 = fro
 uint8_t k10d_lcd_ram(int i);                         /* the top-LCD driver's display memory, bytes 0-15 */
 void k10d_companion_post_key_record(const uint8_t *rec);  /* 9-byte switch record */
 void k10d_companion_set_k100d_mode(bool on);              /* K100D ASIC reg 3 layout (bit 7 = FUNC, bit 5 = AFMD) */
+bool k100d_flash_is_up(void);                             /* K100D built-in flash head popped up (FLPOP low) */
+void k100d_flash_set_up(bool up);                         /* latch K100D built-in flash head open/closed */
 
 /* the main CPU's side of the link (target/frn/op_helper.c) */
 uint8_t k10d_companion_link_lines(uint8_t stored);   /* main reads 0x50000106 */

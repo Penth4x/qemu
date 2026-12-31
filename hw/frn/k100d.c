@@ -1070,6 +1070,25 @@ static bool k100d_key(const char *name, bool down)
         }
         return true;
     }
+    if (!strcmp(name, "flclose")) {
+        if (down) k100d_flash_set_up(false);
+        return true;
+    }
+    if (!strcmp(name, "u") || !strcmp(name, "flpop")) {
+        /* Interactive flash button: when closed, press the real POPUP button (ASIC 1 bit 4 -> solenoid
+         * pops flash up); when already popped up, push the flash head back down. */
+        static bool u_closing;
+        if (down && k100d_flash_is_up()) {
+            u_closing = true;
+            k100d_flash_set_up(false);
+            return true;
+        }
+        if (!down && u_closing) {
+            u_closing = false;
+            return true;
+        }
+        name = "popup";
+    }
     int byte = -1; uint8_t bit = 0;
     if (!strcmp(name, "ok") || !strcmp(name, "ret") || !strcmp(name, "kp_enter")) { byte = 0; bit = 0x08; }
     else if (!strcmp(name, "s") || !strcmp(name, "sws"))                          { byte = 0; bit = 0x01; }
@@ -1086,7 +1105,7 @@ static bool k100d_key(const char *name, bool down)
     else if (!strcmp(name, "left"))                                               { byte = 3; bit = 0x02; }
     else if (!strcmp(name, "down"))                                               { byte = 3; bit = 0x04; }
     else if (!strcmp(name, "up"))                                                 { byte = 3; bit = 0x08; }
-    else if (!strcmp(name, "u") || !strcmp(name, "flpop"))                        { byte = 3; bit = 0x20; }
+    else if (!strcmp(name, "popup"))                                              { byte = 3; bit = 0x10; }
     else if (!strcmp(name, "z") || !strcmp(name, "xv") || !strcmp(name, "av"))    { byte = 3; bit = 0x80; }
     else if (!strcmp(name, "f") || !strcmp(name, "fn") || !strcmp(name, "func"))  { byte = 6; bit = 0x80; }
     else return false;

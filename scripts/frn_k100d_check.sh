@@ -18,7 +18,7 @@ RECORD=${3:-}
 EXP_SETUP="db4bea8d7c8d7145 d3bf09f5ab03d3aa"
 EXP_MENU="c6122cdb0342cf3f"
 EXP_PLAYBACK="c0c157fb9372724d"
-EXP_SHOT="36da8d6612b936c7"
+EXP_SHOT="873949ea19baaaff"
 
 W=$(mktemp -d "${TMPDIR:-/var/tmp}/frn_k100d.XXXXXX") || exit 2
 trap 'rm -rf "$W"' EXIT

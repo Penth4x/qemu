@@ -48,10 +48,22 @@ static uint16_t brd_ee_out;
 static uint8_t brd_ee_do = 1;
 static uint8_t brd_asic[16], brd_asic_reg, brd_sw_row[3] = { 0xff, 0xff, 0xff };
 static bool brd_k100d_mode;
+static bool k100d_flash_up;                  /* built-in flash head popped up -> ASIC reg 1 bit 5 (FLPOP) LOW */
+static bool k100d_adc2_override;             /* user set FRN_COMPANION_ADC=2:... */
+static uint32_t k100d_flash_cap_q8 = 0xa000; /* 8.8 flash capacitor ADC level (thresholds 0xbb/0xc4/0xcd) */
+static uint8_t brd_asic9_prev, brd_asicb_prev;
 
 void k10d_companion_set_k100d_mode(bool on)
 {
     brd_k100d_mode = on;
+}
+bool k100d_flash_is_up(void) { return k100d_flash_up; }
+void k100d_flash_set_up(bool up)
+{
+    if (k100d_flash_up == up) return;
+    k100d_flash_up = up;
+    if (getenv("FRN_FLASH_LOG") || getenv("FRN_COMPANION_PWRLOG"))
+        fprintf(stderr, "[flash] K100D built-in flash %s\n", up ? "popped up" : "closed");
 }
 static uint8_t brd_p0_prev, brd_p2_prev;
 static int brd_af_busy;                   /* instructions until the AF module is ready */
@@ -244,6 +256,27 @@ static void brd_port_written(uint32_t a)
             else brd_asic[r] = (brd_asic[r] & 0xf0) | nib;
             if (r == 0x0e) { brd_af_busy = 40; brd_af_ready = false; }
             if (r == 0x07) brd_beeper(brd_asic[7] & (brd_k100d_mode ? 0x03 : 0x01));
+            if (brd_k100d_mode && r == 0x09) {
+                /* K100D built-in flash pop-up latch solenoid: ASIC reg 9 bit 1 (0x02, 0xe5696 -> 0xe56b0). */
+                if (!(brd_asic9_prev & 0x02) && (brd_asic[9] & 0x02) && !k100d_flash_up) {
+                    k100d_flash_up = true;
+                    if (getenv("FRN_FLASH_LOG") || getenv("FRN_COMPANION_PWRLOG"))
+                        fprintf(stderr, "[flash] K100D built-in flash popped up (solenoid at %llu)\n",
+                                (unsigned long long)(frn_mcu_env ? frn_mcu_env->icount : 0));
+                }
+                brd_asic9_prev = brd_asic[9];
+            }
+            if (brd_k100d_mode && r == 0x0b) {
+                /* K100D P-TTL IGBT strobe trigger: ASIC reg 0x0b bit 6 (0x40, 0xeaa98 / 0xdb0da). */
+                if (k100d_flash_up && !(brd_asicb_prev & 0x40) && (brd_asic[0x0b] & 0x40)) {
+                    if (getenv("FRN_FLASH_LOG") || getenv("FRN_CAP_LOG"))
+                        fprintf(stderr, "[flash] K100D strobe fired (cap=0x%02x at %llu)\n",
+                                (unsigned)(k100d_flash_cap_q8 >> 8),
+                                (unsigned long long)(frn_mcu_env ? frn_mcu_env->icount : 0));
+                    if (k100d_flash_cap_q8 > 0xb000) k100d_flash_cap_q8 = 0xb000;
+                }
+                brd_asicb_prev = brd_asic[0x0b];
+            }
             if (getenv("FRN_COMPANION_PWRLOG"))
                 fprintf(stderr, "[companion] asic reg %x <- %02x at %llu\n", r, brd_asic[r],
                         (unsigned long long)(frn_mcu_env ? frn_mcu_env->icount : 0));
@@ -279,6 +312,7 @@ static uint8_t brd_port_pins(uint32_t a)
             if (r == 1) {
                 uint8_t sel = brd_asic[5] & 0x70;
                 v = sel == 0x60 ? brd_sw_row[0] : sel == 0x50 ? brd_sw_row[1] : sel == 0x30 ? brd_sw_row[2] : v;
+                if (brd_k100d_mode && k100d_flash_up) v &= ~0x20;    /* FLPOP switch active-low while flash is up */
             }
             uint8_t nib = ((brd_asic_reg | p0) & 0x10) ? v >> 4 : v & 0x0f;
             pins = (pins & 0xf0) | nib;
@@ -323,9 +357,20 @@ static void brd_init(void)
     if (brd_k100d_mode) {
         brd_asic[0] &= ~0x08;                                  /* K100D card door closed (0 = closed, 0xe5018) */
         brd_asic[3] &= ~0x30;                                  /* K100D: AC (bit 4=0) + MF (bit 5=0); bit 7 FUNC=1, bit 6 cam=1 */
+        brd_asic[4] &= ~0x02;                                  /* K100D: no external hotshoe flash attached (0xc4254 / 0xc4dd8) */
     } else {
         brd_asic[3] &= ~0x90;                                  /* K10D: power OK + AC */
     }
+    /* FRN_COMPANION_ASIC=reg:value,... overrides initial ASIC register values (hex reg 0-F, byte value) */
+    for (const char *e = getenv("FRN_COMPANION_ASIC"); e && *e; ) {
+        char *x; long reg = strtol(e, &x, 16);
+        if (*x != ':') break;
+        long val = strtol(x + 1, &x, 0);
+        if (reg >= 0 && reg < 16) brd_asic[reg] = (uint8_t)val;
+        e = (*x == ',') ? x + 1 : x;
+    }
+    brd_asic9_prev = brd_asic[9];
+    brd_asicb_prev = brd_asic[0x0b];
     brd_eeprom[0x3e0] = brd_eeprom[0x3e1] = brd_eeprom[0x3e2] = 0x0505;
     const char *e = getenv("FRN_COMPANION_EEPROM");
     FILE *f = e ? fopen(e, "rb") : NULL;
@@ -612,7 +657,12 @@ void k10d_companion_dial(int dial, int detents)
 static uint16_t k10d_adc_in[16];
 
 /* the A/D inputs: FRN_COMPANION_ADC=ch:value,... (10-bit), else 0x300 (channel 1: 0x080) */
-static uint16_t k10d_adc(int ch) { return k10d_adc_in[ch & 15]; }
+static uint16_t k10d_adc(int ch)
+{
+    if (brd_k100d_mode && (ch & 15) == 2 && !k100d_adc2_override)
+        return (uint16_t)(k100d_flash_cap_q8 >> 8);            /* K100D flash cap 8-bit voltage (0xdaf44) */
+    return k10d_adc_in[ch & 15];
+}
 
 static void k10d_body_init(void)
 {
@@ -623,7 +673,10 @@ static void k10d_body_init(void)
         char *x; long ch = strtol(e, &x, 0);
         if (*x != ':') break;
         long val = strtol(x + 1, &x, 0);
-        if (ch >= 0 && ch < 16) k10d_adc_in[ch] = val & 0x3ff;
+        if (ch >= 0 && ch < 16) {
+            k10d_adc_in[ch] = val & 0x3ff;
+            if (ch == 2) k100d_adc2_override = true;
+        }
         e = (*x == ',') ? x + 1 : x;
     }
 }
@@ -662,6 +715,14 @@ static void k10d_body_tick(void)
 {
     brd_key_tick();
     brd_cam_tick();
+    if (brd_k100d_mode) {
+        /* K100D flash capacitor charger: Port B bit 1 output HIGH (0xdb020) ramps ADC ch 2 toward full
+         * (0xd8 > ROM default full threshold 0xcd at 0xe28c0) in ~110 ms (~900k companion ticks). */
+        if ((frn_mcu_io[0x0b] & frn_mcu_io[0x40b] & 0x02) && k100d_flash_cap_q8 < 0xd800) {
+            static uint8_t chg_div;
+            if ((++chg_div & 63) == 0) k100d_flash_cap_q8++;
+        }
+    }
     if (brd_af_busy && !--brd_af_busy) brd_af_ready = true;
 }
 

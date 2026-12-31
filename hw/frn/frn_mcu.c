@@ -484,7 +484,22 @@ static uint8_t sub_rd8(uint32_t a)
     if (a == 0xB5 || a == 0xB9) return frn_mcu_io[a] | 0x08;   /* CCRL: the counter-clear bit reads 1 */
     if (a < 0x10) {                                        /* PDR0-F; DDR at 0x400+ (1 = output) */
         uint8_t ddr = frn_mcu_io[0x400 + a];
-        return (frn_mcu_io[a] & ddr) | (sub_pins(a) & ~ddr);
+        uint8_t v = (frn_mcu_io[a] & ddr) | (sub_pins(a) & ~ddr);
+        /* Port 4 bits 0-3 multiplex PPG0-3 outputs when PFR4 (0x424) selects peripheral function:
+         * K100D P-TTL pre-flash (0xd7d8c / 0xd8086) polls PDR4 bit 3 to sync AE reads to PPG3. */
+        if (a == 4) {
+            uint8_t pfr4 = frn_mcu_io[0x424];
+            for (int i = 0; i < 4; i++) {
+                if ((pfr4 & (1u << i)) && sub_ppg[i].running) {
+                    SubPpg *g = &sub_ppg[i];
+                    uint8_t osel = frn_mcu_io[g->base + 7] & 1u;
+                    uint8_t pgms = frn_mcu_io[g->base + 6] & 1u;
+                    uint8_t lvl = pgms ? osel : ((uint8_t)(g->ptmr <= g->pdut) ^ osel);
+                    if (lvl) v |= (1u << i); else v &= ~(1u << i);
+                }
+            }
+        }
+        return v;
     }
     for (int i = 0; i < SUB_NTMR; i++) {                   /* TMR: the running count; TRG reads 0 */
         SubTimer *t = &sub_tmr[i];
