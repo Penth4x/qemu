@@ -106,7 +106,7 @@ static uint16_t dc_ien, dc_ist;   /* display/DMA interrupt enable / status (+0x1
 static uint16_t dc_ywarn = 0xff00, dc_yblink = 0x0f0f;   /* YWARNINGLEVEL (+0x88) and blink period (+0x8a) */
 static uint16_t ccd_sro_ist, ccd_sro_cfg, ccd_sro_ien = 0xffff;
 static uint16_t ccd_dma_ctrl, b2y_ctrl, b2y_ien = 0x8000, b2y_ist, b2y_dma_ctrl, raw_dma_ctrl;
-static bool ccd_vd_armed, ccd_dma_active, b2y_pend, raw_dma_pend, ccd_tg_vd_irq;
+static bool ccd_vd_armed, ccd_dma_active, b2y_pend, raw_dma_pend, ccd_tg_vd_irq, ccd_frame_dark;
 static int64_t ccd_vd_due_ns, ccd_tg_vd_next_ns, b2y_due_ns, raw_dma_due_ns;
 static uint32_t ccd_dma_addr, ccd_dma_active_addr, ccd_field0_addr;
 
@@ -341,8 +341,15 @@ static void k100d_ccd_fill_field(uint32_t addr)
     unsigned stride = k100d_reg(0x50060050u, 2);
     if (!w || !h_half || !stride || w > 8192u || h_half > 4096u) return;
     unsigned parity = 0;
-    if (ccd_field0_addr && addr == ccd_field0_addr + stride) parity = 1;
-    else ccd_field0_addr = addr;
+    if (ccd_field0_addr && addr == ccd_field0_addr + stride) {
+        parity = 1;
+    } else {
+        ccd_field0_addr = addr;
+        /* If the mechanical 1st curtain did not open since the previous CCD frame (e.g. Bulb /
+         * Long-Exposure NR dark frame), read out a synthetic zero-level dark frame instead of
+         * repeating the light scene. */
+        ccd_frame_dark = (frn_mcu_env != NULL) && !k100d_shutter_consume_exposed();
+    }
     unsigned h_full = h_half * 2u;
     bool pack12 = (stride == (w * 3u) / 2u);
     unsigned row_bytes = pack12 ? stride : w * 2u;
@@ -352,7 +359,11 @@ static void k100d_ccd_fill_field(uint32_t addr)
         unsigned y = r * 2u + parity;
         uint32_t row_off = (addr + r * stride * 2u) & m;
         if (row_off + row_bytes > k100d_sdram_size) continue;
-        frn_sraw_row_u16(y, w, h_full, row);
+        if (ccd_frame_dark) {
+            memset(row, 0, (size_t)w * sizeof(uint16_t));
+        } else {
+            frn_sraw_row_u16(y, w, h_full, row);
+        }
         uint8_t *dst = k100d_host_sdram + row_off;
         if (pack12) {
             for (unsigned x = 0; x + 1u < w; x += 2u) {
@@ -371,8 +382,9 @@ static void k100d_ccd_fill_field(uint32_t addr)
     }
     g_free(row);
     if (getenv("FRN_CAP_LOG"))
-        fprintf(stderr, "[k100d-cap] CCD field %u -> 0x%08x (%ux%u stride=%u %s)\n",
-                parity, addr, w, h_half, stride, pack12 ? "p12" : "u16");
+        fprintf(stderr, "[k100d-cap] CCD field %u -> 0x%08x (%ux%u stride=%u %s%s)\n",
+                parity, addr, w, h_half, stride, pack12 ? "p12" : "u16",
+                ccd_frame_dark ? " dark" : "");
 }
 
 /*
@@ -380,6 +392,10 @@ static void k100d_ccd_fill_field(uint32_t addr)
  *   +0x1c2 width, +0x1c4 height, +0x1c6 sub clamp, +0x1c8 srcA, +0x1cc srcB, +0x1d0 dst, +0x1d4 wA<<8|wB.
  *   mode 0x00 (ctrl & 0xff == 0, RAW/PEF capture 0x1012ca94 / 0x1012d342):
  *     unpacks 12-bit BE packed RAW (srcA) into 16-bit BE unpacked RAW (dst) for B2Y preview development.
+ *   mode 0xa1 (Long-Exposure NR dark-frame sub 0x101ff634 via 0x1012cad2, 16-bit BE unpacked RAW):
+ *     clamp(srcA - srcB, 0, clip) per 16-bit BE pixel (clip = +0x1c6, 0x0fff; dst may alias srcA).
+ *   mode 0x01 (Long-Exposure NR dark-frame sub 0x101ff634 via 0x1012cae2, 12-bit BE packed -> 16-bit BE):
+ *     unpacks 12-bit BE packed srcA and srcB, writes clamp(srcA - srcB, 0, clip) as 16-bit BE u16 to dst.
  *   modes 0xf9..0xfb (ctrl & 0xfc == 0xf8, Digital Filters 0x1020b520..0x1020d8fc):
  *     8-bit unsigned per-pixel ops (dst may alias srcA or srcB):
  *       0xf9 (op 1 SUB, Color negative tint):  clamp(srcA - srcB, 0, clip) (clip = +0x1c6, 0x00ff -> 255)
@@ -408,6 +424,53 @@ static void k100d_raw_dma_exec(void)
                 dp[x * 2u + 1u] = (uint8_t)(p0 & 0xffu);
                 dp[x * 2u + 2u] = (uint8_t)(p1 >> 8);
                 dp[x * 2u + 3u] = (uint8_t)(p1 & 0xffu);
+            }
+        }
+    } else if (mode == 0xa1u && w && h && w <= 8192u && h <= 8192u) {
+        unsigned clip = k100d_reg(0x500601c6u, 2);
+        if (!clip) clip = 0x0fffu;
+        unsigned str = w * 2u;
+        for (unsigned y = 0; y < h; y++) {
+            uint32_t ao = (src + y * str) & m, bo = (srcb + y * str) & m, doff = (dst + y * str) & m;
+            if (ao + str > k100d_sdram_size || bo + str > k100d_sdram_size ||
+                doff + str > k100d_sdram_size) continue;
+            const uint8_t *ap = k100d_host_sdram + ao, *bp = k100d_host_sdram + bo;
+            uint8_t *dp = k100d_host_sdram + doff;
+            for (unsigned x = 0; x < w; x++) {
+                int a = ((int)ap[x * 2u] << 8) | ap[x * 2u + 1u];
+                int b = ((int)bp[x * 2u] << 8) | bp[x * 2u + 1u];
+                int v = a - b;
+                if (v < 0) v = 0;
+                if (v > (int)clip) v = (int)clip;
+                dp[x * 2u]      = (uint8_t)(v >> 8);
+                dp[x * 2u + 1u] = (uint8_t)(v & 0xffu);
+            }
+        }
+    } else if (mode == 0x01u && w && h && w <= 8192u && h <= 8192u) {
+        unsigned clip = k100d_reg(0x500601c6u, 2);
+        if (!clip || clip > 0x0fffu) clip = 0x0fffu;
+        unsigned sstr = (w * 3u) / 2u, dstr = w * 2u;
+        for (unsigned y = 0; y < h; y++) {
+            uint32_t ao = (src + y * sstr) & m, bo = (srcb + y * sstr) & m, doff = (dst + y * dstr) & m;
+            if (ao + sstr > k100d_sdram_size || bo + sstr > k100d_sdram_size ||
+                doff + dstr > k100d_sdram_size) continue;
+            const uint8_t *ap = k100d_host_sdram + ao, *bp = k100d_host_sdram + bo;
+            uint8_t *dp = k100d_host_sdram + doff;
+            for (unsigned x = 0; x + 1u < w; x += 2u) {
+                unsigned o = (x >> 1) * 3u;
+                int a0 = ((int)ap[o] << 4) | (ap[o + 1u] >> 4);
+                int a1 = ((int)(ap[o + 1u] & 0x0fu) << 8) | ap[o + 2u];
+                int b0 = ((int)bp[o] << 4) | (bp[o + 1u] >> 4);
+                int b1 = ((int)(bp[o + 1u] & 0x0fu) << 8) | bp[o + 2u];
+                int v0 = a0 - b0, v1 = a1 - b1;
+                if (v0 < 0) v0 = 0;
+                if (v0 > (int)clip) v0 = (int)clip;
+                if (v1 < 0) v1 = 0;
+                if (v1 > (int)clip) v1 = (int)clip;
+                dp[x * 2u]      = (uint8_t)(v0 >> 8);
+                dp[x * 2u + 1u] = (uint8_t)(v0 & 0xffu);
+                dp[x * 2u + 2u] = (uint8_t)(v1 >> 8);
+                dp[x * 2u + 3u] = (uint8_t)(v1 & 0xffu);
             }
         }
     } else if ((mode & 0xfcu) == 0xf8u && (mode & 3u) != 0u && w && h && w <= 8192u && h <= 8192u) {

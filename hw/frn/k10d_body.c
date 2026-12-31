@@ -658,6 +658,14 @@ static uint8_t lcd_xfer(void *opaque, uint8_t tx)
  * motor at the start of the next motor run (the port 8 change ~1.5k instructions after the release is part of
  * the release, not the motor: changes within ~30 ms of it are ignored); any other motor run (a gap of more than ~0.3 s between phase changes
  * starts a new one) just whirs. */
+static bool k100d_shutter_exposed;
+bool k100d_shutter_consume_exposed(void)
+{
+    bool v = k100d_shutter_exposed;
+    k100d_shutter_exposed = false;
+    return v;
+}
+
 static inline void sub_shutter_sound(uint32_t a, uint8_t v)
 {
     static uint8_t p2 = 0xff, p5 = 0xff, p8 = 0xff;
@@ -676,6 +684,7 @@ static inline void sub_shutter_sound(uint32_t a, uint8_t v)
             if (p2 != 0xff) {
                 if ((p2 & 0x03) == 0x03 && !(v & 0x01) && (v & 0x02)) {
                     k10d_sound_event(K10D_SND_RELEASE, 0, 0);
+                    k100d_shutter_exposed = true;
                     armed = 1;
                 } else if (armed == 1 && (p2 & 0x02) && !(v & 0x02)) {
                     k10d_sound_event(K10D_SND_CLOSE, 0, 0);
