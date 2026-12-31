@@ -1090,15 +1090,20 @@ static long     frn_ic = 0;              /* global instruction counter */
 static int      frn_clk_mode = -1;       /* 1 calls (default), 0 instructions (FRN_CLOCK=insns) */
 static long     frn_clk = 0, frn_clk_owed = 0, frn_clk_ecnt = 0, frn_clk_k = 53, frn_clk_e = 64;
 static uint32_t *frn_clk_skip, frn_clk_taskvar;
+static uint16_t frn_clk_idle_val;
 static int      frn_clk_nskip;
 static int frn_clk_cmp(const void *a, const void *b) { uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b; return x < y ? -1 : x > y; }
-static void frn_clk_init(void)
+static void frn_clk_init(CPUFRNState *env)
 {
     const char *m = getenv("FRN_CLOCK");
     if (m && *m && strcmp(m, "calls") && strcmp(m, "insns")) {
         fprintf(stderr, "FRN_CLOCK=%s: expected calls (default) or insns\n", m); exit(2);
     }
-    frn_clk_mode = (m && !strcmp(m, "insns")) ? 0 : 1;
+    if (m && *m) {
+        frn_clk_mode = !strcmp(m, "insns") ? 0 : 1;
+    } else {
+        frn_clk_mode = (env->board && env->board->default_insn_clock) ? 0 : 1;
+    }
     if (frn_clk_mode != 1) return;
     const char *s;
     if ((s = getenv("FRN_CLOCK_K"))) frn_clk_k = strtol(s, NULL, 0);
@@ -2194,12 +2199,16 @@ static inline uint32_t frn_taskvar16(CPUFRNState *e)
         return (uint32_t)e->onchip_host[a] << 8 | e->onchip_host[a + 1];
     return frn_ld16(e, a);
 }
+static inline bool frn_taskvar_is_idle(uint32_t v)
+{
+    return v == 0 || v == frn_clk_idle_val;
+}
 static inline void frn_clk_call(CPUFRNState *e, uint32_t target)
 {
     if (frn_clk_mode != 1) return;
     /* frn_ld16 reads the MAIN CPU's memory; the companion CPU also calls through here and must read its own
      * address space (nothing is mapped there for it), as before */
-    if ((e->board_main ? frn_taskvar16(e) : cpu_lduw_be_data(e, frn_clk_taskvar)) == 0) return;
+    if (frn_taskvar_is_idle(e->board_main ? frn_taskvar16(e) : cpu_lduw_be_data(e, frn_clk_taskvar))) return;
     if (frn_clk_nskip && bsearch(&target, frn_clk_skip, frn_clk_nskip, sizeof(uint32_t), frn_clk_cmp)) return;
     frn_clk_owed += frn_clk_k;
 }
@@ -2633,9 +2642,14 @@ static FrnInStep frn_in[64];
 static int frn_in_n = -1, frn_in_i;
 static long frn_in_hits, frn_in_since, frn_in_start;
 static uint32_t frn_in_tv, frn_in_tvlast = 0xffffffffu;
-/* board.h: the firmware's RTOS current-task variable, the default the call clock, FRN_INPUT idle= and the
- * etrace task watch use (each still takes FRN_INPUT_TASKVAR over it) */
-void frn_set_rtos_taskvar(uint32_t a) { frn_clk_taskvar = etr_tv = frn_in_tv = a; }
+/* board.h: the firmware's RTOS current-task variable (and its idle value; 0 is always treated as idle),
+ * the default the call clock, FRN_INPUT idle= and the etrace task watch use (each still takes
+ * FRN_INPUT_TASKVAR over the address) */
+void frn_set_rtos_taskvar(uint32_t a, uint16_t idle_val)
+{
+    frn_clk_taskvar = etr_tv = frn_in_tv = a;
+    frn_clk_idle_val = idle_val;
+}
 static uint32_t frn_in_ign[32];
 static int frn_in_ign_n;
 
@@ -3082,10 +3096,10 @@ static void frn_interp_one(CPUFRNState *env)
     frn_hist_tick(pc);
     /* Full execution + memory trace (windowed). */
     if (unlikely(frn_ft_on < 0)) frn_ft_init();
-    if (unlikely(frn_clk_mode < 0)) frn_clk_init();
+    if (unlikely(frn_clk_mode < 0)) frn_clk_init(env);
     frn_ic++;   /* always: also the reload-timer time base (frn_tmr_*) unless FRN_CLOCK=calls */
     if (frn_clk_mode == 1) {                          /* idle runs on instructions; elsewhere 1 per E */
-        if (frn_taskvar16(env) == 0) frn_clk_owed++;
+        if (frn_taskvar_is_idle(frn_taskvar16(env))) frn_clk_owed++;
         else if (++frn_clk_ecnt >= frn_clk_e) { frn_clk_ecnt = 0; frn_clk_owed++; }
     }
     frn_frames_step();
@@ -3468,10 +3482,10 @@ static void frn_interp_lean(CPUFRNState *env)
     if (frn_clk_mode != 1) frn_dev_tick_lean(env);
     frn_input_step(env, pc);
     frn_hist_tick(pc);
-    if (unlikely(frn_clk_mode < 0)) frn_clk_init();
+    if (unlikely(frn_clk_mode < 0)) frn_clk_init(env);
     frn_ic++;
     if (frn_clk_mode == 1) {
-        if (frn_taskvar16(env) == 0) frn_clk_owed++;
+        if (frn_taskvar_is_idle(frn_taskvar16(env))) frn_clk_owed++;
         else if (++frn_clk_ecnt >= frn_clk_e) { frn_clk_ecnt = 0; frn_clk_owed++; }
     }
     frn_frames_step();

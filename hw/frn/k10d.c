@@ -1589,7 +1589,7 @@ static void k10d_init(MachineState *machine)
         { K10D_WRAM_BASE, K10D_WRAM_SIZE, K10D_WRAM_SIZE, k10d_host_wram, NULL, 0 },
     };
     frn_set_windows(&cpu->env, win, ARRAY_SIZE(win));
-    frn_set_rtos_taskvar(0x6a003758u);   /* stock firmware: the RTOS current-task variable (halfword) */
+    frn_set_rtos_taskvar(0x6a003758u, 0);   /* stock firmware: the RTOS current-task variable (halfword; 0 = idle) */
     cpu->env.onchip_host = k10d_host_lowram;
     cpu->env.onchip_size = 0x01000000u;
     cpu->env.code_lo = K10D_ROM_BASE;

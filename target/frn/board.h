@@ -19,6 +19,10 @@ typedef struct FrnBoard {
     /* the main CPU's serial channel 0 data register (0x61) is not a debug console: don't echo its bytes to
      * stderr (the K100D streams binary set-up tables to its sensor front end there) */
     bool no_uart61_echo;
+    /* default to FRN_CLOCK=insns (1 emulated tick per main-CPU instruction) when FRN_CLOCK is unset; an
+     * explicit FRN_CLOCK=calls|insns still wins. Used by boards whose stock firmware runs long call-free
+     * hardware-timer busy-waits (where the call clock's 1/64 non-idle heuristic would slow waits 64x). */
+    bool default_insn_clock;
     /* per instruction: one instruction of device time (engines counting down, timed messages) */
     void (*tick)(CPUFRNState *env);
     /* per instruction, FRN_JIT=1: the same, allowed to skip ticks that cannot change device state */
@@ -74,9 +78,10 @@ void frn_set_windows(CPUFRNState *env, const FrnMemWindow *w, int n);
 /* Where diagnostic device output goes: the FRN_TRACE file if one is open, else stderr. */
 FILE *frn_trace_out(void);
 
-/* The firmware's RTOS current-task variable (a halfword): the call clock, FRN_INPUT idle= and the etrace task
- * watch default to it. Set by the board before the CPU runs; FRN_INPUT_TASKVAR overrides. */
-void frn_set_rtos_taskvar(uint32_t a);
+/* The firmware's RTOS current-task variable (a halfword) and the value it holds when idle (0 is also
+ * treated as idle, covering pre-RTOS boot): the call clock, FRN_INPUT idle= and the etrace task watch
+ * default to it. Set by the board before the CPU runs; FRN_INPUT_TASKVAR overrides the address. */
+void frn_set_rtos_taskvar(uint32_t a, uint16_t idle_val);
 
 /*
  * A bus master's word access (a board DMA engine) through the main CPU's full path, devices included; the core's

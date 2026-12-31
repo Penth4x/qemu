@@ -1722,6 +1722,12 @@ static bool k100d_main_powered(void)
 
 static const FrnBoard k100d_board = {
     .no_uart61_echo = true,   /* serial channel 0 streams AFE/TG set-up tables (driver 0x101468dc), not text */
+    /* Default to FRN_CLOCK=insns (explicit FRN_CLOCK still wins): the call clock's 1-per-64 rate for non-idle
+     * code is a heuristic, not silicon; K100D's call-free hardware-timer busy-waits (0x1010d136..0x1010d182 on
+     * 0x6c000060..77 and 0x101e4b66 on 0x58/0x5e) run at ~1 insn/cycle on the real 33 MHz FR. The K100D was
+     * effectively on 1 clk/insn all along (unregistered taskvar 0 = always idle), and FRN_CLOCK=insns keeps that
+     * timing while dropping the spurious companion-CPU +53 additions (companion reading its port 0 as taskvar). */
+    .default_insn_clock = true,
     .main_powered = k100d_main_powered,
     .name = "k100d",
     .tick = k100d_tick,
@@ -1833,6 +1839,10 @@ static void k100d_init(MachineState *machine)
         { K100D_ROM_BASE, K100D_ROM_SIZE, K100D_ROM_SIZE, k100d_host_rom, NULL, 0 },
     };
     frn_set_windows(env, win, ARRAY_SIZE(win));
+    /* Stock v1.02 REALOS/FR30 has no 16-bit task-ID global: 0x800101f0 is the 32-bit current-TCB pointer
+     * (user tasks 1..31 at 0x8001032c..0x80010854, idle task tid=0 prio=33 @ 0x10011cb0 at 0x80010880),
+     * so its low halfword 0x800101f2 is unique per task and 0x0880 when idle (0 pre-RTOS). */
+    frn_set_rtos_taskvar(0x800101f2u, 0x0880u);
     env->onchip_host = k100d_host_low;
     env->onchip_size = K100D_LOW_SIZE;
     env->pc = getenv("FRN_ENTRY") ? (uint32_t)strtoul(getenv("FRN_ENTRY"), NULL, 16) : K100D_ENTRY;
