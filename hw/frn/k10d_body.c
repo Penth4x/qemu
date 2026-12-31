@@ -931,7 +931,7 @@ static void k10d_io_written(uint32_t a, uint8_t v)
 {
     if (a < 0x10 || (a >= 0x400 && a < 0x410)) brd_port_written(a);             /* PDR, DDR */
     if (a == 0x0A || a == 0x40A) lk_port_a_changed();
-    if (a == 0xD1 && (v & 0x01) && lk_in_txn) {
+    if (((a == 0xD1 && (v & 0x01)) || (a == 0x423 && (v & 0x03) == 0)) && lk_in_txn) {
         /* the transfer is over; a busy edge it masked (the companion already has its reply) is
          * announced now, while busy is still up and the main is not requesting */
         lk_in_txn = false;
