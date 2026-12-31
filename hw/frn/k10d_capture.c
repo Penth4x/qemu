@@ -889,12 +889,29 @@ static int cap_jpg_encode(void)
  *   returns -1: missing SOI or corrupt/missing SOF -> 0x4003000f |= 0x04 (marker error)
  *   returns -2: valid SOI hit stream limit without SOF -> 0x40030ff6 |= 0x4000 (stream limit)
  */
-static int cap_jpg_analyze(void)
+static uint8_t *jpg_sdram_ptr(const FrnJpgState *j, uint32_t addr, uint32_t len)
 {
-    uint32_t sa  = b_rd32(bank_4003, 0x0f28u);
-    uint32_t lim = (uint32_t)b_rd16(bank_4003, 0x0f24u) * 512u;
+    if (!j || !j->sdram || !j->sdram_size) return NULL;
+    if (j->sdram_alias) {
+        addr &= j->sdram_size - 1u;
+    }
+    if (addr >= j->sdram_size || len > j->sdram_size - addr) {
+        if (cap_log) {
+            fprintf(stderr,
+                    "[cap] STRICT: DMA addr 0x%08x (len %u) outside %u MiB physical SDRAM\n",
+                    addr, len, j->sdram_size >> 20);
+        }
+        return NULL;
+    }
+    return j->sdram + addr;
+}
+
+int frn_jpg_analyze(const FrnJpgState *j)
+{
+    uint32_t sa  = b_rd32(j->dma, 0x28u);
+    uint32_t lim = (uint32_t)b_rd16(j->dma, 0x24u) * 512u;
     uint32_t scan = (lim > 0 && lim < 65536u) ? lim : 65536u;
-    const uint8_t *p = cap_sdram_ptr(sa, scan);
+    const uint8_t *p = jpg_sdram_ptr(j, sa, scan);
     if (!p || scan < 4 || p[0] != 0xff || p[1] != 0xd8) {
         if (cap_log) {
             fprintf(stderr, "[cap] JPEG analyze 0x%08x -> ERR (bad/missing SOI)\n", sa);
@@ -934,10 +951,13 @@ static int cap_jpg_analyze(void)
             uint16_t w = (uint16_t)((p[off + 7] << 8) | p[off + 8]);
             uint8_t sf = p[off + 11];
             uint8_t f  = (sf == 0x11) ? 0 : (sf == 0x21) ? 1 : (sf == 0x22) ? 2 : 3;
-            b_wr16(bank_4003, 0x0007u, h);
-            b_wr16(bank_4003, 0x0009u, w);
-            bank_4003[0x0000u] = (uint8_t)((bank_4003[0x0000u] & ~7u) | f);
-            wr_4003[0x0000u] = wr_4003[0x0007u] = wr_4003[0x0008u] = wr_4003[0x0009u] = wr_4003[0x000au] = 1;
+            b_wr16(j->core, 0x0007u, h);
+            b_wr16(j->core, 0x0009u, w);
+            j->core[0x0000u] = (uint8_t)((j->core[0x0000u] & ~7u) | f);
+            if (j->core_wr) {
+                j->core_wr[0x0000u] = j->core_wr[0x0007u] = j->core_wr[0x0008u] =
+                    j->core_wr[0x0009u] = j->core_wr[0x000au] = 1;
+            }
             if (cap_log) {
                 fprintf(stderr, "[cap] JPEG analyze 0x%08x -> %ux%u fmt=%u\n", sa, w, h, f);
             }
@@ -951,27 +971,34 @@ static int cap_jpg_analyze(void)
     return -1;
 }
 
+static int cap_jpg_analyze(void)
+{
+    FrnJpgState j = { k10d_host_sdram, CAP_SDRAM_SIZE, false, bank_4003, wr_4003, bank_4003 + 0x0f00u };
+    return frn_jpg_analyze(&j);
+}
+
 /*
- * JPEG Decode (mode bit 3 = 1, en00e bit 3 = 0):
+ * JPEG Decode (mode bit 3 = 1, en00e bit 3 = 0 on K10D; resume bit 1 on K100D):
  * Derived from dispatch_apex_mode_events @ 0x105001fe (settings_entry_mgr_264.c:340-355)
  * and configure_and_start_sensor_readout @ 0x1050133c (sensor_sync_ctx.c:135-190):
  *   returns  0: decode OK -> 0x40030402 |= 0x0080 and 0x4003000f |= 0x40
  *   returns -1: corrupt stream or invalid DMA -> 0x4003000f |= 0x20 (decode error)
  */
-static int cap_jpg_decode(void)
+int frn_jpg_decode(const FrnJpgState *j)
 {
-    uint32_t sa    = b_rd32(bank_4003, 0x0f28u);
-    uint32_t lim   = (uint32_t)b_rd16(bank_4003, 0x0f24u) * 512u;
-    uint32_t dma_w = b_rd16(bank_4003, 0x0f04u);
-    uint32_t dma_h = b_rd16(bank_4003, 0x0f06u);
-    uint32_t ystr  = b_rd16(bank_4003, 0x0f02u);
-    uint32_t cstr  = b_rd16(bank_4003, 0x0f08u);
-    uint32_t ya    = b_rd32(bank_4003, 0x0f10u);
-    uint32_t cba   = b_rd32(bank_4003, 0x0f14u);
-    uint32_t cra   = b_rd32(bank_4003, 0x0f18u);
-    int      sub   = bank_4003[0x0000u] & 7;
-    /* 0x40030012 == 2 selects 4:2:0 planar output regardless of input JPEG chroma sampling */
-    int      out420 = (bank_4003[0x0012u] == 2u) || (sub == 2) ||
+    uint32_t sa    = b_rd32(j->dma, 0x28u);
+    uint32_t lim   = (uint32_t)b_rd16(j->dma, 0x24u) * 512u;
+    uint32_t dma_w = b_rd16(j->dma, 0x04u);
+    uint32_t dma_h = b_rd16(j->dma, 0x06u);
+    uint32_t ystr  = b_rd16(j->dma, 0x02u);
+    uint32_t cstr  = b_rd16(j->dma, 0x08u);
+    uint32_t ya    = b_rd32(j->dma, 0x10u);
+    uint32_t cba   = b_rd32(j->dma, 0x14u);
+    uint32_t cra   = b_rd32(j->dma, 0x18u);
+    int      sub   = j->core[0x0000u] & 7;
+    /* 0x40030012 == 2 (K10D) or pixel DMA ctrl 0x01c0 (K100D 0x50060100) selects 4:2:0 planar output */
+    int      out420 = (j->core[0x0012u] == 2u) || (sub == 2) ||
+                      (j->sdram_alias && (b_rd16(j->dma, 0x00u) & 0x01c0u) != 0) ||
                       (cra > cba && (cra - cba) <= ((dma_h + 1u) >> 1) * cstr + 4096u);
     if (!lim) lim = 8 * 1024 * 1024;
     if (lim > 32 * 1024 * 1024) lim = 32 * 1024 * 1024;
@@ -979,12 +1006,12 @@ static int cap_jpg_decode(void)
     if (!ystr) ystr = dma_w;
     if (!cstr) cstr = (sub == 0 && !out420) ? dma_w : (dma_w >> 1);
 
-    const uint8_t *in = cap_sdram_ptr(sa, lim);
+    const uint8_t *in = jpg_sdram_ptr(j, sa, lim);
     if (!in) return -1;
-    uint8_t *pY  = cap_sdram_ptr(ya,  dma_h * ystr);
+    uint8_t *pY  = jpg_sdram_ptr(j, ya,  dma_h * ystr);
     uint32_t ch  = out420 ? ((dma_h + 1u) >> 1) : dma_h;
-    uint8_t *pCb = cap_sdram_ptr(cba, ch * cstr);
-    uint8_t *pCr = cap_sdram_ptr(cra, ch * cstr);
+    uint8_t *pCb = jpg_sdram_ptr(j, cba, ch * cstr);
+    uint8_t *pCr = jpg_sdram_ptr(j, cra, ch * cstr);
     if (!pY || !pCb || !pCr) return -1;
 
     struct jpeg_decompress_struct d;
@@ -1054,6 +1081,15 @@ static int cap_jpg_decode(void)
     }
     return 0;
 }
+
+static int cap_jpg_decode(void)
+{
+    FrnJpgState j = { k10d_host_sdram, CAP_SDRAM_SIZE, false, bank_4003, wr_4003, bank_4003 + 0x0f00u };
+    return frn_jpg_decode(&j);
+}
+#else
+int frn_jpg_analyze(const FrnJpgState *j) { (void)j; return -1; }
+int frn_jpg_decode(const FrnJpgState *j) { (void)j; return -1; }
 #endif /* CONFIG_VNC_JPEG */
 
 int k10d_cap_enabled_init(void)

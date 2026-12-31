@@ -35,6 +35,7 @@
 #include "hw/frn/frn_i2c_rtc.h"
 #include "hw/frn/k10d_lcd.h"
 #include "hw/frn/k10d_sd.h"
+#include "hw/frn/k10d_capture.h"
 #include "ui/console.h"
 #include "ui/input.h"
 #include "qapi/qapi-types-ui.h"
@@ -116,8 +117,7 @@ static uint32_t k100d_reg(uint32_t a, unsigned n)
  * Mode bit 2 clear is a copy that decimates M-of-N (decoded by Keel from the setters 0x10152914..0x101529bc and the
  * callers of 0x1020122e): source planes +0x198 / +0x19c / +0x1a0, source line stride +0x18c, +0x182 = vertical
  * period << 8 | horizontal period (5 bits each, 0 = 32), +0x184 / +0x188 the vertical / horizontal keep masks,
- * most significant bit first (period 2 with 0xc0000000 = 1:1; period 4 with 0x90000000 = 1/2). Only its
- * completion is modelled -- nothing reachable yet issues one -- and the first one is reported.
+ * most significant bit first (period 2 with 0xc0000000 = 1:1; period 4 with 0x90000000 = 1/2).
  * Jobs finish at once: start reads back clear and display interrupt status bit 0x0004 rises (job done).
  */
 static void k100d_fill_plane(uint32_t base, unsigned stride, unsigned w, unsigned h, uint8_t val)
@@ -127,20 +127,56 @@ static void k100d_fill_plane(uint32_t base, unsigned stride, unsigned w, unsigne
             k100d_host_sdram[(base + y * stride + x) & (k100d_sdram_size - 1)] = val;
 }
 
+static void k100d_copy_plane(uint32_t src, unsigned sstr, uint32_t dst, unsigned dstr,
+                             unsigned w, unsigned h, unsigned hp, unsigned vp, uint32_t hmask, uint32_t vmask)
+{
+    uint32_t m = k100d_sdram_size - 1u;
+    unsigned dy = 0;
+    for (unsigned sy = 0; sy < h; sy++) {
+        if (!((vmask >> (31u - (sy % vp))) & 1u)) continue;
+        unsigned dx = 0;
+        for (unsigned sx = 0; sx < w; sx++) {
+            if (!((hmask >> (31u - (sx % hp))) & 1u)) continue;
+            k100d_host_sdram[(dst + dy * dstr + dx) & m] = k100d_host_sdram[(src + sy * sstr + sx) & m];
+            dx++;
+        }
+        dy++;
+    }
+}
+
 static void k100d_fill(uint32_t mode)
 {
     dc_ist |= 0x0004;
+    unsigned stride = k100d_reg(0x5006018e, 2), w = k100d_reg(0x50060190, 2), h = k100d_reg(0x50060192, 2);
+    unsigned fmt = mode & 3u, ch = fmt == 0 ? h / 2 : h;   /* chroma rows: 4:2:0 half, 4:2:2 full */
     if (!(mode & 0x0004u)) {
-        static bool told;
-        if (!told) {
-            told = true;
-            warn_report("k100d: display engine copy (mode 0x%04x) not modelled: completion only, no pixels moved", mode);
+        unsigned sstr = k100d_reg(0x5006018c, 2);
+        uint16_t per = k100d_reg(0x50060182, 2);
+        unsigned hp = (per & 0x1fu) ? (per & 0x1fu) : 32u;
+        unsigned vp = ((per >> 8) & 0x1fu) ? ((per >> 8) & 0x1fu) : 32u;
+        uint32_t vmask = k100d_reg(0x50060184, 4), hmask = k100d_reg(0x50060188, 4);
+        k100d_copy_plane(k100d_reg(0x50060198, 4), sstr, k100d_reg(0x500601a4, 4), stride, w, h, hp, vp, hmask, vmask);
+        if (fmt < 2) {
+            unsigned chp = hp > 1 ? hp / 2 : 1u, cvp = (fmt == 0 && vp > 1) ? vp / 2 : vp;
+            uint32_t chm = 0, cvm = (fmt == 0) ? 0 : vmask;
+            for (unsigned i = 0; i < chp; i++)
+                if ((hmask >> (31u - i * 2u)) & 1u) chm |= 1u << (31u - i);
+            if (fmt == 0) {
+                for (unsigned i = 0; i < cvp; i++)
+                    if ((vmask >> (31u - i * 2u)) & 1u) cvm |= 1u << (31u - i);
+            }
+            k100d_copy_plane(k100d_reg(0x5006019c, 4), sstr / 2, k100d_reg(0x500601a8, 4), stride / 2,
+                             w / 2, ch, chp, cvp, chm, cvm);
+            k100d_copy_plane(k100d_reg(0x500601a0, 4), sstr / 2, k100d_reg(0x500601ac, 4), stride / 2,
+                             w / 2, ch, chp, cvp, chm, cvm);
         }
+        if (getenv("FRN_LCD_LOG"))
+            fprintf(stderr, "[disp] copy mode 0x%04x %ux%u sstr=%u dstr=%u per=%ux%u mask=%08x/%08x 0x%08x->0x%08x\n",
+                    mode, w, h, sstr, stride, hp, vp, hmask, vmask,
+                    k100d_reg(0x50060198, 4), k100d_reg(0x500601a4, 4));
         return;
     }
-    unsigned stride = k100d_reg(0x5006018e, 2), w = k100d_reg(0x50060190, 2), h = k100d_reg(0x50060192, 2);
     uint32_t val = k100d_reg(0x50060194, 4);
-    unsigned fmt = mode & 3u, ch = fmt == 0 ? h / 2 : h;   /* chroma rows: 4:2:0 half, 4:2:2 full */
     k100d_fill_plane(k100d_reg(0x500601a4, 4), stride, w, h, val >> 16);
     if (fmt < 2) {
         k100d_fill_plane(k100d_reg(0x500601a8, 4), stride / 2, w / 2, ch, val >> 8);
@@ -149,6 +185,87 @@ static void k100d_fill(uint32_t mode)
     if (getenv("FRN_LCD_LOG"))
         fprintf(stderr, "[disp] fill mode 0x%04x %ux%u stride %u value 0x%06x at 0x%08x\n", mode, w, h, stride, val,
                 k100d_reg(0x500601a4, 4));
+}
+
+/*
+ * Single-plane resizer at 0x50020000 + DMA at 0x50060140 (0x10200caa / 0x10200e4c):
+ *   0x50060146 src stride, 0x50060144 dst stride, 0x5006014c src base, 0x50060148 dst base;
+ *   0x50020006 dst height, 0x50020008 dst width, 0x5002000a V step (8.8), 0x5002000c H step (8.8);
+ *   started by 0x50020000 bit 3 (after 0x50060140 bit 14); raises display interrupt status bit 0x0008.
+ */
+static void k100d_resize(void)
+{
+    unsigned sstr = k100d_reg(0x50060146, 2), dstr = k100d_reg(0x50060144, 2);
+    uint32_t src = k100d_reg(0x5006014c, 4), dst = k100d_reg(0x50060148, 4);
+    unsigned dh = k100d_reg(0x50020006, 2), dw = k100d_reg(0x50020008, 2);
+    unsigned vs = k100d_reg(0x5002000a, 2), hs = k100d_reg(0x5002000c, 2);
+    if (!vs) vs = 0x100u;
+    if (!hs) hs = 0x100u;
+    uint32_t m = k100d_sdram_size - 1u;
+    for (unsigned y = 0; y < dh; y++) {
+        unsigned sy = (y * vs) >> 8;
+        for (unsigned x = 0; x < dw; x++) {
+            unsigned sx = (x * hs) >> 8;
+            k100d_host_sdram[(dst + y * dstr + x) & m] = k100d_host_sdram[(src + sy * sstr + sx) & m];
+        }
+    }
+    dc_ist |= 0x0008u;
+    if (getenv("FRN_LCD_LOG"))
+        fprintf(stderr, "[disp] resize %ux%u sstr=%u dstr=%u step=%u,%u 0x%08x->0x%08x\n",
+                dw, dh, sstr, dstr, hs, vs, src, dst);
+}
+
+/*
+ * JPEG codec at 0x50030000 + DMA at 0x50060100 (shared Milbeaut core with K10D 0x40030000/0x40030f00):
+ *   Phase 1: 0x50030001 bit 0 starts AnalyzeMarker (raises 0x5003000f |= 0x08, 0x50030402 |= 0x0080).
+ *   Phase 2: 0x50030001 bit 1 resumes Decode via frn_jpg_decode (raises 0x5003000f |= 0x40, 0x50030402 |= 0x0080).
+ *   Deferred 10 us so Phase 2 written inside the Phase 1 ISR is not wiped by the ISR's W1C on 0x50030402.
+ */
+static uint8_t k100d_jpg_core[0x500];
+static uint8_t k100d_jpg_dma[0x30];
+static uint8_t k100d_jpg_pend_cmd;
+static int64_t k100d_jpg_due_ns;
+static void k100d_jpg_poll(void)
+{
+    if (!k100d_jpg_pend_cmd || frn_clock_ns() < k100d_jpg_due_ns) return;
+    uint8_t cmd = k100d_jpg_pend_cmd;
+    k100d_jpg_pend_cmd = 0;
+    FrnJpgState j = { k100d_host_sdram, k100d_sdram_size, true,
+                      k100d_jpg_core, NULL, k100d_jpg_dma };
+    if (cmd == 2) {
+        int rc = frn_jpg_decode(&j);
+        if (getenv("FRN_CAP_LOG"))
+            fprintf(stderr, "[k100d-jpg] decode rc=%d core=%ux%u dma=%ux%u Y=0x%08x strm=0x%08x\n",
+                    rc,
+                    (k100d_jpg_core[9] << 8) | k100d_jpg_core[10],
+                    (k100d_jpg_core[7] << 8) | k100d_jpg_core[8],
+                    (k100d_jpg_dma[4] << 8) | k100d_jpg_dma[5],
+                    (k100d_jpg_dma[6] << 8) | k100d_jpg_dma[7],
+                    ((uint32_t)k100d_jpg_dma[0x10] << 24) | ((uint32_t)k100d_jpg_dma[0x11] << 16) |
+                    ((uint32_t)k100d_jpg_dma[0x12] << 8) | k100d_jpg_dma[0x13],
+                    ((uint32_t)k100d_jpg_dma[0x28] << 24) | ((uint32_t)k100d_jpg_dma[0x29] << 16) |
+                    ((uint32_t)k100d_jpg_dma[0x2a] << 8) | k100d_jpg_dma[0x2b]);
+        k100d_jpg_core[0x00f] |= (rc == 0) ? 0x40u : 0x20u;
+        k100d_jpg_core[0x403] |= 0x80u;
+    } else if (cmd == 1) {
+        int rc = frn_jpg_analyze(&j);
+        if (getenv("FRN_CAP_LOG"))
+            fprintf(stderr, "[k100d-jpg] analyze rc=%d -> %ux%u fmt=%u strm=0x%08x lim=%u*512\n",
+                    rc,
+                    (k100d_jpg_core[9] << 8) | k100d_jpg_core[10],
+                    (k100d_jpg_core[7] << 8) | k100d_jpg_core[8],
+                    k100d_jpg_core[0] & 7u,
+                    ((uint32_t)k100d_jpg_dma[0x28] << 24) | ((uint32_t)k100d_jpg_dma[0x29] << 16) |
+                    ((uint32_t)k100d_jpg_dma[0x2a] << 8) | k100d_jpg_dma[0x2b],
+                    (k100d_jpg_dma[0x24] << 8) | k100d_jpg_dma[0x25]);
+        k100d_jpg_core[0x00f] |= (rc == 0) ? 0x08u : 0x20u;
+        k100d_jpg_core[0x403] |= 0x80u;
+    }
+}
+static bool k100d_jpg_irq(void)
+{
+    uint16_t r402 = ((uint16_t)k100d_jpg_core[0x402] << 8) | k100d_jpg_core[0x403];
+    return (((r402 >> 8) & r402 & 0xbc) != 0);
 }
 static void k100d_tick(CPUFRNState *env) { }
 
@@ -176,7 +293,11 @@ static void k100d_display_frames(void)
         if (dc_next_frame <= now) dc_next_frame = now + K100D_FRAME_NS;
     }
 }
-static uint16_t k100d_irq_summary(void) { return (dc_ist & dc_ien & 0x0404u) ? 0x10 : 0; }
+static uint16_t k100d_irq_summary(void)
+{
+    k100d_jpg_poll();   /* a deferred codec completion must not wait for the next register read */
+    return ((dc_ist & dc_ien & 0x040cu) ? 0x0010u : 0u) | (k100d_jpg_irq() ? 0x0020u : 0u);
+}
 
 /*
  * The main/companion link: the K10D's CPUCOM protocol (full-duplex [cmd][len][payload] frames, the same per-byte
@@ -316,6 +437,7 @@ static const char *const k100d_irq_name[3] = { "soc-summary", "companion-busy", 
 static uint32_t k100d_irq_poll(CPUFRNState *env, int lean)
 {
     k100d_display_frames();
+    k100d_jpg_poll();
     if (!lk_attn && frn_mcu_env && k10d_companion_link_irq31()) lk_attn = 1;
     if (!lk_ack_irq && frn_mcu_env && k10d_companion_link_irq30()) lk_ack_irq = 1;
     uint8_t enir = cpu_ldub_data(env, 0x41u);
@@ -350,6 +472,19 @@ static uint8_t k100d_link_xfer(void *opaque, uint8_t from_companion)
 
 static bool k100d_bus_read(CPUFRNState *e, uint32_t a, int size, uint32_t *v)
 {
+    if (a >= 0x50030000u && a + (uint32_t)size <= 0x50030500u) {
+        uint32_t r = 0, off = a - 0x50030000u;
+        for (int i = 0; i < size; i++) r = (r << 8) | k100d_jpg_core[off + i];
+        *v = r;
+        return true;
+    }
+    if (a >= 0x50060100u && a + (uint32_t)size <= 0x50060130u) {
+        uint32_t r = 0, off = a - 0x50060100u;
+        for (int i = 0; i < size; i++) r = (r << 8) | k100d_jpg_dma[off + i];
+        *v = r;
+        return true;
+    }
+    if (a == 0x50020000u && size == 2) { *v = k100d_reg(0x50020000u, 2) & ~0x0008u; return true; }
     if (a == 0x50060080u && size == 2) { *v = dc_out; return true; }
     if (a == 0x70000103u && size == 1 && frn_mcu_env) {                    /* port 3: bit 0 = PA7 ack, bit 1 = PA6 busy */
         *v = (cpu_ldub_data(e, a) & ~0x03u) | (k10d_companion_link_lines(0) & 0x03u);
@@ -458,6 +593,51 @@ static void k100d_bus_write(CPUFRNState *e, uint32_t a, int size, uint32_t v, in
         getenv("FRN_LCD_LOG"))
         fprintf(stderr, "[disp] reg +0x%03x <- 0x%0*x (size %d)\n", a - 0x50060000u, size * 2, v, size);
     if (size == 2 && a == 0x50060180u && phase == FRN_BUS_AFTER_STORE && (v & 0x4000u)) k100d_fill(v);
+    if (size == 2 && a == 0x50020000u && phase == FRN_BUS_AFTER_STORE && (v & 0x0008u)) k100d_resize();
+    if (a >= 0x50060100u && a + (uint32_t)size <= 0x50060130u &&
+        phase == (size == 4 ? FRN_BUS_BEFORE_STORE : FRN_BUS_AFTER_STORE)) {
+        uint32_t off = a - 0x50060100u;
+        if (size == 2 && (off == 0x00u || off == 0x20u)) {
+            uint16_t w = (uint16_t)v;
+            w = (w & 0x4000u) ? (uint16_t)(w | 0x8000u) : (uint16_t)(w & ~0x8000u);
+            k100d_jpg_dma[off] = w >> 8;
+            k100d_jpg_dma[off + 1] = w & 0xff;
+        } else {
+            for (int i = 0; i < size; i++)
+                k100d_jpg_dma[off + size - 1 - i] = (uint8_t)(v >> (8 * i));
+        }
+    }
+    if (a >= 0x50030000u && a + (uint32_t)size <= 0x50030500u &&
+        phase == (size == 4 ? FRN_BUS_BEFORE_STORE : FRN_BUS_AFTER_STORE)) {
+        uint32_t off = a - 0x50030000u;
+        if (size == 2 && off == 0x400u) {
+            uint16_t w = (uint16_t)(v & ~0x2800u);   /* reset bit13 self-clears, busy bit11 idle */
+            w = (w & 0x4000u) ? (uint16_t)(w | 0x8000u) : (uint16_t)(w & ~0x8000u);
+            k100d_jpg_core[0x400] = w >> 8;
+            k100d_jpg_core[0x401] = w & 0xff;
+        } else if (size == 2 && off == 0x402u) {
+            k100d_jpg_core[0x402] = (uint8_t)(v >> 8);
+            k100d_jpg_core[0x403] &= (uint8_t)~(v & 0xffu);   /* low byte W1C */
+        } else if (size == 1 && off == 0x00fu) {
+            k100d_jpg_core[0x00f] &= (uint8_t)v;              /* W0C */
+        } else {
+            for (int i = 0; i < size; i++)
+                k100d_jpg_core[off + size - 1 - i] = (uint8_t)(v >> (8 * i));
+            if (size == 1 && off == 0x001u) {
+                k100d_jpg_core[0x001] = 0;   /* command strobe bits self-clear */
+                if (v & 0x80u) {
+                    k100d_jpg_core[0x00b] = k100d_jpg_core[0x00c] = k100d_jpg_core[0x00d] = 0;
+                    k100d_jpg_pend_cmd = 0;
+                } else if ((v & 0x02u) && (k100d_jpg_core[0x000] & 0x08u)) {
+                    k100d_jpg_pend_cmd = 2;
+                    k100d_jpg_due_ns = frn_clock_ns() + 10000LL;
+                } else if ((v & 0x01u) && (k100d_jpg_core[0x000] & 0x08u)) {
+                    k100d_jpg_pend_cmd = 1;
+                    k100d_jpg_due_ns = frn_clock_ns() + 10000LL;
+                }
+            }
+        }
+    }
     if (size == 2 && a == 0x50060010u && phase == FRN_BUS_AFTER_STORE) {
         if (getenv("FRN_LCD_LOG") && v != dc_ien) fprintf(stderr, "[disp] interrupt enable 0x%04x\n", v & 0xffff);
         dc_ien = v;
@@ -561,7 +741,8 @@ static unsigned k100d_led_ons(void) { return k100d_sd_led_cnt; }
  *   overlay:    base at +0x090 (Y; Cb at + 0x12c00, Cr at + 0x17700), and a 4-bit alpha plane at +0x094 (two
  *               pixels per byte, high nibble first; 0 = transparent, 15 = opaque) blended over the background.
  * Output control +0x080 (setters at 0x1015220e..0x101523c0): bit 15 display on; bit 13 overlay on; bit 9 blanks the
- * background to the solid colour at +0x084 (Y, low byte) / +0x086 (Cb << 8 | Cr); bit 1 blanks the overlay. The
+ * background to the solid colour at +0x084 (Y, low byte) / +0x086 (Cb << 8 | Cr); bits 1-0 select the background
+ * resolution (0 = 320x240, Cb +0x12c00 / Cr +0x17700; 2 = 640x480 playback, Cb +0x4b000 / Cr +0x5dc00). The
  * firmware shows its first screen over a blanked background and unblanks it once painted.
  * The registers are read on every refresh, so the firmware's buffer flips show up as they happen.
  */
@@ -585,24 +766,28 @@ static void k100d_yuv(int y, int cb, int cr, int *rgb)
 /* the composed screen as 0x00RRGGBB words, stride in bytes */
 static void k100d_compose(uint8_t *dst, int stride)
 {
-    const unsigned ls = K100D_W;
+    unsigned out = k100d_reg(0x50060080, 2), fill_cbcr = k100d_reg(0x50060086, 2);
+    bool on = out & 0x8000, bg_blank = out & 0x0200, ov_on = out & 0x2000;
+    bool bg_vga = (out & 0x0003) == 2;   /* bits 1-0: 0 = 320x240 bg, 2 = 640x480 bg (playback) */
+    const unsigned bscale = bg_vga ? 2 : 1, ls = K100D_W * bscale;
     uint32_t bb = k100d_reg(0x5006008c, 4);
-    const uint8_t *by = k100d_plane(bb), *bcb = k100d_plane(bb + 0x12c00), *bcr = k100d_plane(bb + 0x17700);
+    uint32_t bcb_off = bg_vga ? 0x4b000 : 0x12c00, bcr_off = bg_vga ? 0x5dc00 : 0x17700;
+    const uint8_t *by = k100d_plane(bb), *bcb = k100d_plane(bb + bcb_off), *bcr = k100d_plane(bb + bcr_off);
     uint32_t ob = k100d_reg(0x50060090, 4);
     const uint8_t *oy = k100d_plane(ob), *ocb = k100d_plane(ob + 0x12c00), *ocr = k100d_plane(ob + 0x17700);
     const uint8_t *oa = k100d_plane(k100d_reg(0x50060094, 4));
-    unsigned out = k100d_reg(0x50060080, 2), fill_cbcr = k100d_reg(0x50060086, 2);
-    bool on = out & 0x8000, bg_blank = out & 0x0200, ov_on = (out & 0x2000) && !(out & 0x0002);
     int fill[3];
     k100d_yuv(k100d_reg(0x50060084, 2) & 0xff, fill_cbcr >> 8, fill_cbcr & 0xff, fill);
     for (int y = 0; y < K100D_H; y++) {
         uint32_t *row = (uint32_t *)(dst + y * stride);
+        unsigned by_y = y * bscale;
         for (int x = 0; x < K100D_W; x++) {
-            unsigned c = (y / 2) * (ls / 2) + x / 2, co = (y / 2) * (K100D_W / 2) + x / 2;
+            unsigned by_x = x * bscale;
+            unsigned c = (by_y / 2) * (ls / 2) + by_x / 2, co = (y / 2) * (K100D_W / 2) + x / 2;
             int b[3], o[3];
             if (!on) { row[x] = 0; continue; }
             if (bg_blank) memcpy(b, fill, sizeof b);
-            else k100d_yuv(by[y * ls + x], bcb[c], bcr[c], b);
+            else k100d_yuv(by[by_y * ls + by_x], bcb[c], bcr[c], b);
             k100d_yuv(oy[y * K100D_W + x], ocb[co], ocr[co], o);
             unsigned a = ov_on ? oa[(y * K100D_W + x) / 2] : 0;
             a = (x & 1) ? (a & 15) : (a >> 4);

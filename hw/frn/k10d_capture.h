@@ -50,4 +50,20 @@ int  k10d_cap_irq42(void);   /* 0x400d0000 CCD deinterlace (src 0x1a, ICR26 @ 0x
 int  k10d_cap_irq44(void);   /* 0x400e0000 RAW PEF/DNG codec (src 0x1c, ICR28 @ 0x45c) */
 int  k10d_cap_irq47(void);   /* 0x4004/05/07 post-proc (src 0x1f, ICR31 @ 0x45f) */
 
+/*
+ * Shared Milbeaut JPEG codec core + DMA helpers (K10D 0x40030000/0x40030f00 and
+ * K100D 0x50030000/0x50060100 share the same core and DMA register layouts).
+ */
+typedef struct {
+    uint8_t *sdram;
+    uint32_t sdram_size;
+    bool     sdram_alias;   /* K100D aliases SDRAM across 0x80000000..; K10D enforces strict bounds */
+    uint8_t *core;          /* JPEG core registers (+0x0000..+0x04ff) */
+    uint8_t *core_wr;       /* optional write-tracking bytes (K10D); NULL on K100D */
+    uint8_t *dma;           /* JPEG DMA registers (+0x00..+0x2f: pixel +0x00..+0x1b, stream +0x20..+0x2b) */
+} FrnJpgState;
+
+int frn_jpg_analyze(const FrnJpgState *j);
+int frn_jpg_decode(const FrnJpgState *j);
+
 #endif
