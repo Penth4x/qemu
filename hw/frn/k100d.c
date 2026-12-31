@@ -12,8 +12,7 @@
  * Everything not modelled reads back what was written (FRN_LOG_UNMAPPED=1 logs each address once).
  *
  * Modelled devices:
- *   0x6c000060/64  a synchronous serial port: the firmware writes a halfword to +4, sets control bits 0|1 and
- *                  waits, with no timeout, for control bit 2 (transfer done). Transfers complete at once.
+ *   0x6c000060/64  a 16-bit reload timer (control / reload): underflow, control bit 2, after reload + 1 us.
  */
 #include "qemu/osdep.h"
 #include "qemu/error-report.h"
@@ -246,6 +245,8 @@ static void k100d_bus_write(CPUFRNState *e, uint32_t a, int size, uint32_t v, in
             tmr60_run = false;
         }
     }
+    if (a >= 0x50060000u && a < 0x50070000u && phase == FRN_BUS_AFTER_STORE && getenv("FRN_LCD_LOG"))
+        fprintf(stderr, "[disp] reg +0x%03x <- 0x%0*x (size %d)\n", a - 0x50060000u, size * 2, v, size);
     if (size == 2 && a == 0x50060010u && phase == FRN_BUS_AFTER_STORE) {
         if (getenv("FRN_LCD_LOG") && v != dc_ien) fprintf(stderr, "[disp] interrupt enable 0x%04x\n", v & 0xffff);
         dc_ien = v;
