@@ -228,10 +228,13 @@ void frn_mcu_uart_peer(int ch, FrnMcuUartPeer peer)
     if (ch >= 0 && ch < SUB_NUART) sub_uart[ch].peer = peer;
 }
 
+static void sub_lean_settle(void);
+
 /* the peer pushes a received byte (asynchronous mode) */
 void frn_mcu_uart_rx(int ch, uint8_t byte)
 {
     if (ch < 0 || ch >= SUB_NUART) return;
+    sub_lean_settle();
     sub_uart[ch].rx = byte;
     sub_uart[ch].rdrf = true;
 }
@@ -297,6 +300,7 @@ static void sub_irq_update(void)
  * 0xD0/0xD1/0xD2-D3. */
 void frn_mcu_extint(int bank, int ch, int level)
 {
+    sub_lean_settle();
     uint32_t b = bank ? 0xD0 : 0x40;
     uint16_t elvr = frn_mcu_io[b + 2] << 8 | frn_mcu_io[b + 3];
     int mode = (elvr >> (2 * ch)) & 3, old = sub_extint_lvl[bank][ch];
@@ -430,131 +434,209 @@ void frn_mcu_tick(void)
     if (unlikely(dirty)) sub_irq_update();
 }
 
-/* FRN_JIT=1: frn_mcu_tick with the same effects, fewer host instructions.  The reload-timer and PPG
- * prescaler loops run n = (pre + cpi) / div steps per tick (n = 2 at cks/csl 0 with the default cpi), each step
- * a decrement with checks.  A step can only act when the count is 0 (underflow / borrow) or, for a PPG with
- * IRS bit 1, when the count equals the duty value; if neither can happen within the n steps, the n steps are
- * exactly count -= n and pre -= n * div, which is what this does.  Otherwise the original per-step loop runs.
- * Every other part is the original code; nothing is deferred, so every register read sees the same state. */
-void frn_mcu_tick_lean(void)
+/* FRN_JIT=1 horizon / skip-counter for frn_mcu_tick_lean:
+ * Between peripheral events (timebase TBIF, reload-timer underflow or TIN0 AF-ADC, UART/ADC completion,
+ * PPG borrow or duty match, FRT0/1 compare match, watch-timer WIF) while the body tick is idle
+ * (sub_body->tick_idle()), companion ticks only advance counters linearly without firing interrupts or
+ * changing register flags.  sub_step() skips calling frn_mcu_tick_lean() while sub_lean_skip > 0, and
+ * sub_lean_settle() applies the exact closed-form counter advance for sub_lean_owed skipped ticks before
+ * any event tick, I/O read/write, external interrupt/pulse, or async wake (frn_mcu_wake()).
+ * Unused by the default loop: there sub_lean_skip and sub_lean_owed stay 0 so sub_lean_settle() is a no-op. */
+static int64_t sub_lean_skip, sub_lean_owed;
+static bool sub_wake_req;
+
+void frn_mcu_wake(void)
 {
-    bool dirty = false;
-    uint64_t was = sub_tb;
-    sub_tb += frn_mcu_cpi;
-    static const uint8_t tb_sh[8] = { 11, 12, 13, 22, 23, 24, 25, 26 };
-    int sh = tb_sh[(frn_mcu_io[0x482] >> 3) & 7];
-    if (unlikely((was >> sh) != (sub_tb >> sh) && !(frn_mcu_io[0x482] & 0x80))) { frn_mcu_io[0x482] |= 0x80; dirty = true; }
+    __atomic_store_n(&sub_wake_req, true, __ATOMIC_RELEASE);
+}
+
+static void sub_lean_settle(void)
+{
+    if (!sub_lean_owed) { sub_lean_skip = 0; return; }
+    uint64_t n = (uint64_t)sub_lean_owed;
+    uint64_t dphi = n * (uint64_t)frn_mcu_cpi;
+    sub_lean_owed = 0;
+    sub_lean_skip = 0;
+
+    sub_tb += dphi;
+
     static const uint8_t csl_sh[4] = { 1, 3, 5, 5 };
     for (uint32_t tm = sub_tmr_mask; tm; tm &= tm - 1) {
         int i = __builtin_ctz(tm);
         SubTimer *t = &sub_tmr[i];
         uint16_t csr = sub_tmcsr(t);
-        if (i == 2 && ((csr >> 10) & 3) == 3) continue;                    /* external TIN2 (AF encoder) */
-        bool tin0 = i == 0 && ((csr >> 10) & 3) == 3;                      /* external TIN0 (SAFOX pixel clock) */
-        bool af_adc = tin0 && (frn_mcu_io[0x79] & 0x0cu) == 0x04u;         /* TIN0 + ADC0 STS=01 */
+        if (i == 2 && ((csr >> 10) & 3) == 3) continue;
+        bool tin0 = i == 0 && ((csr >> 10) & 3) == 3;
         uint32_t sh_ = tin0 ? 9u : csl_sh[(csr >> 10) & 3], div = 1u << sh_;
-        uint32_t acc = t->pre + frn_mcu_cpi, n = acc >> sh_;               /* div is a power of two */
-        if (!af_adc && n <= t->tmr) { t->tmr -= n; t->pre = acc & (div - 1); continue; }   /* no underflow in n steps */
-        for (t->pre += frn_mcu_cpi; t->pre >= div; t->pre -= div) {
-            if (af_adc) { sub_adc_done(&sub_adc[0]); dirty = true; }
-            if (t->tmr-- != 0) continue;
-            frn_mcu_io[t->base + 7] |= 0x04;
-            dirty = true;
-            if (csr & 0x10) t->tmr = t->tmrlr;
-            else { t->running = false; sub_tmr_mask &= (uint8_t)~(1u << i); frn_mcu_io[t->base + 7] &= ~0x02; break; }
-        }
+        uint64_t acc = (uint64_t)t->pre + dphi;
+        t->tmr = (uint16_t)(t->tmr - (uint16_t)(acc >> sh_));
+        t->pre = (uint32_t)(acc & (div - 1));
     }
+
     if (unlikely(sub_uart_mask)) {
         for (uint32_t um = sub_uart_mask; um; um &= um - 1) {
             int i = __builtin_ctz(um);
-            SubUart *u = &sub_uart[i];
-            if (--u->busy) continue;
-            sub_uart_mask &= (uint8_t)~(1u << i);
-            u->tdre = true;
-            uint8_t in = u->peer.xfer ? u->peer.xfer(u->peer.opaque, u->tx) : 0xff;
-            if (getenv("FRN_COMPANION_UARTLOG"))
-                fprintf(stderr, "[companion] uart%d tx 0x%02x rx 0x%02x at %llu\n", i, u->tx, in, (unsigned long long)(frn_mcu_env ? frn_mcu_env->icount : 0));
-            if ((frn_mcu_io[u->base + 3] >> 6) == 2) { u->rx = in; u->rdrf = true; }
-            dirty = true;
+            sub_uart[i].busy -= (int)n;
         }
     }
+
     if (unlikely(sub_ppg_mask)) {
         static const uint8_t cks_sh[4] = { 0, 2, 4, 6 };
         for (uint32_t pm = sub_ppg_mask; pm; pm &= pm - 1) {
             int i = __builtin_ctz(pm);
             SubPpg *g = &sub_ppg[i];
-            uint8_t hi = frn_mcu_io[g->base + 6];
-            uint32_t sh_ = cks_sh[(hi >> 2) & 3], div = 1u << sh_;
-            uint32_t acc = g->pre + frn_mcu_cpi, n = acc >> sh_;
-            /* the n steps test the counts ptmr, ptmr-1, .., ptmr-n+1: no borrow if all are >= 1, no duty match
-             * if pdut is not among them (only tested when IRS bit 1 is set) */
-            if (n <= g->ptmr && !(((frn_mcu_io[g->base + 7] >> 2) & 2) && g->pdut <= g->ptmr && g->pdut + n > g->ptmr)) {
-                g->ptmr -= n; g->pre = acc & (div - 1); continue;
-            }
-            for (g->pre += frn_mcu_cpi; g->pre >= div; g->pre -= div) {
-                uint8_t irs = (frn_mcu_io[g->base + 7] >> 2) & 3;
-                if (g->ptmr == g->pdut && (irs & 2)) { frn_mcu_io[g->base + 7] |= 0x10; dirty = true; }
-                if (g->ptmr-- != 0) continue;
-                if (irs & 1) { frn_mcu_io[g->base + 7] |= 0x10; dirty = true; }
-                if (irs & 1 && getenv("FRN_COMPANION_PPGLOG"))
-                    fprintf(stderr, "[companion] ppg%d borrow at %llu (pcsr 0x%04x cks %d)\n", i,
-                            (unsigned long long)(frn_mcu_env ? frn_mcu_env->icount : 0), g->pcsr, (hi >> 2) & 3);
-                if (hi & 0x20) { g->running = false; sub_ppg_mask &= (uint8_t)~(1u << i); break; }
-                g->ptmr = g->pcsr;
-            }
+            uint32_t sh_ = cks_sh[(frn_mcu_io[g->base + 6] >> 2) & 3], div = 1u << sh_;
+            uint64_t acc = (uint64_t)g->pre + dphi;
+            g->ptmr = (uint16_t)(g->ptmr - (uint16_t)(acc >> sh_));
+            g->pre = (uint32_t)(acc & (div - 1));
         }
     }
+
     if (!(frn_mcu_io[0xDB] & 0x10)) {
-        uint32_t div = 8u << (frn_mcu_io[0xDB] & 3);
-        sub_frt_pre += frn_mcu_cpi;
-        if (unlikely(sub_frt_pre >= div)) {
-            do {
-                sub_frt_pre -= div;
-                sub_frt++;
-                uint8_t ocs = frn_mcu_io[0xED];
-                if ((ocs & 0x02) && sub_frt == (frn_mcu_io[0xE8] << 8 | frn_mcu_io[0xE9])) { frn_mcu_io[0xED] |= 0x80; dirty = true; }
-                if ((ocs & 0x01) && sub_frt == (frn_mcu_io[0xEA] << 8 | frn_mcu_io[0xEB])) {
-                    frn_mcu_io[0xED] |= 0x40;
-                    if (frn_mcu_io[0xDB] & 0x08) sub_frt = 0;
-                }
-            } while (sub_frt_pre >= div);
-        }
+        uint32_t sh_ = 3u + (frn_mcu_io[0xDB] & 3u), div = 1u << sh_;
+        uint64_t acc = (uint64_t)sub_frt_pre + dphi;
+        sub_frt = (uint16_t)(sub_frt + (uint16_t)(acc >> sh_));
+        sub_frt_pre = (uint32_t)(acc & (div - 1));
     }
+
     if (!(frn_mcu_io[0xD7] & 0x10)) {
-        uint32_t div = 8u << (frn_mcu_io[0xD7] & 3);
-        sub_frt1_pre += frn_mcu_cpi;
-        if (unlikely(sub_frt1_pre >= div)) {
-            do {
-                sub_frt1_pre -= div;
-                sub_frt1++;
-                uint8_t ocs = frn_mcu_io[0xEF];
-                if ((ocs & 0x02) && sub_frt1 == (frn_mcu_io[0xE4] << 8 | frn_mcu_io[0xE5])) { frn_mcu_io[0xEF] |= 0x80; dirty = true; }
-                if ((ocs & 0x01) && sub_frt1 == (frn_mcu_io[0xE6] << 8 | frn_mcu_io[0xE7])) {
-                    frn_mcu_io[0xEF] |= 0x40;
-                    dirty = true;
-                    if (frn_mcu_io[0xD7] & 0x08) sub_frt1 = 0;
-                }
-            } while (sub_frt1_pre >= div);
-        }
+        uint32_t sh_ = 3u + (frn_mcu_io[0xD7] & 3u), div = 1u << sh_;
+        uint64_t acc = (uint64_t)sub_frt1_pre + dphi;
+        sub_frt1 = (uint16_t)(sub_frt1 + (uint16_t)(acc >> sh_));
+        sub_frt1_pre = (uint32_t)(acc & (div - 1));
     }
-    sub_wt_acc += (uint64_t)frn_mcu_cpi * 32768;
-    if (unlikely(sub_wt_acc >= SUB_PHI_HZ)) {
-        static const uint8_t ws_sh[4] = { 10, 13, 14, 15 };
-        do {
-            sub_wt_acc -= SUB_PHI_HZ;
-            sub_wt_count = (sub_wt_count + 1) & 0x7fff;
-            uint32_t m = (1u << ws_sh[(frn_mcu_io[0x48C] >> 1) & 3]) - 1;
-            if ((sub_wt_count & m) == 0 && !(frn_mcu_io[0x48C] & 0x80)) { frn_mcu_io[0x48C] |= 0x80; dirty = true; }
-        } while (sub_wt_acc >= SUB_PHI_HZ);
+
+    {
+        uint64_t acc = sub_wt_acc + dphi * 32768ULL;
+        uint64_t ticks = acc / SUB_PHI_HZ;
+        sub_wt_acc = acc - ticks * SUB_PHI_HZ;
+        sub_wt_count = (uint32_t)((sub_wt_count + ticks) & 0x7fffu);
     }
+
     if (unlikely(sub_adc_mask)) {
         for (uint32_t am = sub_adc_mask; am; am &= am - 1) {
             int i = __builtin_ctz(am);
-            if (!--sub_adc[i].busy) { sub_adc_mask &= (uint8_t)~(1u << i); sub_adc_done(&sub_adc[i]); dirty = true; }
+            sub_adc[i].busy -= (int)n;
         }
     }
-    if (sub_body && sub_body->tick) sub_body->tick();
-    if (unlikely(dirty)) sub_irq_update();
+}
+
+void frn_mcu_tick_lean(void)
+{
+    if (sub_lean_skip > 0) { sub_lean_skip--; sub_lean_owed++; return; }
+    sub_lean_settle();
+    frn_mcu_tick();
+
+    if (sub_body && sub_body->tick && (!sub_body->tick_idle || !sub_body->tick_idle())) {
+        sub_lean_skip = 0;
+        return;
+    }
+
+    /* Compute the earliest future companion tick K >= 1 on which any peripheral event can fire;
+     * ticks 1..(K - 1) are guaranteed event-free and skipped in O(1). Cap at 16384 (~1 ms) to keep
+     * sub_wt_acc arithmetic tiny and interactive UI events responsive. */
+    uint64_t cpi = frn_mcu_cpi;
+    uint64_t min_k = 16384ULL;
+#define SUB_MIN_K(k_) do { uint64_t _k = (k_); if (_k < min_k) min_k = _k; } while (0)
+
+    if (!(frn_mcu_io[0x482] & 0x80)) {
+        static const uint8_t tb_sh[8] = { 11, 12, 13, 22, 23, 24, 25, 26 };
+        uint64_t period = 1ULL << tb_sh[(frn_mcu_io[0x482] >> 3) & 7];
+        uint64_t rem = period - (sub_tb & (period - 1));
+        SUB_MIN_K((rem + cpi - 1) / cpi);
+    }
+
+    static const uint8_t csl_sh[4] = { 1, 3, 5, 5 };
+    for (uint32_t tm = sub_tmr_mask; tm; tm &= tm - 1) {
+        int i = __builtin_ctz(tm);
+        SubTimer *t = &sub_tmr[i];
+        uint16_t csr = sub_tmcsr(t);
+        if (i == 2 && ((csr >> 10) & 3) == 3) continue;
+        bool tin0 = i == 0 && ((csr >> 10) & 3) == 3;
+        bool af_adc = tin0 && (frn_mcu_io[0x79] & 0x0cu) == 0x04u;
+        uint32_t sh_ = tin0 ? 9u : csl_sh[(csr >> 10) & 3];
+        uint64_t steps = af_adc ? 1ULL : ((uint64_t)t->tmr + 1ULL);
+        uint64_t need = steps << sh_;
+        SUB_MIN_K(t->pre >= need ? 1ULL : (need - t->pre + cpi - 1) / cpi);
+    }
+
+    if (unlikely(sub_uart_mask)) {
+        for (uint32_t um = sub_uart_mask; um; um &= um - 1) {
+            int i = __builtin_ctz(um);
+            SUB_MIN_K(sub_uart[i].busy > 0 ? (uint64_t)sub_uart[i].busy : 1ULL);
+        }
+    }
+
+    if (unlikely(sub_ppg_mask)) {
+        static const uint8_t cks_sh[4] = { 0, 2, 4, 6 };
+        for (uint32_t pm = sub_ppg_mask; pm; pm &= pm - 1) {
+            int i = __builtin_ctz(pm);
+            SubPpg *g = &sub_ppg[i];
+            uint32_t sh_ = cks_sh[(frn_mcu_io[g->base + 6] >> 2) & 3];
+            uint8_t irs = (frn_mcu_io[g->base + 7] >> 2) & 3;
+            uint64_t steps = ((irs & 2) && g->pdut <= g->ptmr)
+                           ? ((uint64_t)(g->ptmr - g->pdut) + 1ULL)
+                           : ((uint64_t)g->ptmr + 1ULL);
+            uint64_t need = steps << sh_;
+            SUB_MIN_K(g->pre >= need ? 1ULL : (need - g->pre + cpi - 1) / cpi);
+        }
+    }
+
+    if (!(frn_mcu_io[0xDB] & 0x10)) {
+        uint8_t ocs = frn_mcu_io[0xED];
+        if (ocs & 0x03) {
+            uint32_t sh_ = 3u + (frn_mcu_io[0xDB] & 3u);
+            uint64_t ev = 0;
+            if (ocs & 0x02) {
+                uint32_t d1 = (uint16_t)(((frn_mcu_io[0xE8] << 8) | frn_mcu_io[0xE9]) - sub_frt);
+                ev = d1 ? d1 : 65536u;
+            }
+            if (ocs & 0x01) {
+                uint32_t d0 = (uint16_t)(((frn_mcu_io[0xEA] << 8) | frn_mcu_io[0xEB]) - sub_frt);
+                uint64_t s0 = d0 ? d0 : 65536u;
+                if (!ev || s0 < ev) ev = s0;
+            }
+            uint64_t need = ev << sh_;
+            SUB_MIN_K(sub_frt_pre >= need ? 1ULL : (need - sub_frt_pre + cpi - 1) / cpi);
+        }
+    }
+
+    if (!(frn_mcu_io[0xD7] & 0x10)) {
+        uint8_t ocs = frn_mcu_io[0xEF];
+        if (ocs & 0x03) {
+            uint32_t sh_ = 3u + (frn_mcu_io[0xD7] & 3u);
+            uint64_t ev = 0;
+            if (ocs & 0x02) {
+                uint32_t d1 = (uint16_t)(((frn_mcu_io[0xE4] << 8) | frn_mcu_io[0xE5]) - sub_frt1);
+                ev = d1 ? d1 : 65536u;
+            }
+            if (ocs & 0x01) {
+                uint32_t d0 = (uint16_t)(((frn_mcu_io[0xE6] << 8) | frn_mcu_io[0xE7]) - sub_frt1);
+                uint64_t s0 = d0 ? d0 : 65536u;
+                if (!ev || s0 < ev) ev = s0;
+            }
+            uint64_t need = ev << sh_;
+            SUB_MIN_K(sub_frt1_pre >= need ? 1ULL : (need - sub_frt1_pre + cpi - 1) / cpi);
+        }
+    }
+
+    if (!(frn_mcu_io[0x48C] & 0x80)) {
+        static const uint8_t ws_sh[4] = { 10, 13, 14, 15 };
+        uint32_t m = (1u << ws_sh[(frn_mcu_io[0x48C] >> 1) & 3]) - 1;
+        uint64_t s = (uint64_t)(m + 1u) - (sub_wt_count & m);
+        uint64_t need = s * (uint64_t)SUB_PHI_HZ;
+        uint64_t step = cpi * 32768ULL;
+        SUB_MIN_K(sub_wt_acc >= need ? 1ULL : (need - sub_wt_acc + step - 1) / step);
+    }
+
+    if (unlikely(sub_adc_mask)) {
+        for (uint32_t am = sub_adc_mask; am; am &= am - 1) {
+            int i = __builtin_ctz(am);
+            SUB_MIN_K(sub_adc[i].busy > 0 ? (uint64_t)sub_adc[i].busy : 1ULL);
+        }
+    }
+#undef SUB_MIN_K
+    sub_lean_skip = (int64_t)(min_k > 0 ? min_k - 1 : 0);
 }
 
 /* The FR60 up/down counters' count registers: channel 0 at 0xB3 (UDCR0), channel 1 at 0xB2 (UDCR1). The
@@ -768,6 +850,7 @@ static void sub_wr8(uint32_t a, uint8_t v)
 
 static uint64_t sub_io_read(void *o, hwaddr off, unsigned size)
 {
+    sub_lean_settle();
     uint64_t v = 0;
     for (unsigned i = 0; i < size; i++) v = (v << 8) | sub_rd8(off + i);
     if (sub_iolog_left())
@@ -779,6 +862,7 @@ static uint64_t sub_io_read(void *o, hwaddr off, unsigned size)
 
 static void sub_io_write(void *o, hwaddr off, uint64_t v, unsigned size)
 {
+    sub_lean_settle();
     if (sub_iolog_left())
         fprintf(stderr, "[companion] wr io 0x%03x sz%u = 0x%0*llx pc 0x%05x rp 0x%05x\n", (unsigned)off, size,
                 size * 2, (unsigned long long)v, frn_mcu_env ? frn_mcu_env->pc : 0,
@@ -984,11 +1068,13 @@ int frn_mcu_flash_dirty(void) { return sub_fl_dirty; }
 
 uint16_t frn_mcu_tmr0(uint16_t *rlr)
 {
+    sub_lean_settle();
     if (rlr) *rlr = sub_tmr[0].tmrlr;
     return sub_tmr[0].tmr;
 }
 void frn_mcu_af_pulse(void)
 {
+    sub_lean_settle();
     SubTimer *t = &sub_tmr[2];
     if (t->running && ((sub_tmcsr(t) >> 10) & 3) == 3) {
         if (t->tmr-- == 0) {
@@ -1028,7 +1114,16 @@ static inline __attribute__((always_inline)) void sub_step(CPUFRNState *c, long 
         exit(3);
     }
     frn_cpu_exec(c, lean);
-    if (lean) frn_mcu_tick_lean(); else frn_mcu_tick();
+    if (lean) {
+        if (likely(sub_lean_skip > 0)) {
+            sub_lean_skip--;
+            sub_lean_owed++;
+        } else {
+            frn_mcu_tick_lean();
+        }
+    } else {
+        frn_mcu_tick();
+    }
 }
 
 void frn_mcu_run(CPUFRNState *main, int insns, int lean)
@@ -1040,8 +1135,13 @@ void frn_mcu_run(CPUFRNState *main, int insns, int lean)
     if (pclog < 0) { const char *pl = getenv("FRN_COMPANION_PCLOG"); pclog = pl ? strtol(pl, NULL, 0) : 0; }
     static int ratio = -1;    /* FRN_COMPANION_RATIO: main instructions per companion one */
     if (ratio < 0) { const char *rr = getenv("FRN_COMPANION_RATIO"); ratio = rr && atoi(rr) > 0 ? atoi(rr) : 4; }
-    if (lean)
+    if (lean) {
+        if (unlikely(__atomic_load_n(&sub_wake_req, __ATOMIC_ACQUIRE))) {
+            __atomic_store_n(&sub_wake_req, false, __ATOMIC_RELAXED);
+            sub_lean_settle();
+        }
         for (owed += insns; owed >= ratio; owed -= ratio) sub_step(c, &pclog, 1);
-    else
+    } else {
         for (owed += insns; owed >= ratio; owed -= ratio) sub_step(c, &pclog, 0);
+    }
 }

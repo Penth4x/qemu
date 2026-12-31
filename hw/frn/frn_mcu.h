@@ -46,6 +46,9 @@ typedef struct FrnMcuBody {
     /* once per companion instruction, after the chip's peripherals have counted and before the interrupt
      * controller is re-evaluated */
     void (*tick)(void);
+    /* optional: true when tick() would be a no-op for the current port/motor/key state, allowing
+     * frn_mcu_tick_lean to skip body ticks until the next peripheral event, I/O access, or frn_mcu_wake() */
+    bool (*tick_idle)(void);
     /* the serial channels' other ends */
     FrnMcuUartPeer uart[FRN_MCU_NUART];
 } FrnMcuBody;
@@ -86,7 +89,8 @@ void frn_mcu_run(CPUFRNState *main, int insns, int lean);
 const uint8_t *frn_mcu_flash(void);   /* its 256 KiB internal flash, or NULL */
 int frn_mcu_flash_dirty(void);          /* programmed/erased since power-on */
 void frn_mcu_tick(void);                /* one companion instruction elapsed */
-void frn_mcu_tick_lean(void);           /* FRN_JIT=1: same effects, fewer host insns */
+void frn_mcu_tick_lean(void);           /* FRN_JIT=1: same effects, skips idle ticks to next event */
+void frn_mcu_wake(void);                /* wake frn_mcu_tick_lean horizon (e.g. async key record posted) */
 void frn_mcu_extint(int bank, int ch, int level);  /* external interrupt pin */
 /* turn up/down counter `ch` (0 = UDCR0 at 0xB3, 1 = UDCR1 at 0xB2) by `delta` counts */
 void frn_mcu_udc_add(int ch, uint8_t delta);

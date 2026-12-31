@@ -108,6 +108,7 @@ void k10d_companion_post_key_record(const uint8_t *rec)
     if (w - brd_key_r >= 16) return;
     memcpy(brd_key_ring[w % 16], rec, 9);
     __atomic_store_n(&brd_key_w, w + 1, __ATOMIC_RELEASE);
+    frn_mcu_wake();
 }
 
 /*
@@ -884,28 +885,30 @@ static uint16_t k100d_safox_adc(void)
     return k100d_bar_sample((idx + 12) * 256 + shift);
 }
 
+static int k100d_af_run_pulses;
+
 static inline void k100d_af_motor_tick(void)
 {
     /* K100D AF motor on shared Port 5 b4-3 H-bridge when Port F b4-3 == 00 (0xccb88 / 0xcccc2):
      * 0x08 = dir -1 (near->far), 0x10 = dir +1 (far->near), 0x00 = brake, 0x18 = coast (OCU2/3 PWM ramp).
      * Each encoder notch clocks TMR2 external TIN2 + EIRR1 ch5 (vec 42, 0xcc750). */
-    static int active_dir, run_pulses, af_log = -1;
+    static int active_dir, af_log = -1;
     static uint32_t idle_phi;
     if (af_log < 0) af_log = getenv("FRN_AF_LOG") ? 1 : 0;
     uint8_t drive = ((frn_mcu_io[0x40f] & 0x18) == 0x18 && (frn_mcu_io[0x0f] & 0x18) == 0x00)
                   ? ((frn_mcu_io[0x05] | ~frn_mcu_io[0x405]) & 0x18) : 0;
     if (drive != 0x08 && drive != 0x10) {
         k100d_af_acc = 0;
-        if (run_pulses) {
+        if (k100d_af_run_pulses) {
             idle_phi += frn_mcu_cpi;
             if (idle_phi >= 200000u) {                         /* >12 ms idle -> end of move (past PWM brake/coast) */
                 if (af_log) {
                     fprintf(stderr, "[%s] stop  pulses=%d pos=%d err=%d\n",
                             brd_k100d_mode ? "k100d-af" : "k10d-af",
-                            run_pulses, k100d_af_pos, k100d_af_pos - k100d_af_target);
+                            k100d_af_run_pulses, k100d_af_pos, k100d_af_pos - k100d_af_target);
                 }
                 active_dir = 0;
-                run_pulses = 0;
+                k100d_af_run_pulses = 0;
                 idle_phi = 0;
             }
         }
@@ -917,13 +920,13 @@ static inline void k100d_af_motor_tick(void)
     int dir = (drive == 0x08) ? -1 : +1;
     if (!brd_k100d_mode) dir = -dir;
     if (dir != active_dir) {
-        if (af_log && run_pulses) {
+        if (af_log && k100d_af_run_pulses) {
             fprintf(stderr, "[%s] stop  pulses=%d pos=%d err=%d\n",
                     brd_k100d_mode ? "k100d-af" : "k10d-af",
-                    run_pulses, k100d_af_pos, k100d_af_pos - k100d_af_target);
+                    k100d_af_run_pulses, k100d_af_pos, k100d_af_pos - k100d_af_target);
         }
         active_dir = dir;
-        run_pulses = 0;
+        k100d_af_run_pulses = 0;
     }
     /* Screw-drive barrel backlash (encoder pulses absorbed before the focus barrel engages after a
      * drive-direction reversal), taken directly from K10D's own backlash formula in
@@ -943,7 +946,7 @@ static inline void k100d_af_motor_tick(void)
     }
     static const uint32_t af_step_phi = 8000;                  /* ~0.48 ms/pulse @ 16.5 MHz */
     for (k100d_af_acc += frn_mcu_cpi; k100d_af_acc >= af_step_phi; k100d_af_acc -= af_step_phi) {
-        if (af_log && run_pulses == 0) {
+        if (af_log && k100d_af_run_pulses == 0) {
             fprintf(stderr, "[%s] start drive=0x%02x dir=%+d pos=%d err=%d\n",
                     brd_k100d_mode ? "k100d-af" : "k10d-af",
                     drive, dir, k100d_af_pos, k100d_af_pos - k100d_af_target);
@@ -960,7 +963,7 @@ static inline void k100d_af_motor_tick(void)
         } else {
             k100d_af_pos += dir;
         }
-        run_pulses++;
+        k100d_af_run_pulses++;
         frn_mcu_af_pulse();
     }
 }
@@ -1041,6 +1044,26 @@ static void k10d_body_tick(void)
     if (brd_af_busy && !--brd_af_busy) brd_af_ready = true;
 }
 
+/* True iff k10d_body_tick() would be a complete no-op for the current port/motor/key/flash state. */
+static bool k10d_body_tick_idle(void)
+{
+    if (brd_key_r != __atomic_load_n(&brd_key_w, __ATOMIC_RELAXED)) return false;
+    if (brd_cam_pos != brd_cam_last) return false;
+    uint8_t p5_drive = (frn_mcu_io[0x05] | ~frn_mcu_io[0x405]) & 0x18;
+    if (p5_drive == 0x10 && (!brd_af_active() || (frn_mcu_io[0x0f] & frn_mcu_io[0x40f] & 0x18) == 0x08))
+        return false;
+    if (brd_af_active()) {
+        uint8_t af_drive = ((frn_mcu_io[0x40f] & 0x18) == 0x18 && (frn_mcu_io[0x0f] & 0x18) == 0x00)
+                         ? p5_drive : 0;
+        if (af_drive == 0x08 || af_drive == 0x10 || k100d_af_run_pulses || k100d_af_acc)
+            return false;
+    }
+    if (brd_k100d_mode && (frn_mcu_io[0x0b] & frn_mcu_io[0x40b] & 0x02) && k100d_flash_cap_q8 < 0xd800)
+        return false;
+    if (brd_af_busy) return false;
+    return true;
+}
+
 static const FrnMcuBody k10d_body = {
     .init = k10d_body_init,
     .port_pins = brd_port_pins,
@@ -1049,6 +1072,7 @@ static const FrnMcuBody k10d_body = {
     .uart_tx = k10d_uart_tx,
     .adc_in = k10d_adc,
     .tick = k10d_body_tick,
+    .tick_idle = k10d_body_tick_idle,
     .uart = {
         [0] = { .xfer = lcd_xfer },        /* the top-LCD driver + KAF lens */
         [1] = { .xfer = brd_af_xfer },     /* UART1 */
