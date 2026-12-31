@@ -103,6 +103,7 @@ static const MemoryRegionOps bg_ops = {
 /* ---- the board (target/frn/board.h) ---- */
 
 static uint16_t dc_ien, dc_ist;   /* display/DMA interrupt enable / status (+0x10 / +0x12), below */
+static uint16_t dc_ywarn = 0xff00, dc_yblink = 0x0f0f;   /* YWARNINGLEVEL (+0x88) and blink period (+0x8a) */
 static uint16_t ccd_sro_ist, ccd_sro_cfg, ccd_sro_ien = 0xffff;
 static uint16_t ccd_dma_ctrl, b2y_ctrl, b2y_ien = 0x8000, b2y_ist, b2y_dma_ctrl, raw_dma_ctrl;
 static bool ccd_vd_armed, ccd_dma_active, b2y_pend, raw_dma_pend, ccd_tg_vd_irq;
@@ -1076,6 +1077,23 @@ static void k100d_bus_write(CPUFRNState *e, uint32_t a, int size, uint32_t v, in
         dc_out = (uint16_t)((v & ~0xa000u) | ((v & 0x4000u) << 1) | ((v & 0x1000u) << 1));
         if (getenv("FRN_LCD_LOG")) fprintf(stderr, "[disp] output control 0x%04x -> status 0x%04x\n", v & 0xffff, dc_out);
     }
+    if (size == 2 && a == 0x50060088u && phase == FRN_BUS_AFTER_STORE) {
+        if (getenv("FRN_LCD_LOG") && (uint16_t)v != dc_ywarn)
+            fprintf(stderr, "[disp] ywarn 0x%04x (hi=%u lo=%u)\n", v & 0xffff, (v >> 8) & 0xff, v & 0xff);
+        if ((v & 0xffu) != 0) {
+            static bool lo_warned;
+            if (!lo_warned) {
+                lo_warned = true;
+                fprintf(stderr, "[disp] 0x50060088 shadow threshold lo=%u set (appearance not modelled)\n", v & 0xff);
+            }
+        }
+        dc_ywarn = (uint16_t)v;
+    }
+    if (size == 2 && a == 0x5006008au && phase == FRN_BUS_AFTER_STORE) {
+        if (getenv("FRN_LCD_LOG") && (uint16_t)v != dc_yblink)
+            fprintf(stderr, "[disp] yblink 0x%04x\n", v & 0xffff);
+        dc_yblink = (uint16_t)v;
+    }
 }
 
 /*
@@ -1227,6 +1245,16 @@ static void k100d_compose(uint8_t *dst, int stride)
     const uint8_t *oa = k100d_plane(k100d_reg(0x50060094, 4));
     int fill[3];
     k100d_yuv(k100d_reg(0x50060084, 2) & 0xff, fill_cbcr >> 8, fill_cbcr & 0xff, fill);
+    /* 0x50060088 (YWARNINGLEVEL, 0x1015236a): hi byte = highlight threshold (0xff off, 0xfe Bright Portion -> Y > hi
+     * blinks; the K100D manual documents only blinking, not the colour, and no warning-colour register exists in
+     * +0x80..+0x9f, so red #ff0000 is a visible placeholder until checked on a real camera or hardware fill is found).
+     * Low byte = shadow threshold (0x00 off; the K100D menu only offers Bright Portion and the shadow warning's
+     * hardware colour is not known, so lo > 0 is kept in dc_ywarn and logged once without inventing a colour).
+     * 0x5006008a (0x101523d6, stock 0x0f0f): blink half-period; treating the count as ~30 Hz fields (~0.5 s on/off)
+     * is an assumption on top of our assumed 60 Hz frame tick (K100D_FRAME_NS). */
+    unsigned warn_hi = dc_ywarn >> 8;
+    unsigned hi_f = (dc_yblink >> 8) ? (dc_yblink >> 8) : 15u;
+    bool hi_on = warn_hi < 0xffu && (((frn_clock_ns() / ((int64_t)hi_f * 33333333LL)) & 1LL) == 0);
     for (int y = 0; y < K100D_H; y++) {
         uint32_t *row = (uint32_t *)(dst + y * stride);
         unsigned by_y = y * bscale;
@@ -1235,8 +1263,13 @@ static void k100d_compose(uint8_t *dst, int stride)
             unsigned c = (by_y / 2) * (ls / 2) + by_x / 2, co = (y / 2) * (K100D_W / 2) + x / 2;
             int b[3], o[3];
             if (!on) { row[x] = 0; continue; }
-            if (bg_blank) memcpy(b, fill, sizeof b);
-            else k100d_yuv(by[by_y * ls + by_x], bcb[c], bcr[c], b);
+            if (bg_blank) {
+                memcpy(b, fill, sizeof b);
+            } else {
+                uint8_t yv = by[by_y * ls + by_x];
+                if (hi_on && yv > warn_hi) { b[0] = 255; b[1] = 0; b[2] = 0; }
+                else k100d_yuv(yv, bcb[c], bcr[c], b);
+            }
             k100d_yuv(oy[y * K100D_W + x], ocb[co], ocr[co], o);
             unsigned a = ov_on ? oa[(y * K100D_W + x) / 2] : 0;
             a = (x & 1) ? (a & 15) : (a >> 4);
