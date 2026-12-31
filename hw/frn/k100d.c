@@ -622,6 +622,7 @@ static void k100d_b2y_exec(void)
 
 static void k100d_cap_poll(void)
 {
+    if (!ccd_vd_armed && !raw_dma_pend && !b2y_pend) return;   /* polled on every interrupt check: idle is the common case */
     int64_t now = frn_clock_ns();
     if (ccd_vd_armed && now >= ccd_vd_due_ns) {
         if (ccd_dma_active) {
@@ -818,11 +819,10 @@ static const uint8_t k100d_irq_vec[5] = { 18, 22, 21, 19, 16 };
 static const char *const k100d_irq_name[5] = { "soc-summary", "companion-busy", "companion-ack", "usb", "ccd-tg-vd" };
 static uint32_t k100d_irq_poll(CPUFRNState *env, int lean)
 {
-    k100d_display_frames();
-    k100d_jpg_poll();
+    k100d_display_frames();   /* (the JPEG codec's deferred completion is polled in k100d_irq_summary below) */
     if (!lk_attn && frn_mcu_env && k10d_companion_link_irq31()) lk_attn = 1;
     if (!lk_ack_irq && frn_mcu_env && k10d_companion_link_irq30()) lk_ack_irq = 1;
-    uint8_t enir = cpu_ldub_data(env, 0x41u);
+    uint8_t enir = k100d_host_low[0x41];   /* ENIR, in the on-chip RAM block: read directly, not through the MMU */
     uint16_t sum = k100d_irq_summary();
     /* Free-running CCD Timing Generator VD pulse (~30 Hz / 33 ms field period) while TG VD IRQ is enabled
      * (ENIR bit 0 -> vec 16 -> 0x101035a6 -> 0x115 -> 0x9040 -> 0x1012b2c2 sets wait flag r8+0xe338 bit 0
@@ -1821,6 +1821,7 @@ static void k100d_init(MachineState *machine)
     };
     frn_set_windows(env, win, ARRAY_SIZE(win));
     env->onchip_host = k100d_host_low;
+    env->onchip_size = K100D_LOW_SIZE;
     env->pc = getenv("FRN_ENTRY") ? (uint32_t)strtoul(getenv("FRN_ENTRY"), NULL, 16) : K100D_ENTRY;
 }
 

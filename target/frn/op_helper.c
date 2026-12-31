@@ -2185,12 +2185,21 @@ static inline void go(CPUFRNState *e, uint32_t target, int delayed) {
     if (delayed) { e->delay_armed = 1; e->delay_pc = target; }
     else { e->pc = target; }
 }
+/* The RTOS current-task halfword, read on every instruction by the call clock. When it lies in the board's plain
+ * RAM at address 0 (onchip_host), read it there directly: the same bytes frn_ld16 would fetch through the MMU. */
+static inline uint32_t frn_taskvar16(CPUFRNState *e)
+{
+    uint32_t a = frn_clk_taskvar;
+    if (e->onchip_host && e->onchip_size >= 2 && a <= e->onchip_size - 2)
+        return (uint32_t)e->onchip_host[a] << 8 | e->onchip_host[a + 1];
+    return frn_ld16(e, a);
+}
 static inline void frn_clk_call(CPUFRNState *e, uint32_t target)
 {
     if (frn_clk_mode != 1) return;
     /* frn_ld16 reads the MAIN CPU's memory; the companion CPU also calls through here and must read its own
      * address space (nothing is mapped there for it), as before */
-    if ((e->board_main ? frn_ld16(e, frn_clk_taskvar) : cpu_lduw_be_data(e, frn_clk_taskvar)) == 0) return;
+    if ((e->board_main ? frn_taskvar16(e) : cpu_lduw_be_data(e, frn_clk_taskvar)) == 0) return;
     if (frn_clk_nskip && bsearch(&target, frn_clk_skip, frn_clk_nskip, sizeof(uint32_t), frn_clk_cmp)) return;
     frn_clk_owed += frn_clk_k;
 }
@@ -3076,7 +3085,7 @@ static void frn_interp_one(CPUFRNState *env)
     if (unlikely(frn_clk_mode < 0)) frn_clk_init();
     frn_ic++;   /* always: also the reload-timer time base (frn_tmr_*) unless FRN_CLOCK=calls */
     if (frn_clk_mode == 1) {                          /* idle runs on instructions; elsewhere 1 per E */
-        if (frn_ld16(env, frn_clk_taskvar) == 0) frn_clk_owed++;
+        if (frn_taskvar16(env) == 0) frn_clk_owed++;
         else if (++frn_clk_ecnt >= frn_clk_e) { frn_clk_ecnt = 0; frn_clk_owed++; }
     }
     frn_frames_step();
@@ -3462,7 +3471,7 @@ static void frn_interp_lean(CPUFRNState *env)
     if (unlikely(frn_clk_mode < 0)) frn_clk_init();
     frn_ic++;
     if (frn_clk_mode == 1) {
-        if (frn_ld16(env, frn_clk_taskvar) == 0) frn_clk_owed++;
+        if (frn_taskvar16(env) == 0) frn_clk_owed++;
         else if (++frn_clk_ecnt >= frn_clk_e) { frn_clk_ecnt = 0; frn_clk_owed++; }
     }
     frn_frames_step();

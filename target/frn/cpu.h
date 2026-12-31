@@ -108,6 +108,7 @@ typedef struct CPUArchState {
     int nwin;
     int flash16_win;             /* 1 + index of the FRN_WIN_FLASH16 window, 0 = none */
     uint8_t *onchip_host;        /* the FR60 on-chip register block (ICR etc.) as plain RAM, or NULL */
+    uint32_t onchip_size;        /* bytes of plain RAM at address 0 behind onchip_host (0: unknown) */
     uint32_t code_lo, code_hi;   /* valid interrupt / INT handler addresses [lo, hi) */
     bool reset_state_set;        /* CPU reset loads reset_pc / reset_tbr (else they stay 0) */
     uint32_t reset_pc, reset_tbr;
