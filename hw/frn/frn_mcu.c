@@ -133,8 +133,12 @@ static SubTimer sub_tmr[] = {
  *   FRT1: TCDT1 0xD4, TCCS1 0xD6/0xD7, OCCP3 0xE4, OCCP2 0xE6, OCS3/OCS2 0xEE/0xEF (compare 2 -> vec 59,
  *         compare 3 -> vec 60; reset STOP=1).
  * TCCS low byte: STOP bit 4, MODE bit 3 = clear count on compare-0/2 match, CLR bit 2 = write 1 to clear,
- * CLK bits 1-0 = phi/4, /8, /16, /32 (CLK 3 = phi/32 = 250 kHz = 4 us/tick is confirmed by K10D FUN_000ecc26
- * dividing TCDT1 by 0xFA for ms and FUN_000eaf7a shifting TCDT1 << 2 for us).
+ * CLK bits 1-0 = phi/8, /16, /32, /64 (CLK 3 = phi/64 ~= 250 kHz = 4 us/tick on the 16.5 MHz timebase;
+ * verified on K10D silicon with 0x484=0x7e, TCCS0=0x4b, TCCS1=0x43/0x13, where K10D divides TCDT1 by 250
+ * for ms (0x3c1f0 = 82-89 ms), shifts TCDT0/1 << 2 for us (0x3c262/0x3c268), and uses OCCP0=0x7a12 =
+ * 31250 = 125.0 ms exact). Note: on real MB91F362 silicon, 8-bit reads of TCDT0/1 return bus artifacts
+ * (0x80d5/0x80d9) rather than live count; no firmware path does 8-bit TCDT reads, so this model leaves
+ * byte reads returning the live counter bytes.
  * OCS low byte: IOP1/3 bit 7 / IOP0/2 bit 6 (write 0 clears, 1 keeps), IOE1/3 bit 5 / IOE0/2 bit 4,
  * CST1/3 bit 1 / CST0/2 bit 0.
  */
@@ -365,7 +369,7 @@ void frn_mcu_tick(void)
         }
     }
     if (!(frn_mcu_io[0xDB] & 0x10)) {                          /* free-running timer 0 + compares 0/1 */
-        uint32_t div = 4u << (frn_mcu_io[0xDB] & 3);
+        uint32_t div = 8u << (frn_mcu_io[0xDB] & 3);
         for (sub_frt_pre += frn_mcu_cpi; sub_frt_pre >= div; sub_frt_pre -= div) {
             sub_frt++;
             uint8_t ocs = frn_mcu_io[0xED];
@@ -377,7 +381,7 @@ void frn_mcu_tick(void)
         }
     }
     if (!(frn_mcu_io[0xD7] & 0x10)) {                          /* free-running timer 1 + compares 2/3 */
-        uint32_t div = 4u << (frn_mcu_io[0xD7] & 3);
+        uint32_t div = 8u << (frn_mcu_io[0xD7] & 3);
         for (sub_frt1_pre += frn_mcu_cpi; sub_frt1_pre >= div; sub_frt1_pre -= div) {
             sub_frt1++;
             uint8_t ocs = frn_mcu_io[0xEF];
@@ -470,7 +474,7 @@ void frn_mcu_tick_lean(void)
         }
     }
     if (!(frn_mcu_io[0xDB] & 0x10)) {
-        uint32_t div = 4u << (frn_mcu_io[0xDB] & 3);
+        uint32_t div = 8u << (frn_mcu_io[0xDB] & 3);
         for (sub_frt_pre += frn_mcu_cpi; sub_frt_pre >= div; sub_frt_pre -= div) {
             sub_frt++;
             uint8_t ocs = frn_mcu_io[0xED];
@@ -482,7 +486,7 @@ void frn_mcu_tick_lean(void)
         }
     }
     if (!(frn_mcu_io[0xD7] & 0x10)) {
-        uint32_t div = 4u << (frn_mcu_io[0xD7] & 3);
+        uint32_t div = 8u << (frn_mcu_io[0xD7] & 3);
         for (sub_frt1_pre += frn_mcu_cpi; sub_frt1_pre >= div; sub_frt1_pre -= div) {
             sub_frt1++;
             uint8_t ocs = frn_mcu_io[0xEF];
