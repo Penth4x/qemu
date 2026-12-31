@@ -19,4 +19,15 @@ int k10d_usb_init(MemoryRegion *sysmem);
 void k10d_usb_tick(void);
 int k10d_usb_irq48(void);
 
+/*
+ * K100D compact MB86S02-family USB 2.0 HDC at 0x73000000 (FR60 Vec 19, gated by
+ * 0x70000014 bit 0 active-low mask + 0x70000016 bit 0 pending; cable detect on
+ * 0x7000010c bit 6 active-low), sharing the same FRN_USB_SOCK wire protocol.
+ */
+int k100d_usb_init(MemoryRegion *sysmem, uint8_t *sdram, uint32_t sdram_size);
+void k100d_usb_tick(void);
+int k100d_usb_irq(void);
+int k100d_usb_connected(void);
+void k100d_usb_dma_out_arm(uint32_t dst_addr);
+
 #endif /* HW_FRN_K10D_USB_H */

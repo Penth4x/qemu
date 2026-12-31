@@ -35,6 +35,7 @@
 #include "hw/frn/frn_i2c_rtc.h"
 #include "hw/frn/k10d_lcd.h"
 #include "hw/frn/k10d_sd.h"
+#include "hw/frn/k10d_usb.h"
 #include "hw/frn/k10d_capture.h"
 #include "hw/frn/prime/prime_kernels.h"
 #include "ui/console.h"
@@ -302,7 +303,10 @@ static bool k100d_jpg_irq(void)
     uint16_t r402 = ((uint16_t)k100d_jpg_core[0x402] << 8) | k100d_jpg_core[0x403];
     return (((r402 >> 8) & r402 & 0xbc) != 0);
 }
-static void k100d_tick(CPUFRNState *env) {}
+static void k100d_tick(CPUFRNState *env)
+{
+    k100d_usb_tick();
+}
 
 /*
  * Display frame interrupt. The display controller's interrupt enable (+0x10) and status (+0x12, write 1 to
@@ -699,9 +703,10 @@ static void k100d_link_lines(void)
                                              (((lk_p3 >> 5) & 1u) << 7)));
 }
 
-/* board interrupt sources: 0 = SoC interrupt summary (vec 18), 1 = companion busy PA6 (vec 22 / dev 0xb6), 2 = companion ack PA7 (vec 21 / dev 0xb5) */
-static const uint8_t k100d_irq_vec[3] = { 18, 22, 21 };
-static const char *const k100d_irq_name[3] = { "soc-summary", "companion-busy", "companion-ack" };
+/* board interrupt sources: 0 = SoC interrupt summary (vec 18), 1 = companion busy PA6 (vec 22 / dev 0xb6), 2 = companion ack PA7 (vec 21 / dev 0xb5), 3 = USB HDC (vec 19 / ext IRQ3) */
+static uint16_t k100d_usb_imask = 0xffffu;
+static const uint8_t k100d_irq_vec[4] = { 18, 22, 21, 19 };
+static const char *const k100d_irq_name[4] = { "soc-summary", "companion-busy", "companion-ack", "usb" };
 static uint32_t k100d_irq_poll(CPUFRNState *env, int lean)
 {
     k100d_display_frames();
@@ -711,7 +716,8 @@ static uint32_t k100d_irq_poll(CPUFRNState *env, int lean)
     uint8_t enir = cpu_ldub_data(env, 0x41u);
     return (k100d_irq_summary() ? 1u : 0) |
            ((lk_attn && (enir & 0x40u)) ? 2u : 0) |
-           ((lk_ack_irq && (enir & 0x20u)) ? 4u : 0);
+           ((lk_ack_irq && (enir & 0x20u)) ? 4u : 0) |
+           ((k100d_usb_irq() && !(k100d_usb_imask & 1u) && (enir & 0x08u)) ? 8u : 0);
 }
 static void k100d_irq_taken(CPUFRNState *env, int src)
 {
@@ -770,6 +776,8 @@ static bool k100d_bus_read(CPUFRNState *e, uint32_t a, int size, uint32_t *v)
     if (a == 0x50060180u && size == 2) { *v = k100d_reg(a, 2) & ~0x4000u; return true; }   /* fill: done at once */
     if (a == 0x50060012u && size == 2) { *v = dc_ist; return true; }        /* display interrupt status */
     if (a == 0x70000012u && size == 2) { *v = k100d_irq_summary(); return true; }   /* SoC interrupt summary */
+    if (a == 0x70000014u && size == 2) { *v = k100d_usb_imask; return true; }       /* USB/ext IRQ mask (active-low) */
+    if (a == 0x70000016u && size == 2) { *v = k100d_usb_irq() ? 1u : 0u; return true; } /* USB IRQ pending (bit 0) */
     if (size == 1 && a == 0x60u) {           /* serial ch0 (dev 0xcc, AFE/TG init 0x101468dc): instant ready */
         *v = (cpu_ldub_data(e, a) & 0x07u) | 0x18u;
         return true;
@@ -801,7 +809,11 @@ static bool k100d_bus_read(CPUFRNState *e, uint32_t a, int size, uint32_t *v)
         return true;
     }
     if (a == 0x70000108u && size == 1) { *v = cpu_ldub_data(e, a) | 0x08u; return true; }   /* no video cable */
-    if (a == 0x7000010cu && size == 1) { *v = cpu_ldub_data(e, a) | 0x40u; return true; }   /* no USB cable */
+    if (a == 0x7000010cu && size == 1) {
+        uint8_t b = cpu_ldub_data(e, a);
+        *v = k100d_usb_connected() ? (b & ~0x40u) : (b | 0x40u);   /* USB cable detect (active-low bit 6) */
+        return true;
+    }
     return false;
 }
 static void k100d_bus_write(CPUFRNState *e, uint32_t a, int size, uint32_t v, int phase)
@@ -821,27 +833,36 @@ static void k100d_bus_write(CPUFRNState *e, uint32_t a, int size, uint32_t v, in
             k100d_oc_tmr.end_ns = frn_clock_ns() + ((int64_t)k100d_oc_tmr.rlr + 1) * 1000LL;
         }
     }
+    if (size == 2 && a == 0x70000014u && phase == FRN_BUS_AFTER_STORE) k100d_usb_imask = (uint16_t)v;
     if (size == 4 && a >= 0x200u && a < 0x240u && (a & 7u) == 0 &&
-        phase == FRN_BUS_BEFORE_STORE && (v & 0xa0000000u) == 0xa0000000u) {
-        /* FR60 on-chip DMAC channels 0..7 (ch 0 AWB/stat 0x1014ec04, ch 4 SD 0x101e69f0/0x101e6b04) */
+        phase == FRN_BUS_BEFORE_STORE && (v & 0x80000000u)) {
+        /* FR60 on-chip DMAC channels 0..7 (sw-trig 0xa0000000: ch0 AWB, ch4 SD; hw-trig 0x80000000: ch2/ch3 USB) */
         uint32_t ch = (a - 0x200u) >> 3;
         uint32_t dmacb = cpu_ldl_be_data(e, 0x204u + ch * 8u);
         uint32_t src = cpu_ldl_be_data(e, 0x1000u + ch * 8u), dst = cpu_ldl_be_data(e, 0x1004u + ch * 8u);
-        uint32_t tc = v & 0xffffu; if (!tc) tc = 0x10000u;
-        uint32_t bc = (v >> 16) & 0xfu; if (!bc) bc = 1u;
-        uint32_t cnt = tc * bc;
-        uint32_t tw = (dmacb >> 26) & 3u;
-        uint32_t step = (tw == 2u) ? 4u : (tw == 1u) ? 2u : 1u;
-        bool sfix = !(dmacb & 0x0400u);   /* bit 10 = source increment enable (0x18000400 SD wr, 0x18000404 memcpy) */
-        bool dfix = !(dmacb & 0x0004u);   /* bit 2  = dest increment enable   (0x18000004 SD rd, 0x18000404 memcpy) */
-        for (uint32_t i = 0; i < cnt; i++) {
-            uint32_t sa = sfix ? src : src + i * step;
-            uint32_t da = dfix ? dst : dst + i * step;
-            if (step == 4u) frn_hw_st32(e, da, frn_hw_ld32(e, sa));
-            else if (step == 2u) cpu_stw_be_data(e, da, cpu_lduw_be_data(e, sa));
-            else cpu_stb_data(e, da, cpu_ldub_data(e, sa));
+        bool sw_trig = (v & 0x20000000u) != 0;
+        bool usb_out = k10d_usb_active && ch == 2u && src == 0x730000c4u;
+        bool usb_in  = k10d_usb_active && ch == 3u && dst == 0x73000088u;
+        if (usb_out) {
+            k100d_usb_dma_out_arm(dst);
+            cpu_stl_be_data(e, 0x204u + ch * 8u, (dmacb & ~0x00070000u) | 0x00030000u);
+        } else if (sw_trig || usb_in) {
+            uint32_t tc = v & 0xffffu; if (!tc) tc = 0x10000u;
+            uint32_t bc = (v >> 16) & 0xfu; if (!bc) bc = 1u;
+            uint32_t cnt = tc * bc;
+            uint32_t tw = (dmacb >> 26) & 3u;
+            uint32_t step = (tw == 2u) ? 4u : (tw == 1u) ? 2u : 1u;
+            bool sfix = !(dmacb & 0x0400u);   /* bit 10 = source increment enable (0x18000400 SD wr, 0x18000404 memcpy) */
+            bool dfix = !(dmacb & 0x0004u);   /* bit 2  = dest increment enable   (0x18000004 SD rd, 0x18000404 memcpy) */
+            for (uint32_t i = 0; i < cnt; i++) {
+                uint32_t sa = sfix ? src : src + i * step;
+                uint32_t da = dfix ? dst : dst + i * step;
+                if (step == 4u) frn_hw_st32(e, da, frn_hw_ld32(e, sa));
+                else if (step == 2u) cpu_stw_be_data(e, da, cpu_lduw_be_data(e, sa));
+                else cpu_stb_data(e, da, cpu_ldub_data(e, sa));
+            }
+            cpu_stl_be_data(e, 0x204u + ch * 8u, (dmacb & ~0x00070000u) | 0x00030000u);
         }
-        cpu_stl_be_data(e, 0x204u + ch * 8u, (dmacb & ~0x00070000u) | 0x00030000u);
     }
     if (size == 1 && a == 0x70000109u && phase == FRN_BUS_AFTER_STORE) {
         if ((v & 0x20u) && !(k100d_p9_prev & 0x20u)) k100d_sd_led_cnt++;
@@ -1298,7 +1319,7 @@ static const FrnBoard k100d_board = {
     .tick_lean = k100d_tick,
     .irq_vec = k100d_irq_vec,
     .irq_name = k100d_irq_name,
-    .n_irq = 3,
+    .n_irq = 4,
     .irq_poll = k100d_irq_poll,
     .irq_taken = k100d_irq_taken,
     .bus_read = k100d_bus_read,
@@ -1361,6 +1382,7 @@ static void k100d_init(MachineState *machine)
     k100d_host_low = memory_region_get_ram_ptr(low);
     k100d_host_rom = memory_region_get_ram_ptr(rom);
     k100d_host_sdram = memory_region_get_ram_ptr(sdram);
+    k100d_usb_init(sysmem, k100d_host_sdram, k100d_sdram_size);
     memset(k100d_host_rom, 0xff, K100D_ROM_SIZE);
 
     if (!machine->firmware) {
