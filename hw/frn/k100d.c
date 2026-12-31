@@ -876,8 +876,15 @@ static bool k100d_bus_read(CPUFRNState *e, uint32_t a, int size, uint32_t *v)
     }
     if (a == 0x70000108u && size == 1) { *v = cpu_ldub_data(e, a) | 0x08u; return true; }   /* no video cable */
     if (a == 0x7000010cu && size == 1) {
+        /*
+         * Bit 6: USB cable detect, active-low (0 = cable connected).
+         * Bit 2: gates debug/MODSET entry at 0x101c3b9e alongside debug_flag_reader_0x08.
+         * Polarity from FWDC156B.BIN: 0x101b14ac reads 0x7000010c and stores (~val & 0x44) into cur;
+         * 0x101b172c -> 0x101b1686(0x04) -> 0x101b15f6 returns ((cur ^ 0x04) & 0x04) != 0, which
+         * simplifies to (0x7000010c & 0x04) != 0. Leaving bit 2 = 0 keeps normal boot.
+         */
         uint8_t b = cpu_ldub_data(e, a);
-        *v = k100d_usb_connected() ? (b & ~0x40u) : (b | 0x40u);   /* USB cable detect (active-low bit 6) */
+        *v = k100d_usb_connected() ? (b & ~0x40u) : (b | 0x40u);
         return true;
     }
     return false;
@@ -1106,6 +1113,17 @@ static void k100d_bus_write(CPUFRNState *e, uint32_t a, int size, uint32_t v, in
  *   byte 4 (0x3c005 = ASIC 5lo): 0x0f 4-bit MODE dial
  *   byte 6 (0x3c003hi | flags):  0x10 ACDET, 0x20 AFMD, 0x80 FUNC
  *   byte 7 (0x3c070 <- UDC ch0): signed e-dial delta (k10d_companion_dial(0, +/-1))
+ *
+ * Interactive / FRN_INPUT key bindings (k100d_key):
+ *   Momentary buttons: ok/ret/kp_enter (OK), s/sws (half-press), spc/swr (full-press), e/ael (AE-L),
+ *     w/prv (Preview lever, spring-return), i/info (INFO), d/v/disp (Playback), backspace/delete/erase (Delete),
+ *     m/esc/menu (MENU), up/down/left/right (4-way pad), z/xv/av (Av / +/-), f/fn/func (Fn), popup (POPUP).
+ *   Dials & flash head: comma/dot (rear e-dial CCW/CW), pgup/pgdn (mode dial), u/flpop (pop up / close flash),
+ *     flclose (close flash), p (power off).
+ *   Latching body switches (toggle and hold position on press, as on the body):
+ *     x / is / sr:        Shake Reduction slide switch (byte 2 bit 2, active-low 0=ON, boot OFF; VF SR icon LSEG(15,6))
+ *     a / af / afmd / mf: Focus mode slide switch (byte 6 bit 5, 1=AF / 0=MF, boot MF; top LCD MF LSEG(6,3) / AF.C LSEG(10,3))
+ *     c / carddoor:       SD card door switch (byte 2 bit 3, 1=open / 0=closed, boot closed)
  */
 static uint8_t k100d_keyrec[9] = { 0xff, 0xff, 0xf7, 0xff, 0xff, 0xff, 0xdf, 0xff, 0xff };
 
@@ -1152,6 +1170,31 @@ static bool k100d_key(const char *name, bool down)
         }
         return true;
     }
+    /* Latching physical body switches: toggle bit on press and hold position until toggled again. */
+    if (!strcmp(name, "x") || !strcmp(name, "is") || !strcmp(name, "sr")) {
+        if (down) {
+            k100d_keyrec_init();
+            k100d_keyrec[2] ^= 0x04u;
+            k10d_companion_post_key_record(k100d_keyrec);
+        }
+        return true;
+    }
+    if (!strcmp(name, "a") || !strcmp(name, "af") || !strcmp(name, "afmd") || !strcmp(name, "mf")) {
+        if (down) {
+            k100d_keyrec_init();
+            k100d_keyrec[6] ^= 0x20u;
+            k10d_companion_post_key_record(k100d_keyrec);
+        }
+        return true;
+    }
+    if (!strcmp(name, "c") || !strcmp(name, "carddoor")) {
+        if (down) {
+            k100d_keyrec_init();
+            k100d_keyrec[2] ^= 0x08u;
+            k10d_companion_post_key_record(k100d_keyrec);
+        }
+        return true;
+    }
     if (!strcmp(name, "flclose")) {
         if (down) k100d_flash_set_up(false);
         return true;
@@ -1177,8 +1220,6 @@ static bool k100d_key(const char *name, bool down)
     else if (!strcmp(name, "spc") || !strcmp(name, "swr"))                        { byte = 0; bit = 0x02; }
     else if (!strcmp(name, "e") || !strcmp(name, "ael"))                          { byte = 2; bit = 0x01; }
     else if (!strcmp(name, "w") || !strcmp(name, "prv"))                          { byte = 2; bit = 0x02; }
-    else if (!strcmp(name, "x") || !strcmp(name, "is") || !strcmp(name, "sr"))    { byte = 2; bit = 0x04; }
-    else if (!strcmp(name, "c") || !strcmp(name, "carddoor"))                     { byte = 2; bit = 0x08; }
     else if (!strcmp(name, "i") || !strcmp(name, "info"))                         { byte = 2; bit = 0x10; }
     else if (!strcmp(name, "d") || !strcmp(name, "v") || !strcmp(name, "disp"))   { byte = 2; bit = 0x20; }
     else if (!strcmp(name, "backspace") || !strcmp(name, "delete") || !strcmp(name, "erase")) { byte = 2; bit = 0x40; }
@@ -1398,11 +1439,20 @@ static void k100d_draw_panel(uint8_t *dst, int stride)
     k100d_rect(dst, stride, 171, y0 + 45, 2, 2, k100d_lcd_bit(LSEG(14,0)) ? K100D_LCD_ON : K100D_LCD_OFF);/* EV '.' */
 
     /* Compact MF / AF.C / ISO text indicators along bottom of top LCD */
-    k100d_lcd_glyph(dst, stride, 12, y0 + 53, 1, "101111101101101", k100d_lcd_bit(LSEG(6,3)) ? K100D_LCD_ON : K100D_LCD_OFF);
-    k100d_lcd_glyph(dst, stride, 16, y0 + 53, 1, "111100110100100", k100d_lcd_bit(LSEG(6,3)) ? K100D_LCD_ON : K100D_LCD_OFF);
-    k100d_lcd_glyph(dst, stride, 28, y0 + 53, 1, "111010010010111", k100d_lcd_bit(LSEG(2,5)) ? K100D_LCD_ON : K100D_LCD_OFF);
-    k100d_lcd_glyph(dst, stride, 32, y0 + 53, 1, "111100111001111", k100d_lcd_bit(LSEG(2,5)) ? K100D_LCD_ON : K100D_LCD_OFF);
-    k100d_lcd_glyph(dst, stride, 36, y0 + 53, 1, "111101101101111", k100d_lcd_bit(LSEG(2,5)) ? K100D_LCD_ON : K100D_LCD_OFF);
+    {
+        uint32_t mf_c  = k100d_lcd_bit(LSEG(6,3))  ? K100D_LCD_ON : K100D_LCD_OFF;
+        uint32_t afc_c = k100d_lcd_bit(LSEG(10,3)) ? K100D_LCD_ON : K100D_LCD_OFF;
+        uint32_t iso_c = k100d_lcd_bit(LSEG(2,5))  ? K100D_LCD_ON : K100D_LCD_OFF;
+        k100d_lcd_glyph(dst, stride, 12, y0 + 53, 1, "101111101101101", mf_c);
+        k100d_lcd_glyph(dst, stride, 16, y0 + 53, 1, "111100110100100", mf_c);
+        k100d_lcd_glyph(dst, stride, 24, y0 + 53, 1, "010101111101101", afc_c);
+        k100d_lcd_glyph(dst, stride, 28, y0 + 53, 1, "111100110100100", afc_c);
+        k100d_rect(dst, stride, 32, y0 + 57, 1, 1, afc_c);
+        k100d_lcd_glyph(dst, stride, 34, y0 + 53, 1, "011100100100011", afc_c);
+        k100d_lcd_glyph(dst, stride, 44, y0 + 53, 1, "111010010010111", iso_c);
+        k100d_lcd_glyph(dst, stride, 48, y0 + 53, 1, "111100111001111", iso_c);
+        k100d_lcd_glyph(dst, stride, 52, y0 + 53, 1, "111101101101111", iso_c);
+    }
 
     /* Raw 16x8 LCD RAM grid (bytes 0x70..0x7f, bit 7 at top) */
     k100d_rect(dst, stride, 220, y0 + 4, 96, 62, K100D_LCD_BG);
